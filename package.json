@@ -1,0 +1,36 @@
+{
+  "name": "paseo-task-view",
+  "version": "1.0.0",
+  "description": "Task-centric sidebar, goal-driven progress map, and a full-screen Secretary hub with optional Jev policy routing for Paseo.",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/judongli/paseo-task-view.git"
+  },
+  "files": [
+    "paseo-plugin.json",
+    "OVERVIEW.md",
+    "OVERVIEW.*.md",
+    "README.md",
+    "assets/",
+    "index.client.ts",
+    "index.client.tsx",
+    "index.server.ts",
+    "index.server.tsx",
+    "client/",
+    "server/",
+    "shared/"
+  ],
+  "scripts": {
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@getpaseo/plugin": "0.18.2",
+    "@tanstack/react-query": "^5.90.11",
+    "@types/node": "^26.6.11",
+    "@types/react": "~19.2.0",
+    "react": "19.1.0",
+    "react-native": "0.81.5",
+    "typescript": "^5.9.3",
+    "zod": "^4.4.3"
+  }
+}

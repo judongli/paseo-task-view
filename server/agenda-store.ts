@@ -1,0 +1,317 @@
+import { mkdir, readFile, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import {
+  agendaDocumentSchema,
+  routingReceiptSchema,
+  secretaryInboxItemSchema,
+  type AgendaDocument,
+  type AgendaItem,
+  type AgendaItemKind,
+  type AgendaItemStatus,
+  type RoutingReceipt,
+  type SecretaryInboxItem,
+} from "../shared/secretary-contracts";
+
+function createEmptyAgenda(): AgendaDocument {
+  return {
+    revision: 0,
+    updatedAt: new Date().toISOString(),
+    items: [],
+  };
+}
+
+export class AgendaStore {
+  private readonly filePath: string;
+  private readonly readStatePath: string;
+  private readonly receiptsPath: string;
+  private readonly feedArchivePath: string;
+  private cache: AgendaDocument | null = null;
+  private readMarkersCache: Record<string, string> | null = null;
+  private receiptsCache: RoutingReceipt[] | null = null;
+  private feedArchiveCache: Record<string, SecretaryInboxItem> | null = null;
+  private readonly listeners = new Set<(doc: AgendaDocument) => void>();
+  private writeLock: Promise<unknown> = Promise.resolve();
+
+  constructor(filePath?: string) {
+    this.filePath =
+      filePath ?? path.join(os.homedir(), ".paseo", "plugin-data", "paseo-task-view", "agenda.json");
+    this.readStatePath = path.join(path.dirname(this.filePath), "secretary-read.json");
+    this.receiptsPath = path.join(path.dirname(this.filePath), "secretary-receipts.json");
+    this.feedArchivePath = path.join(path.dirname(this.filePath), "secretary-feed.json");
+  }
+
+  async getSavedFeedItems(): Promise<Record<string, SecretaryInboxItem>> {
+    if (this.feedArchiveCache) return this.feedArchiveCache;
+    try {
+      const raw = await readFile(this.feedArchivePath, "utf-8");
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        const valid: Record<string, SecretaryInboxItem> = {};
+        for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+          const res = secretaryInboxItemSchema.safeParse(v);
+          if (res.success) valid[k] = res.data;
+        }
+        this.feedArchiveCache = valid;
+        return valid;
+      }
+    } catch {
+      // No saved feed archive yet
+    }
+    this.feedArchiveCache = {};
+    return this.feedArchiveCache;
+  }
+
+  async saveFeedItems(items: readonly SecretaryInboxItem[]): Promise<void> {
+    if (items.length === 0) return;
+    return this.enqueue(async () => {
+      const current = { ...(await this.getSavedFeedItems()) };
+      let changed = false;
+      for (const item of items) {
+        const prev = current[item.workspaceId];
+        if (
+          !prev ||
+          prev.updatedAt !== item.updatedAt ||
+          prev.kind !== item.kind ||
+          prev.lastLeaderMessage !== item.lastLeaderMessage ||
+          prev.reportSummary !== item.reportSummary ||
+          prev.planProgress !== item.planProgress
+        ) {
+          current[item.workspaceId] = item;
+          changed = true;
+        }
+      }
+      if (!changed) return;
+      // Cap archive to latest 30 workspaces by updatedAt
+      const entries = Object.entries(current)
+        .sort((a, b) => (b[1].updatedAt ?? "").localeCompare(a[1].updatedAt ?? ""))
+        .slice(0, 30);
+      const trimmed = Object.fromEntries(entries);
+      await mkdir(path.dirname(this.feedArchivePath), { recursive: true });
+      await writeFile(this.feedArchivePath, `${JSON.stringify(trimmed, null, 2)}\n`, "utf-8");
+      this.feedArchiveCache = trimmed;
+    });
+  }
+
+  async clearReadFeedAndReceipts(workspaceIds: readonly string[]): Promise<number> {
+    const idSet = new Set(workspaceIds);
+    if (idSet.size === 0) return 0;
+    return this.enqueue(async () => {
+      const currentFeed = { ...(await this.getSavedFeedItems()) };
+      let cleared = 0;
+      for (const wsId of idSet) {
+        if (wsId in currentFeed) {
+          delete currentFeed[wsId];
+          cleared++;
+        }
+      }
+      await mkdir(path.dirname(this.feedArchivePath), { recursive: true });
+      await writeFile(this.feedArchivePath, `${JSON.stringify(currentFeed, null, 2)}\n`, "utf-8");
+      this.feedArchiveCache = currentFeed;
+
+      const currentReceipts = await this.getReceipts();
+      const keptReceipts = currentReceipts.filter((r) => !idSet.has(r.targetWorkspaceId));
+      if (keptReceipts.length !== currentReceipts.length) {
+        await writeFile(this.receiptsPath, `${JSON.stringify(keptReceipts, null, 2)}\n`, "utf-8");
+        this.receiptsCache = keptReceipts;
+      }
+      return cleared;
+    });
+  }
+
+  async getReceipts(): Promise<RoutingReceipt[]> {
+    if (this.receiptsCache) return this.receiptsCache;
+    try {
+      const raw = await readFile(this.receiptsPath, "utf-8");
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        const valid: RoutingReceipt[] = [];
+        for (const entry of parsed) {
+          const res = routingReceiptSchema.safeParse(entry);
+          if (res.success) valid.push(res.data);
+        }
+        this.receiptsCache = valid.slice(-40);
+        return this.receiptsCache;
+      }
+    } catch {
+      // No receipts yet
+    }
+    this.receiptsCache = [];
+    return this.receiptsCache;
+  }
+
+  async appendReceipt(input: Omit<RoutingReceipt, "id" | "createdAt">): Promise<RoutingReceipt> {
+    return this.enqueue(async () => {
+      const current = await this.getReceipts();
+      const receipt: RoutingReceipt = {
+        ...input,
+        id: `rcpt_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+        createdAt: new Date().toISOString(),
+      };
+      const next = [...current, receipt].slice(-40);
+      await mkdir(path.dirname(this.receiptsPath), { recursive: true });
+      await writeFile(this.receiptsPath, `${JSON.stringify(next, null, 2)}\n`, "utf-8");
+      this.receiptsCache = next;
+      return receipt;
+    });
+  }
+
+  async getReadMarkers(): Promise<Record<string, string>> {
+    if (this.readMarkersCache) return this.readMarkersCache;
+    try {
+      const raw = await readFile(this.readStatePath, "utf-8");
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        this.readMarkersCache = parsed as Record<string, string>;
+        return this.readMarkersCache;
+      }
+    } catch {
+      // No read markers yet
+    }
+    this.readMarkersCache = {};
+    return this.readMarkersCache;
+  }
+
+  async setReadMarker(workspaceId: string, markerAt: string | null): Promise<void> {
+    return this.enqueue(async () => {
+      const markers = { ...(await this.getReadMarkers()) };
+      if (markerAt) {
+        markers[workspaceId] = markerAt;
+      } else {
+        delete markers[workspaceId];
+      }
+      await mkdir(path.dirname(this.readStatePath), { recursive: true });
+      await writeFile(this.readStatePath, `${JSON.stringify(markers, null, 2)}\n`, "utf-8");
+      this.readMarkersCache = markers;
+    });
+  }
+
+  private enqueue<T>(fn: () => Promise<T>): Promise<T> {
+    const next = this.writeLock.then(fn, fn);
+    this.writeLock = next.catch(() => undefined);
+    return next;
+  }
+
+  subscribe(listener: (doc: AgendaDocument) => void): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  private emit(doc: AgendaDocument): void {
+    for (const listener of this.listeners) {
+      try {
+        listener(doc);
+      } catch {
+        // Isolate subscriber errors
+      }
+    }
+  }
+
+  async getAgenda(): Promise<AgendaDocument> {
+    if (this.cache) return this.cache;
+    try {
+      const raw = await readFile(this.filePath, "utf-8");
+      const parsed = agendaDocumentSchema.parse(JSON.parse(raw));
+      this.cache = parsed;
+      return parsed;
+    } catch {
+      const empty = createEmptyAgenda();
+      this.cache = empty;
+      return empty;
+    }
+  }
+
+  private async persist(doc: AgendaDocument): Promise<AgendaDocument> {
+    await mkdir(path.dirname(this.filePath), { recursive: true });
+    await writeFile(this.filePath, `${JSON.stringify(doc, null, 2)}\n`, "utf-8");
+    this.cache = doc;
+    this.emit(doc);
+    return doc;
+  }
+
+  async upsertItem(input: {
+    id?: string;
+    title: string;
+    kind?: AgendaItemKind;
+    status?: AgendaItemStatus;
+    workspaceId?: string | null;
+    notes?: string;
+    dueLabel?: string;
+  }): Promise<{ agenda: AgendaDocument; item: AgendaItem }> {
+    return this.enqueue(async () => {
+      const current = await this.getAgenda();
+      const now = new Date().toISOString();
+      const targetId = input.id?.trim() || `ag_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+      const existingIdx = current.items.findIndex((i) => i.id === targetId);
+      const existing = existingIdx >= 0 ? current.items[existingIdx] : undefined;
+
+      const resolvedWorkspaceId =
+        input.workspaceId !== undefined ? input.workspaceId : (existing?.workspaceId ?? null);
+      const resolvedKind: AgendaItemKind =
+        input.kind ?? (resolvedWorkspaceId ? "agent" : (existing?.kind ?? "manual"));
+      const resolvedStatus: AgendaItemStatus =
+        input.status ?? (resolvedWorkspaceId && !existing ? "in_progress" : (existing?.status ?? "todo"));
+
+      const item: AgendaItem = {
+        id: targetId,
+        title: input.title.trim(),
+        kind: resolvedKind,
+        status: resolvedStatus,
+        workspaceId: resolvedWorkspaceId,
+        notes: input.notes !== undefined ? input.notes : (existing?.notes ?? ""),
+        dueLabel: input.dueLabel !== undefined ? input.dueLabel : (existing?.dueLabel ?? ""),
+        createdAt: existing?.createdAt ?? now,
+        updatedAt: now,
+      };
+
+      const nextItems =
+        existingIdx >= 0
+          ? current.items.map((it, idx) => (idx === existingIdx ? item : it))
+          : [item, ...current.items];
+
+      const agenda = await this.persist({
+        revision: current.revision + 1,
+        updatedAt: now,
+        items: nextItems,
+      });
+      return { agenda, item };
+    });
+  }
+
+  async deleteItem(id: string): Promise<AgendaDocument> {
+    return this.enqueue(async () => {
+      const current = await this.getAgenda();
+      const now = new Date().toISOString();
+      const nextItems = current.items.filter((i) => i.id !== id);
+      if (nextItems.length === current.items.length) return current;
+      return this.persist({
+        revision: current.revision + 1,
+        updatedAt: now,
+        items: nextItems,
+      });
+    });
+  }
+
+  async markDoneByWorkspaceId(workspaceId: string): Promise<AgendaDocument> {
+    return this.enqueue(async () => {
+      const current = await this.getAgenda();
+      let changed = false;
+      const now = new Date().toISOString();
+      const nextItems = current.items.map((item) => {
+        if (item.workspaceId === workspaceId && item.status !== "done") {
+          changed = true;
+          return { ...item, status: "done" as const, updatedAt: now };
+        }
+        return item;
+      });
+      if (!changed) return current;
+      return this.persist({
+        revision: current.revision + 1,
+        updatedAt: now,
+        items: nextItems,
+      });
+    });
+  }
+}

@@ -1,0 +1,15 @@
+{
+  "id": "paseo-task-view",
+  "name": "Task Workbench & Secretary",
+  "description": "Task-centric sidebar, goal-driven progress map, and a full-screen Secretary hub with optional Jev policy routing.",
+  "translations": {
+    "zh-CN": {
+      "name": "任务工作台与秘书",
+      "description": "以任务为中心的左侧管理栏、目标驱动进展图，以及支持可选 Jev 策略路由的全屏总控秘书。"
+    }
+  },
+  "media": [],
+  "requirements": {
+    "paseo": ">=0.18.2"
+  }
+}
