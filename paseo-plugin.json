@@ -8,7 +8,7 @@
       "description": "以任务为中心的左侧管理栏、目标驱动进展图，以及支持可选 Jev 策略路由的全屏总控秘书。"
     }
   },
-  "media": [],
+  "media": ["assets/screenshot.png"],
   "requirements": {
     "paseo": ">=0.18.2"
   }
