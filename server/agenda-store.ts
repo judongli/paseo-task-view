@@ -5,6 +5,7 @@ import {
   agendaDocumentSchema,
   routingReceiptSchema,
   secretaryInboxItemSchema,
+  type AgendaBucket,
   type AgendaDocument,
   type AgendaItem,
   type AgendaItemKind,
@@ -20,6 +21,8 @@ function createEmptyAgenda(): AgendaDocument {
     items: [],
   };
 }
+
+type SyncChecklist = (memoRef: NonNullable<AgendaItem["memoRef"]>, checked: boolean) => Promise<unknown>;
 
 export class AgendaStore {
   private readonly filePath: string;
@@ -214,12 +217,9 @@ export class AgendaStore {
     try {
       const raw = await readFile(this.filePath, "utf-8");
       const parsed = agendaDocumentSchema.parse(JSON.parse(raw));
-      this.cache = parsed;
-      return parsed;
+      return (this.cache ??= parsed);
     } catch {
-      const empty = createEmptyAgenda();
-      this.cache = empty;
-      return empty;
+      return (this.cache ??= createEmptyAgenda());
     }
   }
 
@@ -236,12 +236,25 @@ export class AgendaStore {
     title: string;
     kind?: AgendaItemKind;
     status?: AgendaItemStatus;
+    bucket?: AgendaBucket;
     workspaceId?: string | null;
     notes?: string;
     dueLabel?: string;
+    memoRef?: AgendaItem["memoRef"];
+  }, options?: {
+    reuseOpenMemoTask?: boolean;
+    syncChecklist?: SyncChecklist;
   }): Promise<{ agenda: AgendaDocument; item: AgendaItem }> {
     return this.enqueue(async () => {
       const current = await this.getAgenda();
+      const memoRef = input.memoRef;
+      if (options?.reuseOpenMemoTask && memoRef) {
+        const item = current.items.find((item) =>
+          item.bucket === "today" && item.status !== "done" &&
+          item.memoRef?.docId === memoRef.docId && item.memoRef.taskText === memoRef.taskText,
+        );
+        if (item) return { agenda: current, item };
+      }
       const now = new Date().toISOString();
       const targetId = input.id?.trim() || `ag_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
       const existingIdx = current.items.findIndex((i) => i.id === targetId);
@@ -253,15 +266,22 @@ export class AgendaStore {
         input.kind ?? (resolvedWorkspaceId ? "agent" : (existing?.kind ?? "manual"));
       const resolvedStatus: AgendaItemStatus =
         input.status ?? (resolvedWorkspaceId && !existing ? "in_progress" : (existing?.status ?? "todo"));
+      let completedAt: AgendaItem["completedAt"] = null;
+      if (resolvedStatus === "done") {
+        completedAt = existing?.status === "done" ? existing.completedAt : now;
+      }
 
       const item: AgendaItem = {
         id: targetId,
         title: input.title.trim(),
         kind: resolvedKind,
         status: resolvedStatus,
+        bucket: input.bucket ?? existing?.bucket ?? "today",
+        completedAt,
         workspaceId: resolvedWorkspaceId,
         notes: input.notes !== undefined ? input.notes : (existing?.notes ?? ""),
         dueLabel: input.dueLabel !== undefined ? input.dueLabel : (existing?.dueLabel ?? ""),
+        memoRef: input.memoRef !== undefined ? input.memoRef : (existing?.memoRef ?? null),
         createdAt: existing?.createdAt ?? now,
         updatedAt: now,
       };
@@ -271,6 +291,10 @@ export class AgendaStore {
           ? current.items.map((it, idx) => (idx === existingIdx ? item : it))
           : [item, ...current.items];
 
+      if (item.memoRef && resolvedStatus !== existing?.status &&
+          (resolvedStatus === "done" || (existing?.status === "done" && resolvedStatus === "todo"))) {
+        await options?.syncChecklist?.(item.memoRef, resolvedStatus === "done");
+      }
       const agenda = await this.persist({
         revision: current.revision + 1,
         updatedAt: now,
@@ -294,24 +318,29 @@ export class AgendaStore {
     });
   }
 
-  async markDoneByWorkspaceId(workspaceId: string): Promise<AgendaDocument> {
+  async completeByWorkspaceId(workspaceId: string, syncChecklist?: SyncChecklist): Promise<AgendaItem[]> {
     return this.enqueue(async () => {
       const current = await this.getAgenda();
-      let changed = false;
+      const completed: AgendaItem[] = [];
       const now = new Date().toISOString();
       const nextItems = current.items.map((item) => {
         if (item.workspaceId === workspaceId && item.status !== "done") {
-          changed = true;
-          return { ...item, status: "done" as const, updatedAt: now };
+          const next = { ...item, status: "done" as const, completedAt: now, updatedAt: now };
+          completed.push(next);
+          return next;
         }
         return item;
       });
-      if (!changed) return current;
-      return this.persist({
+      if (completed.length === 0) return completed;
+      if (syncChecklist) {
+        await Promise.all(completed.flatMap(({ memoRef }) => memoRef ? [syncChecklist(memoRef, true)] : []));
+      }
+      await this.persist({
         revision: current.revision + 1,
         updatedAt: now,
         items: nextItems,
       });
+      return completed;
     });
   }
 }

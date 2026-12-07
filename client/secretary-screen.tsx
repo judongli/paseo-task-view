@@ -1,7 +1,10 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
+  Animated,
+  Easing,
   Image,
+  Platform,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -9,6 +12,8 @@ import {
   TextInput,
   useWindowDimensions,
   View,
+  type NativeScrollEvent,
+  type NativeSyntheticEvent,
 } from "react-native";
 import type { PluginProjectSnapshot, PluginTheme } from "@getpaseo/plugin";
 import {
@@ -23,39 +28,75 @@ import {
 } from "@getpaseo/plugin/client";
 import * as PluginUi from "@getpaseo/plugin/client/ui";
 import {
-  computePlanLayers,
   readReportImageRpc,
   reviewGoalRpc,
-  summarizePlanProgress,
-  type PlanNode,
   type ReportScreenshot,
-  type TaskPlan,
 } from "../shared/plan-contracts";
 import {
   clearReadInboxRpc,
   deleteAgendaItemRpc,
+  deleteMemoDocRpc,
+  getMemoDocRpc,
   getSecretaryFeedRpc,
+  getSecretaryModelCatalogRpc,
   listAgendaRpc,
+  listMemoDocsRpc,
   markInboxReadRpc,
+  promoteMemoTaskRpc,
+  readMemoImageRpc,
+  saveMemoDocRpc,
+  saveMemoImageRpc,
   sendSecretaryMessageRpc,
   updateJevConfigRpc,
+  updateSecretaryModelRpc,
   upsertAgendaItemRpc,
   watchAgendaSubscription,
+  watchMemoDocsSubscription,
   type AgendaDocument,
+  type AgendaBucket,
   type AgendaItem,
   type JevStatus,
+  type LeaderRosterEntry,
+  type MentionableLeader,
+  type MemoDoc,
+  type MemoDocSummary,
   type RoutingReceipt,
+  type RunningLeader,
   type SecretaryChatMessage,
+  type SecretaryCurrentModel,
   type SecretaryInboxItem,
   type SecretaryInboxKind,
+  type SecretaryProfileOption,
+  type SecretaryProviderOption,
 } from "../shared/secretary-contracts";
 import {
   getLastWorkspaceId,
+  getSecretaryAgendaFocusSeq,
+  getSecretaryFocusSeq,
   setSecretaryScreenActive,
   subscribeSecretaryNav,
 } from "./secretary-nav-bridge";
+import { ConfettiBurst } from "./confetti-burst";
+import { TaskProgressMapView } from "./task-progress-map-view";
+import { MemoWysiwygEditor, type MemoEditorHandle } from "./memo-wysiwyg-editor";
 
 function ChatRichText({ text, agentId }: { text: string; agentId?: string | null }) {
+  const scrollRef = useRef<View | null>(null);
+  const syncHorizontalContainment = useCallback(() => {
+    if (Platform.OS !== "web") return;
+    const node = scrollRef.current as unknown as {
+      scrollWidth: number;
+      clientWidth: number;
+      style: { overscrollBehaviorX: string };
+    } | null;
+    // Only trap gestures on actual horizontal overflow. Plain text must still
+    // allow the user to initiate a page swipe from inside the message.
+    if (node) {
+      node.style.overscrollBehaviorX = node.scrollWidth > node.clientWidth ? "contain" : "auto";
+    }
+  }, []);
+  useLayoutEffect(syncHorizontalContainment, [syncHorizontalContainment, text]);
+
   const RichMessageComp = (
     PluginUi as unknown as {
       RichMessage?: React.ComponentType<{ children: string; agentId?: string }>;
@@ -77,6 +118,8 @@ function ChatRichText({ text, agentId }: { text: string; agentId?: string | null
 
   return (
     <View
+      ref={scrollRef}
+      onLayout={Platform.OS === "web" ? syncHorizontalContainment : undefined}
       style={[
         styles.richScrollWrap,
         {
@@ -88,6 +131,30 @@ function ChatRichText({ text, agentId }: { text: string; agentId?: string | null
       ]}
     >
       {content}
+    </View>
+  );
+}
+
+// Let nested horizontal scrollers consume gestures even at their edges.
+const isolatedHorizontalScroll = Platform.OS === "web"
+  ? ({ overscrollBehaviorX: "contain", touchAction: "pan-x" } as never)
+  : undefined;
+
+function ComposerToolbarLeft({ compact, children }: { compact: boolean; children: React.ReactNode }) {
+  if (!compact) {
+    return <View style={styles.nativeToolbarLeft}>{children}</View>;
+  }
+  return (
+    <View style={styles.compactToolbarClip} testID="secretary-composer-toolbar">
+      <ScrollView
+        horizontal
+        showsHorizontalScrollIndicator={false}
+        keyboardShouldPersistTaps="handled"
+        style={[styles.compactToolbarScroll, isolatedHorizontalScroll]}
+        contentContainerStyle={styles.nativeToolbarLeftContent}
+      >
+        {children}
+      </ScrollView>
     </View>
   );
 }
@@ -121,6 +188,20 @@ function formatShortTime(iso: string | null): string {
     const d = new Date(iso);
     if (Number.isNaN(d.getTime())) return "";
     return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+  } catch {
+    return "";
+  }
+}
+
+function formatElapsedShort(iso: string | null): string {
+  if (!iso) return "";
+  try {
+    const diffSec = Math.max(0, Math.floor((Date.now() - new Date(iso).getTime()) / 1000));
+    if (!Number.isFinite(diffSec)) return "";
+    if (diffSec < 60) return `${diffSec}s`;
+    const min = Math.floor(diffSec / 60);
+    if (min < 60) return `${min}m`;
+    return `${Math.floor(min / 60)}h${min % 60}m`;
   } catch {
     return "";
   }
@@ -204,90 +285,323 @@ function ProjectChip({
   );
 }
 
-function nodeVisualMeta(node: PlanNode, theme: PluginTheme) {
-  if (node.status === "pending_review") {
-    return { icon: "★", color: "#d97706", bg: "rgba(217, 119, 6, 0.12)", border: "#d97706" };
+function extractAgendaTimeBadge(
+  title: string,
+  now: Date,
+): { label: string; urgent: boolean } | null {
+  const m = title.match(
+    /(明天|后天|今天|(?:本周|下周|周)[一二三四五六日天]?|\d{1,2}月\d{1,2}日)?\s*(上午|下午|晚上|今晚)?\s*(\d{1,2})\s*[:：点]\s*(\d{1,2})?/,
+  );
+  if (!m) return null;
+  const dayWord = m[1] || "";
+  const periodWord = m[2] || "";
+  let hour = Number(m[3]);
+  const minute = m[4] ? Number(m[4]) : 0;
+  if (hour > 23 || minute > 59) return null;
+  if ((periodWord === "下午" || periodWord === "晚上" || periodWord === "今晚") && hour < 12) {
+    hour += 12;
   }
-  if (node.status === "done") {
-    return {
-      icon: node.role === "goal" ? "★" : "✓",
-      color: theme.colors.statusSuccess,
-      bg: "rgba(34, 197, 94, 0.08)",
-      border: theme.colors.statusSuccess,
+  const hh = String(hour).padStart(2, "0");
+  const mm = String(minute).padStart(2, "0");
+  const label = dayWord && dayWord !== "今天" ? `${dayWord} ${hh}:${mm}` : `${hh}:${mm}`;
+  if (dayWord && dayWord !== "今天" && dayWord !== "明天") return { label, urgent: false };
+  const target = new Date(now);
+  if (dayWord === "明天") target.setDate(target.getDate() + 1);
+  target.setHours(hour, minute, 0, 0);
+  const diffMin = (target.getTime() - now.getTime()) / 60000;
+  return { label, urgent: diffMin >= -15 && diffMin <= 45 };
+}
+
+const AGENDA_COMPLETION_MS = 550;
+
+function AgendaRowCollapse({ celebrating, children }: { celebrating: boolean; children: React.ReactNode }) {
+  const height = useRef(0);
+  const progress = useRef(new Animated.Value(0)).current;
+  const [clip, setClip] = useState(false);
+  useEffect(() => {
+    progress.setValue(0);
+    setClip(false);
+    if (!celebrating) return;
+    const clipTimer = setTimeout(() => setClip(true), 430);
+    const animation = Animated.timing(progress, {
+      toValue: 1,
+      duration: AGENDA_COMPLETION_MS,
+      easing: Easing.linear,
+      useNativeDriver: false,
+    });
+    animation.start();
+    return () => {
+      clearTimeout(clipTimer);
+      animation.stop();
     };
+  }, [celebrating, progress]);
+  return (
+    <Animated.View style={celebrating ? {
+      maxHeight: clip ? progress.interpolate({
+        inputRange: [0, 0.78, 1],
+        outputRange: [height.current, height.current, 0],
+      }) : undefined,
+      overflow: clip ? "hidden" : "visible",
+      zIndex: 1,
+    } : undefined}>
+      <View
+        style={styles.agendaMeasuredRow}
+        onLayout={({ nativeEvent: { layout } }) => {
+          if (!celebrating) height.current = layout.height;
+        }}
+      >
+        {children}
+      </View>
+    </Animated.View>
+  );
+}
+
+function LiveRadarDot({ color, size = 6 }: { color: string; size?: number }) {
+  const opacity = useRef(new Animated.Value(1)).current;
+  useEffect(() => {
+    const loop = Animated.loop(
+      Animated.sequence([
+        Animated.timing(opacity, { toValue: 0.25, duration: 750, useNativeDriver: false }),
+        Animated.timing(opacity, { toValue: 1, duration: 750, useNativeDriver: false }),
+      ]),
+    );
+    loop.start();
+    return () => loop.stop();
+  }, [opacity]);
+  return (
+    <Animated.View
+      style={{
+        width: size,
+        height: size,
+        borderRadius: 999,
+        backgroundColor: color,
+        opacity,
+        flexShrink: 0,
+      }}
+    />
+  );
+}
+
+const RUNNING_COLOR = "#2563eb";
+const REVIEW_COLOR = "#d97706";
+
+const ORBIT_SIZE = 18;
+const ORBIT_CENTER = ORBIT_SIZE / 2;
+const WORKER_ORBITS = [
+  { phase: 18, period: 1950, radius: 6.0, diameter: 3.4, direction: 1 },
+  { phase: 70, period: 2850, radius: 7.4, diameter: 2.9, direction: -1 },
+  { phase: 124, period: 3700, radius: 5.4, diameter: 3.1, direction: 1 },
+  { phase: 170, period: 2400, radius: 7.5, diameter: 2.5, direction: -1 },
+  { phase: 233, period: 4250, radius: 6.3, diameter: 2.8, direction: 1 },
+  { phase: 273, period: 3150, radius: 7.3, diameter: 2.6, direction: -1 },
+  { phase: 325, period: 3450, radius: 5.8, diameter: 3.0, direction: 1 },
+] as const;
+
+function WorkerSatellite({ orbit, color }: {
+  orbit: (typeof WORKER_ORBITS)[number];
+  color: string;
+}) {
+  const [rotation] = useState(() => new Animated.Value(0));
+  const { phase, period, radius, diameter, direction } = orbit;
+  const rotate = useMemo(() => rotation.interpolate({
+    inputRange: [0, 1],
+    outputRange: [`${phase}deg`, `${phase + direction * 360}deg`],
+  }), [direction, phase, rotation]);
+
+  useEffect(() => {
+    const loop = Animated.loop(
+      Animated.timing(rotation, {
+        toValue: 1,
+        duration: period,
+        easing: Easing.linear,
+        useNativeDriver: Platform.OS !== "web",
+        isInteraction: false,
+      }),
+    );
+    loop.start();
+    return () => loop.stop();
+  }, [period, rotation]);
+
+  return (
+    <Animated.View
+      testID="secretary-leader-rotor"
+      style={[StyleSheet.absoluteFillObject, { transform: [{ rotate }] }]}
+    >
+      <View
+        testID="secretary-leader-satellite"
+        style={[
+          styles.orbitSatellite,
+          {
+            backgroundColor: color,
+            width: diameter,
+            height: diameter,
+            borderRadius: diameter / 2,
+            left: ORBIT_CENTER + radius - diameter / 2,
+            top: ORBIT_CENTER - diameter / 2,
+          },
+        ]}
+      />
+    </Animated.View>
+  );
+}
+
+function OrbitalAgentRing({ count, color }: { count: number; color: string }) {
+  const satelliteCount = Math.min(Math.max(count, 0), WORKER_ORBITS.length);
+  return (
+    <View testID="secretary-leader-orbit" style={styles.rosterIndicator} pointerEvents="none">
+      <View style={styles.orbitTrack} />
+      <View style={styles.orbitCore} />
+      {WORKER_ORBITS.slice(0, satelliteCount).map((orbit) => (
+        <WorkerSatellite key={orbit.phase} orbit={orbit} color={color} />
+      ))}
+    </View>
+  );
+}
+
+function LeaderWorkerIndicator({ count, textColor }: { count: number; textColor: string }) {
+  return (
+    <View style={styles.rosterOrbitGroup}>
+      <OrbitalAgentRing count={count} color={RUNNING_COLOR} />
+      {count > 0 ? (
+        <Text
+          testID="secretary-leader-worker-count"
+          accessibilityLabel={`${count} 个活跃 Worker`}
+          style={[styles.rosterWorkerCount, { color: textColor }]}
+        >
+          {count}
+        </Text>
+      ) : null}
+    </View>
+  );
+}
+
+function ShimmerProgressTrack({
+  done,
+  total,
+  running,
+  color,
+  trackColor,
+}: Pick<LeaderRosterEntry, "done" | "total"> & {
+  running: boolean;
+  color: string;
+  trackColor: string;
+}) {
+  const [sweepWidth, setSweepWidth] = useState(0);
+  const [sweep] = useState(() => new Animated.Value(0));
+  useEffect(() => {
+    if (!running || sweepWidth <= 0) return;
+    sweep.setValue(0);
+    const loop = Animated.loop(
+      Animated.timing(sweep, {
+        toValue: 1,
+        duration: 2200,
+        easing: Easing.linear,
+        useNativeDriver: Platform.OS !== "web",
+        isInteraction: false,
+      }),
+    );
+    loop.start();
+    return () => loop.stop();
+  }, [running, sweep, sweepWidth]);
+
+  const progress = total > 0 ? Math.min((done / total) * 100, 100) : 0;
+  const useFullTrack = running && progress === 0;
+  const highlightWidth = Math.min(42, sweepWidth);
+  return (
+    <View
+      testID="secretary-leader-track"
+      style={[styles.rosterTrack, { backgroundColor: trackColor }]}
+    >
+      <View
+        onLayout={
+          running ? ({ nativeEvent: { layout } }) => setSweepWidth(layout.width) : undefined
+        }
+        style={[
+          styles.rosterTrackFill,
+          {
+            width: useFullTrack ? "100%" : `${progress}%`,
+            backgroundColor: useFullTrack ? "rgba(37, 99, 235, 0.24)" : color,
+          },
+        ]}
+      >
+        {running && sweepWidth > 0 ? (
+          <Animated.View
+            testID="secretary-leader-shimmer"
+            pointerEvents="none"
+            style={[
+              styles.rosterShimmer,
+              {
+                width: highlightWidth,
+                transform: [
+                  {
+                    translateX: sweep.interpolate({
+                      inputRange: [0, 1],
+                      outputRange: [-highlightWidth, sweepWidth],
+                    }),
+                  },
+                ],
+              },
+            ]}
+          >
+            <View style={styles.rosterShimmerHighlight} />
+          </Animated.View>
+        ) : null}
+      </View>
+    </View>
+  );
+}
+
+function rosterStateMeta(state: LeaderRosterEntry["liveState"], theme: PluginTheme) {
+  switch (state) {
+    case "needs_input":
+      return { label: "待回复", color: "#ea580c", pulsing: true };
+    case "running":
+      return { label: "运行中", color: RUNNING_COLOR, pulsing: false };
+    case "pending_review":
+      return { label: "待验收", color: REVIEW_COLOR, pulsing: true };
+    case "failed":
+      return { label: "异常", color: theme.colors.statusDanger, pulsing: false };
+    case "attention":
+      return { label: "待查看", color: REVIEW_COLOR, pulsing: false };
+    case "idle":
+      return { label: null, color: theme.colors.statusSuccess, pulsing: false };
   }
-  if (node.status === "in_progress") {
-    return { icon: "●", color: "#2563eb", bg: "rgba(37, 99, 235, 0.1)", border: "#2563eb" };
-  }
-  if (node.status === "failed") {
-    return {
-      icon: "×",
-      color: theme.colors.statusDanger,
-      bg: "rgba(239, 68, 68, 0.1)",
-      border: theme.colors.statusDanger,
-    };
-  }
-  return {
-    icon: node.role === "goal" ? "☆" : "○",
-    color: theme.colors.foregroundMuted,
-    bg: theme.colors.surface0,
-    border: theme.colors.border,
-  };
 }
 
 function RightProgressMapPane({
-  itemsWithPlans,
-  focusedWsId,
+  leaderRoster,
+  activeEntry,
+  runningLeaderCount,
   onSelectWsId,
   onOpenWorkspace,
+  onOpenLightbox,
+  onReviewed,
   onClose,
+  fullWidth,
   theme,
 }: {
-  itemsWithPlans: readonly SecretaryInboxItem[];
-  focusedWsId: string | null;
+  leaderRoster: readonly LeaderRosterEntry[];
+  activeEntry: LeaderRosterEntry | null;
+  runningLeaderCount: number;
   onSelectWsId: (wsId: string) => void;
   onOpenWorkspace: (wsId: string) => void;
-  onClose: () => void;
+  onOpenLightbox: (dataUrl: string, caption: string) => void;
+  onReviewed: () => void;
+  onClose?: () => void;
+  fullWidth: boolean;
   theme: PluginTheme;
 }) {
-  const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
-
-  const activeItem = useMemo(() => {
-    if (itemsWithPlans.length === 0) return null;
-    return (
-      itemsWithPlans.find((i) => i.workspaceId === focusedWsId) ?? itemsWithPlans[0] ?? null
-    );
-  }, [focusedWsId, itemsWithPlans]);
-
-  const plan = activeItem?.plan ?? null;
-  const progress = useMemo(
-    () => (plan ? summarizePlanProgress(plan.nodes) : null),
-    [plan],
-  );
-  const layers = useMemo(() => (plan ? computePlanLayers(plan.nodes) : []), [plan]);
-  const goalNode = useMemo(
-    () => plan?.nodes.find((n) => n.role === "goal") ?? null,
-    [plan],
-  );
-  const selectedNode = useMemo(
-    () =>
-      selectedNodeId && plan
-        ? plan.nodes.find((n) => n.id === selectedNodeId) ?? null
-        : null,
-    [plan, selectedNodeId],
-  );
-
-  // Reset node selection when switching task
-  useEffect(() => {
-    setSelectedNodeId(null);
-  }, [activeItem?.workspaceId]);
-
-  const pct = progress && progress.total > 0 ? Math.round((progress.done / progress.total) * 100) : 0;
+  const [hoveredWsId, setHoveredWsId] = useState<string | null>(null);
+  const activeRunning = activeEntry?.liveState === "running";
+  const plan = activeEntry?.plan ?? null;
 
   return (
     <View
+      testID="secretary-map-pane"
       style={[
         styles.rightPane,
+        fullWidth && styles.fullWidthPane,
+        fullWidth && { borderLeftWidth: 0 },
         { backgroundColor: theme.colors.surface0, borderLeftColor: theme.colors.border },
       ]}
     >
@@ -295,186 +609,176 @@ function RightProgressMapPane({
       <View style={[styles.rightPaneHeader, { borderBottomColor: theme.colors.border }]}>
         <View style={styles.rightPaneTitleRow}>
           <Text style={[styles.rightPaneTitle, { color: theme.colors.foreground }]}>进展图</Text>
-          {progress ? (
-            <Text style={[styles.rightPaneCount, { color: theme.colors.foregroundMuted }]}>
-              {progress.done}/{progress.total}
-            </Text>
+          {runningLeaderCount > 0 ? (
+            <View
+              style={[
+                styles.rightLiveBadge,
+                { backgroundColor: "rgba(37, 99, 235, 0.08)" },
+              ]}
+            >
+              <LiveRadarDot color="#2563eb" size={5} />
+              <Text style={[styles.rightLiveBadgeText, { color: "#2563eb" }]}>
+                {runningLeaderCount} 运行中
+              </Text>
+            </View>
           ) : null}
         </View>
-        <View style={styles.rightPaneHeaderActions}>
-          {activeItem ? (
-            <Pressable onPress={() => onOpenWorkspace(activeItem.workspaceId)} hitSlop={6}>
-              <Text style={[styles.inlineMapToggle, { color: theme.colors.accent }]}>原现场 →</Text>
+        {onClose ? (
+          <View style={styles.rightPaneHeaderActions}>
+            <Pressable onPress={onClose} hitSlop={6}>
+              <Text style={[styles.rightPaneClose, { color: theme.colors.foregroundMuted }]}>×</Text>
             </Pressable>
-          ) : null}
-          <Pressable onPress={onClose} hitSlop={6}>
-            <Text style={[styles.rightPaneClose, { color: theme.colors.foregroundMuted }]}>×</Text>
-          </Pressable>
-        </View>
+          </View>
+        ) : null}
       </View>
 
-      {/* Task Switcher Pills when multiple tasks have Progress Maps */}
-      {itemsWithPlans.length > 1 ? (
-        <View style={[styles.rightPaneTabs, { borderBottomColor: theme.colors.border }]}>
-          {itemsWithPlans.map((it) => {
-            const isSel = it.workspaceId === activeItem?.workspaceId;
-            return (
-              <Pressable
-                key={it.workspaceId}
-                onPress={() => onSelectWsId(it.workspaceId)}
-                style={[
-                  styles.rightPaneTabPill,
-                  {
-                    backgroundColor: isSel ? theme.colors.surface2 : theme.colors.surface1,
-                    borderColor: isSel ? theme.colors.accent : theme.colors.border,
-                  },
-                ]}
-              >
-                <Text
-                  numberOfLines={1}
-                  style={[
-                    styles.rightPaneTabText,
-                    { color: isSel ? theme.colors.foreground : theme.colors.foregroundMuted },
-                  ]}
+      <ScrollView
+        testID="secretary-leader-roster"
+        style={[styles.rosterScroll, { borderBottomColor: theme.colors.border }]}
+        contentContainerStyle={styles.rosterContent}
+      >
+        {leaderRoster.map((entry) => {
+          const isSel = entry.workspaceId === activeEntry?.workspaceId;
+          const isHov = hoveredWsId === entry.workspaceId;
+          const running = entry.liveState === "running";
+          const state = rosterStateMeta(entry.liveState, theme);
+          const elapsed = running ? formatElapsedShort(entry.startedAt) : "";
+          const label = running
+            ? [entry.activityLabel || state.label, elapsed].filter(Boolean).join(" · ")
+            : state.label;
+          const barColor =
+            running || entry.liveState === "failed" || entry.liveState === "pending_review"
+              ? state.color
+              : theme.colors.statusSuccess;
+          const select = () => onSelectWsId(entry.workspaceId);
+          return (
+            <View
+              key={entry.workspaceId}
+              testID={`secretary-leader-row-${entry.workspaceId}`}
+              {...(!fullWidth ? ({
+                onMouseEnter: () => setHoveredWsId(entry.workspaceId),
+                onMouseLeave: () =>
+                  setHoveredWsId((prev) => (prev === entry.workspaceId ? null : prev)),
+              } as object) : {})}
+              style={[
+                styles.rosterRow,
+                {
+                  backgroundColor: isSel
+                    ? theme.colors.surface2
+                    : isHov
+                      ? theme.colors.surface1
+                      : "transparent",
+                },
+              ]}
+            >
+              <View style={styles.rosterRowTop}>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityState={{ selected: isSel }}
+                  onPress={select}
+                  style={styles.rosterRowMainBtn}
                 >
-                  {it.workspaceTitle}
-                  {it.planProgress ? ` ${it.planProgress}` : ""}
-                </Text>
-              </Pressable>
-            );
-          })}
-        </View>
-      ) : null}
+                  {running ? (
+                    <LeaderWorkerIndicator count={entry.runningWorkerCount} textColor={theme.colors.foreground} />
+                  ) : (
+                    <View style={styles.rosterIndicator}>
+                      {state.pulsing ? (
+                        <LiveRadarDot color={state.color} />
+                      ) : (
+                        <View style={[styles.rosterStaticDot, { backgroundColor: state.color }]} />
+                      )}
+                    </View>
+                  )}
+                  <Text
+                    numberOfLines={1}
+                    style={[
+                      styles.rosterTitle,
+                      {
+                        color: theme.colors.foreground,
+                        fontWeight: isSel ? "600" : "500",
+                      },
+                    ]}
+                  >
+                    {entry.workspaceTitle}
+                  </Text>
+                  <Text
+                    testID={`secretary-leader-state-${entry.liveState}`}
+                    numberOfLines={1}
+                    style={[styles.rosterMeta, { color: state.color }]}
+                  >
+                    {label}
+                  </Text>
+                </Pressable>
+                {isHov ? (
+                  <Pressable
+                    accessibilityRole="button"
+                    onPress={() => onOpenWorkspace(entry.workspaceId)}
+                    hitSlop={6}
+                  >
+                    <Text style={[styles.rosterJumpHover, { color: theme.colors.accent }]}>
+                      原现场 →
+                    </Text>
+                  </Pressable>
+                ) : entry.total > 0 ? (
+                  <Pressable onPress={select}>
+                    <Text
+                      style={[
+                        styles.rosterProgressText,
+                        {
+                          color: isSel ? theme.colors.foreground : theme.colors.foregroundMuted,
+                        },
+                      ]}
+                    >
+                      {entry.done}/{entry.total}
+                    </Text>
+                  </Pressable>
+                ) : null}
+                {fullWidth ? (
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel={`打开「${entry.workspaceTitle}」原现场`}
+                    onPress={() => onOpenWorkspace(entry.workspaceId)}
+                    style={styles.rosterJumpTouch}
+                  >
+                    <Text style={[styles.rosterJumpHover, { color: theme.colors.accent }]}>→</Text>
+                  </Pressable>
+                ) : null}
+              </View>
 
-      {!activeItem || !plan ? (
+              <Pressable onPress={select}>
+                <ShimmerProgressTrack
+                  done={entry.done}
+                  total={entry.total}
+                  running={running}
+                  color={barColor}
+                  trackColor={theme.colors.surface1}
+                />
+              </Pressable>
+            </View>
+          );
+        })}
+      </ScrollView>
+
+      {!activeEntry || !plan ? (
         <View style={styles.rightPaneEmpty}>
           <Text style={[styles.emptyDesc, { color: theme.colors.foregroundMuted }]}>
-            当前消息流中的任务暂无进展图
+            {leaderRoster.length === 0
+              ? "暂无 Leader 进展"
+              : activeEntry && activeRunning
+                ? `「${activeEntry.workspaceTitle}」正在推进中，尚未创建进展图节点`
+                : "当前选中的 Leader 暂无进展图"}
           </Text>
         </View>
       ) : (
-        <ScrollView style={styles.fullScroll} contentContainerStyle={styles.rightPaneScroll}>
-          {/* Compact Task Summary Strip */}
-          <View
-            style={[
-              styles.rightPaneSummary,
-              { backgroundColor: theme.colors.surface1, borderColor: theme.colors.border },
-            ]}
-          >
-            <View style={styles.rightPaneSummaryTop}>
-              <Text
-                numberOfLines={1}
-                style={[styles.rightPaneTaskName, { color: theme.colors.foreground }]}
-              >
-                {activeItem.workspaceTitle}
-              </Text>
-              <Text style={[styles.inlineMapCount, { color: theme.colors.foregroundMuted }]}>
-                {pct}%
-              </Text>
-            </View>
-            <View style={[styles.rightPaneTrack, { backgroundColor: theme.colors.surface2 }]}>
-              <View
-                style={[
-                  styles.inlineMapFill,
-                  {
-                    width: `${pct}%`,
-                    backgroundColor:
-                      progress && progress.failed > 0
-                        ? theme.colors.statusDanger
-                        : goalNode?.status === "pending_review"
-                          ? "#d97706"
-                          : theme.colors.statusSuccess,
-                  },
-                ]}
-              />
-            </View>
-            {goalNode ? (
-              <Text style={[styles.rightPaneGoalText, { color: theme.colors.foregroundMuted }]}>
-                ★ {goalNode.title}
-              </Text>
-            ) : null}
-          </View>
-
-          {/* Vertical Pure Node Flowchart (clean top-to-bottom DAG) */}
-          <View style={styles.verticalDag}>
-            {layers.map((layer, lIdx) => (
-              <React.Fragment key={lIdx}>
-                {lIdx > 0 ? (
-                  <Text style={[styles.verticalDagArrow, { color: theme.colors.foregroundMuted }]}>
-                    ↓
-                  </Text>
-                ) : null}
-                <View style={styles.verticalDagRow}>
-                  {layer.nodes.map((node) => {
-                    const vm = nodeVisualMeta(node, theme);
-                    const isSel = selectedNodeId === node.id;
-                    return (
-                      <Pressable
-                        key={node.id}
-                        onPress={() =>
-                          setSelectedNodeId((prev) => (prev === node.id ? null : node.id))
-                        }
-                        style={[
-                          styles.verticalDagNode,
-                          {
-                            backgroundColor: vm.bg,
-                            borderColor: isSel ? theme.colors.accent : vm.border,
-                          },
-                        ]}
-                      >
-                        <Text style={[styles.inlineMapNodeIcon, { color: vm.color }]}>
-                          {vm.icon}
-                        </Text>
-                        <Text
-                          numberOfLines={2}
-                          style={[styles.inlineMapNodeTitle, { color: theme.colors.foreground }]}
-                        >
-                          {node.title}
-                        </Text>
-                      </Pressable>
-                    );
-                  })}
-                </View>
-              </React.Fragment>
-            ))}
-          </View>
-
-          {selectedNode ? (
-            <View
-              style={[
-                styles.inlineNodeDetail,
-                { backgroundColor: theme.colors.surface1, borderColor: theme.colors.border },
-              ]}
-            >
-              <View style={styles.inlineNodeDetailHead}>
-                <Text style={[styles.inlineNodeDetailTitle, { color: theme.colors.foreground }]}>
-                  {selectedNode.role === "goal" ? "★ " : ""}
-                  {selectedNode.title}
-                </Text>
-                <Pressable onPress={() => setSelectedNodeId(null)} hitSlop={6}>
-                  <Text style={[styles.inlineMapToggle, { color: theme.colors.foregroundMuted }]}>
-                    ×
-                  </Text>
-                </Pressable>
-              </View>
-              {selectedNode.goal ? (
-                <Text style={[styles.inlineNodeDetailText, { color: theme.colors.foregroundMuted }]}>
-                  目标：{selectedNode.goal}
-                </Text>
-              ) : null}
-              {selectedNode.verificationSummary ? (
-                <Text style={[styles.inlineNodeDetailText, { color: theme.colors.foreground }]}>
-                  验证：{selectedNode.verificationSummary}
-                </Text>
-              ) : null}
-              {selectedNode.failureReason ? (
-                <Text style={[styles.inlineNodeDetailText, { color: theme.colors.statusDanger }]}>
-                  原因：{selectedNode.failureReason}
-                </Text>
-              ) : null}
-            </View>
-          ) : null}
-        </ScrollView>
+        <TaskProgressMapView
+          key={activeEntry.workspaceId}
+          plan={plan}
+          theme={theme}
+          showHeaderSummary={false}
+          liveActivityLabel={activeRunning ? activeEntry.activityLabel : undefined}
+          onOpenLightbox={onOpenLightbox}
+          onReviewed={onReviewed}
+        />
       )}
     </View>
   );
@@ -500,20 +804,39 @@ type MergedFeedEntry =
       receipt: RoutingReceipt;
     };
 
+const secretaryPageModes = ["agenda", "feed", "map"] as const;
+type SecretaryPageIndex = 0 | 1 | 2;
+let handledAgendaFocusSeq = 0;
+
 export function SecretaryScreen({ theme, navigation }: PluginScreenProps) {
   const { width: viewportWidth } = useWindowDimensions();
   const isCompact = viewportWidth < 640;
-  const canSplitMap = viewportWidth >= 1024;
+  const useMobilePager = viewportWidth < 900;
+  const useTabletSplit = viewportWidth >= 900 && viewportWidth < 1024;
   const paseo = usePaseo();
   const fetchAgenda = useRpc(listAgendaRpc);
   const upsertAgenda = useRpc(upsertAgendaItemRpc);
   const deleteAgenda = useRpc(deleteAgendaItemRpc);
+  const listMemos = useRpc(listMemoDocsRpc);
+  const getMemo = useRpc(getMemoDocRpc);
+  const saveMemo = useRpc(saveMemoDocRpc);
+  const saveMemoImage = useRpc(saveMemoImageRpc);
+  const readMemoImage = useRpc(readMemoImageRpc);
+  const readMemoImageByPath = useCallback(
+    (relativePath: string) => readMemoImage({ relativePath }),
+    [readMemoImage],
+  );
+  const deleteMemo = useRpc(deleteMemoDocRpc);
+  const promoteMemo = useRpc(promoteMemoTaskRpc);
   const fetchFeed = useRpc(getSecretaryFeedRpc);
+  const fetchModelCatalog = useRpc(getSecretaryModelCatalogRpc);
+  const updateModelRpc = useRpc(updateSecretaryModelRpc);
   const sendMessageRpc = useRpc(sendSecretaryMessageRpc);
   const updateJevRpc = useRpc(updateJevConfigRpc);
   const reviewGoal = useRpc(reviewGoalRpc);
   const markReadRpc = useRpc(markInboxReadRpc);
   const clearReadRpc = useRpc(clearReadInboxRpc);
+  const hostToast = PluginUi.useToast();
 
   const allProjectsQuery = useMemo(
     (): Query<PluginProjectSnapshot> & { groupBy?: undefined } => ({
@@ -524,26 +847,82 @@ export function SecretaryScreen({ theme, navigation }: PluginScreenProps) {
   const projectRefs = useProjects(allProjectsQuery);
   const feedScrollRef = useRef<ScrollView | null>(null);
   const screenRootRef = useRef<View | null>(null);
+  const composerInputRef = useRef<TextInput | null>(null);
+  const lastFocusSeqRef = useRef<number>(getSecretaryFocusSeq());
 
-  const [viewMode, setViewMode] = useState<"feed" | "agenda">("feed");
+  const [mobilePageIndex, setMobilePageIndex] = useState<SecretaryPageIndex>(1);
+  const [tabletView, setTabletView] = useState<"feed" | "map">("feed");
+  const viewMode = useMobilePager
+    ? secretaryPageModes[mobilePageIndex]
+    : useTabletSplit ? tabletView : "feed";
+  const [screenWidth, setScreenWidth] = useState(viewportWidth);
+  const pageWidth = screenWidth || viewportWidth;
+  const pagerRef = useRef<ScrollView | null>(null);
+  const requestedMobilePage = useRef<SecretaryPageIndex>(1);
+  const initialPagerOffset = useRef({ x: pageWidth, y: 0 });
+  const pagerSettleTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [leftAgendaOpen, setLeftAgendaOpen] = useState(true);
   const [rightMapOpen, setRightMapOpen] = useState(true);
+  const [selectedAgendaId, setSelectedAgendaId] = useState<string | null>(null);
+  const [agendaDraftTitle, setAgendaDraftTitle] = useState("");
+  const [agendaDraftNotes, setAgendaDraftNotes] = useState("");
+  const [agendaDraftDue, setAgendaDraftDue] = useState("");
+  const [savingAgendaEdit, setSavingAgendaEdit] = useState(false);
+  const [showProcessed, setShowProcessed] = useState(false);
   const [focusedMapWsId, setFocusedMapWsId] = useState<string | null>(null);
   const [expandedReadWsIds, setExpandedReadWsIds] = useState<readonly string[]>([]);
   const [agenda, setAgenda] = useState<AgendaDocument | null>(null);
+  const latestAgenda = useRef<AgendaDocument | null>(null);
+  const latestAgendaUpsert = useRef(upsertAgenda);
+  const reportBackgroundCompletionFailure = useRef((error: unknown) => {
+    hostToast.show(error instanceof Error ? error.message : String(error), { variant: "error" });
+  });
+  const [agendaBucket, setAgendaBucket] = useState<AgendaBucket>("today");
+  const [memoDocs, setMemoDocs] = useState<MemoDocSummary[] | null>(null);
+  const memoWatchSequence = useRef(0);
+  const [memoDocId, setMemoDocId] = useState<string | null>(null);
+  const [memoDoc, setMemoDoc] = useState<MemoDoc | null>(null);
+  const [memoLoadError, setMemoLoadError] = useState<string | null>(null);
+  const [creatingMemo, setCreatingMemo] = useState(false);
+  const missingMemoIds = useRef(new Set<string>());
+  const memoNavigation = useRef(0);
+  const memoEditor = useRef<MemoEditorHandle>(null);
+  const memoFetchSequence = useRef(0);
+  const agendaPaneWidth = useRef(new Animated.Value(264)).current;
+  const [agendaClock, setAgendaClock] = useState(Date.now);
+  const [todayDoneOpen, setTodayDoneOpen] = useState(false);
+  const agendaBadgeScale = useRef(new Animated.Value(1)).current;
+  const previousTodayDoneIds = useRef<Set<string> | null>(null);
+  const [celebratingIds, setCelebratingIds] = useState<ReadonlySet<string>>(() => new Set());
+  const completionTimers = useRef(new Map<string, ReturnType<typeof setTimeout> | null>());
+  const agendaMounted = useRef(false);
   const [inboxItems, setInboxItems] = useState<readonly SecretaryInboxItem[]>([]);
   const [secretaryMessages, setSecretaryMessages] = useState<readonly SecretaryChatMessage[]>([]);
   const [secretaryAgentId, setSecretaryAgentId] = useState<string | null>(null);
   const [secretaryStatus, setSecretaryStatus] = useState<
     "not_started" | "idle" | "running" | "error"
   >("not_started");
+  const [secretaryActivityLabel, setSecretaryActivityLabel] = useState<string | null>(null);
   const [receipts, setReceipts] = useState<readonly RoutingReceipt[]>([]);
+  const [leaderRoster, setLeaderRoster] = useState<readonly LeaderRosterEntry[]>([]);
+  const [runningLeaders, setRunningLeaders] = useState<readonly RunningLeader[]>([]);
+  const [mentionableLeaders, setMentionableLeaders] = useState<readonly MentionableLeader[]>([]);
   const [jevStatus, setJevStatus] = useState<JevStatus | null>(null);
   const [runningCount, setRunningCount] = useState(0);
   const [loadingFeed, setLoadingFeed] = useState(false);
+  const feedRequestSequence = useRef(0);
+  const appliedFeedSequence = useRef(0);
   const [lastWsId, setLastWsId] = useState<string | null>(() => getLastWorkspaceId());
 
   const [quoteTargetWsId, setQuoteTargetWsId] = useState<string | null>(null);
   const [composerText, setComposerText] = useState("");
+  const [composerFocused, setComposerFocused] = useState(false);
+  const [composerHeight, setComposerHeight] = useState(24);
+  const [compactComposerHeight, setCompactComposerHeight] = useState(24);
+  const [mentionIdx, setMentionIdx] = useState(0);
+  const [pastedImages, setPastedImages] = useState<
+    readonly { id: string; dataUrl: string; data: string; mimeType: string }[]
+  >([]);
   const [sending, setSending] = useState(false);
 
   const [jevEditorOpen, setJevEditorOpen] = useState(false);
@@ -553,24 +932,141 @@ export function SecretaryScreen({ theme, navigation }: PluginScreenProps) {
   );
   const [savingJev, setSavingJev] = useState(false);
 
-  const [newAgendaTitle, setNewAgendaTitle] = useState("");
+  const [openComposerPopover, setOpenComposerPopover] = useState<
+    "model" | "thinking" | "mode" | null
+  >(null);
+  const [modelSearch, setModelSearch] = useState("");
+  const [currentModel, setCurrentModel] = useState<SecretaryCurrentModel | null>(null);
+  const [modelProfiles, setModelProfiles] = useState<readonly SecretaryProfileOption[]>([]);
+  const [modelProviders, setModelProviders] = useState<readonly SecretaryProviderOption[]>([]);
+  const [loadingModels, setLoadingModels] = useState(false);
+  const [savingModel, setSavingModel] = useState(false);
+
   const [dispatchingItemId, setDispatchingItemId] = useState<string | null>(null);
   const [dispatchBusy, setDispatchBusy] = useState(false);
-  const [doneExpanded, setDoneExpanded] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
   const [lightbox, setLightbox] = useState<{ dataUrl: string; caption: string } | null>(null);
 
-  // Track active status so Cmd+M knows to toggle back to the last workspace
+  const focusComposer = useCallback(() => {
+    const attempt = () => {
+      try {
+        const node = composerInputRef.current as unknown as {
+          focus?: (options?: { preventScroll: boolean }) => void;
+          style?: { setProperty?: (k: string, v: string, p?: string) => void };
+        } | null;
+        node?.style?.setProperty?.("outline", "none", "important");
+        node?.style?.setProperty?.("box-shadow", "none", "important");
+        if (Platform.OS === "web") node?.focus?.({ preventScroll: true });
+        else node?.focus?.();
+      } catch {
+        // Ignore if unmounted
+      }
+    };
+    if (typeof requestAnimationFrame === "function") {
+      requestAnimationFrame(attempt);
+    }
+    setTimeout(attempt, 60);
+  }, []);
+
+  const loadModelCatalog = useCallback(async () => {
+    setLoadingModels(true);
+    try {
+      const res = await fetchModelCatalog({});
+      setCurrentModel(res.current);
+      setModelProfiles(res.profiles);
+      setModelProviders(res.providers);
+    } catch {
+      // Ignore transient catalog fetch errors
+    } finally {
+      setLoadingModels(false);
+    }
+  }, [fetchModelCatalog]);
+
+  const clearPagerSettle = useCallback(() => {
+    if (pagerSettleTimer.current !== null) clearTimeout(pagerSettleTimer.current);
+    pagerSettleTimer.current = null;
+  }, []);
+
+  useLayoutEffect(() => {
+    if (!useMobilePager || !pagerRef.current) return;
+    const pager = pagerRef.current;
+    if (Platform.OS === "web") {
+      // React Native Web adds snap targets around each child when pagingEnabled is set.
+      const content = pager.getInnerViewNode() as {
+        children: ArrayLike<{ style: { scrollSnapStop: string } }>;
+      } | null;
+      for (const page of Array.from(content?.children ?? [])) {
+        page.style.scrollSnapStop = "always";
+      }
+    }
+    // Set the offset before the first paint and restore it after width changes.
+    pager.scrollTo({ x: requestedMobilePage.current * pageWidth, animated: false });
+    setMobilePageIndex(requestedMobilePage.current);
+    return clearPagerSettle;
+  }, [clearPagerSettle, pageWidth, useMobilePager, viewportWidth]);
+
+  const handlePagerScroll = useCallback((event: NativeSyntheticEvent<NativeScrollEvent>) => {
+    const { contentOffset } = event.nativeEvent;
+    clearPagerSettle();
+    pagerSettleTimer.current = setTimeout(() => {
+      pagerSettleTimer.current = null;
+      // Commit only once the native snap or programmatic animation finishes.
+      const page = Math.max(0, Math.min(2, Math.round(contentOffset.x / pageWidth))) as SecretaryPageIndex;
+      requestedMobilePage.current = page;
+      setMobilePageIndex(page);
+      if (page !== 1) {
+        composerInputRef.current?.blur();
+        setOpenComposerPopover(null);
+        setJevEditorOpen(false);
+      }
+    }, 120);
+  }, [clearPagerSettle, pageWidth]);
+
+  const scrollToMobilePage = useCallback((page: SecretaryPageIndex) => {
+    clearPagerSettle();
+    requestedMobilePage.current = page;
+    pagerRef.current?.scrollTo({ x: page * pageWidth, animated: true });
+  }, [clearPagerSettle, pageWidth]);
+
+  const showAgenda = useCallback(() => {
+    setLeftAgendaOpen(true);
+    if (useMobilePager) scrollToMobilePage(0);
+  }, [scrollToMobilePage, useMobilePager]);
+
   useEffect(() => {
     setSecretaryScreenActive(true);
-    const unsub = subscribeSecretaryNav(() => {
-      setLastWsId(getLastWorkspaceId());
-    });
-    return () => {
-      setSecretaryScreenActive(false);
-      unsub();
-    };
+    return () => setSecretaryScreenActive(false);
   }, []);
+
+  useEffect(() => {
+    void loadModelCatalog();
+  }, [loadModelCatalog]);
+
+  const didHandleInitialFocus = useRef(false);
+  useEffect(() => {
+    const syncNavigation = () => {
+      setLastWsId(getLastWorkspaceId());
+      const agendaSeq = getSecretaryAgendaFocusSeq();
+      if (agendaSeq !== handledAgendaFocusSeq) {
+        handledAgendaFocusSeq = agendaSeq;
+        showAgenda();
+        return;
+      }
+      const seq = getSecretaryFocusSeq();
+      if (seq !== lastFocusSeqRef.current) {
+        lastFocusSeqRef.current = seq;
+        if (useMobilePager) scrollToMobilePage(1);
+        else setTabletView("feed");
+        focusComposer();
+      }
+    };
+    if (!didHandleInitialFocus.current) {
+      didHandleInitialFocus.current = true;
+      if (getSecretaryAgendaFocusSeq() !== handledAgendaFocusSeq) syncNavigation();
+      else if (!useMobilePager) focusComposer();
+    }
+    return subscribeSecretaryNav(syncNavigation);
+  }, [focusComposer, scrollToMobilePage, showAgenda, useMobilePager]);
 
   // Delegated click-to-zoom for any <img> inside the Secretary feed
   useEffect(() => {
@@ -609,23 +1105,119 @@ export function SecretaryScreen({ theme, navigation }: PluginScreenProps) {
     }, 2800);
   }, []);
 
+  const updateAgenda = useCallback((next: AgendaDocument) => {
+    if (latestAgenda.current && next.revision < latestAgenda.current.revision) return;
+    latestAgenda.current = next;
+    setAgenda(next);
+  }, []);
+
+  useEffect(() => {
+    latestAgendaUpsert.current = upsertAgenda;
+    reportBackgroundCompletionFailure.current = (error) => {
+      hostToast.show(error instanceof Error ? error.message : String(error), { variant: "error" });
+    };
+  }, [hostToast, upsertAgenda]);
+
+  useEffect(() => {
+    agendaMounted.current = true;
+    const timers = completionTimers.current;
+    return () => {
+      agendaMounted.current = false;
+      for (const [id, timer] of timers) {
+        if (timer === null) continue;
+        clearTimeout(timer);
+        const item = latestAgenda.current?.items.find((entry) => entry.id === id);
+        if (item && item.status !== "done" && item.bucket !== "memo") {
+          void latestAgendaUpsert.current({ id, title: item.title, status: "done" })
+            .catch((error: unknown) => reportBackgroundCompletionFailure.current(error));
+        }
+      }
+      timers.clear();
+    };
+  }, []);
+
+  useEffect(() => {
+    let timer: ReturnType<typeof setTimeout>;
+    const tick = () => {
+      const now = Date.now();
+      setAgendaClock(now);
+      timer = setTimeout(tick, 60_000 - (now % 60_000));
+    };
+    tick();
+    return () => clearTimeout(timer);
+  }, []);
+
   const emptySub = useMemo(() => ({}), []);
   useSubscription(
     watchAgendaSubscription,
     emptySub,
     useCallback((event: { agenda: AgendaDocument }) => {
-      setAgenda(event.agenda);
+      updateAgenda(event.agenda);
+    }, [updateAgenda]),
+  );
+  const memoSubscription = useSubscription(
+    watchMemoDocsSubscription,
+    emptySub,
+    useCallback(({ docs }: { docs: MemoDocSummary[] }) => {
+      memoWatchSequence.current++;
+      setMemoDocs(docs);
     }, []),
   );
 
+  useEffect(() => {
+    if (agendaBucket !== "memo") return;
+    let active = true;
+    const sequence = memoWatchSequence.current;
+    void listMemos({}).then(({ docs }) => {
+      if (active && sequence === memoWatchSequence.current) setMemoDocs(docs);
+    }).catch((error: unknown) => {
+      if (active && sequence === memoWatchSequence.current) showToast(String(error));
+    });
+    return () => { active = false; };
+  }, [agendaBucket, listMemos, showToast]);
+
+  const memoSummary = memoDocs?.find(({ id }) => id === memoDocId);
+  useEffect(() => {
+    if (!memoDocId) return;
+    const sequence = ++memoFetchSequence.current;
+    void getMemo({ id: memoDocId }).then(({ doc }) => {
+      if (sequence !== memoFetchSequence.current) return;
+      setMemoLoadError(doc ? null : "这篇备忘已不存在");
+      if (doc) {
+        missingMemoIds.current.delete(memoDocId);
+        setMemoDoc((current) => current?.id === doc.id && current.updatedAt > doc.updatedAt ? current : doc);
+      } else {
+        missingMemoIds.current.add(memoDocId);
+      }
+    }).catch((error: unknown) => {
+      if (sequence === memoFetchSequence.current) setMemoLoadError(String(error));
+    });
+    return () => { memoFetchSequence.current++; };
+  }, [getMemo, memoDocId, memoSummary]);
+
+  useEffect(() => {
+    const target = memoDocId ? (viewportWidth < 1100 ? Math.min(480, viewportWidth - 360) : 520) : 264;
+    const animation = Animated.timing(agendaPaneWidth, {
+      toValue: Math.max(264, Math.min(target, screenWidth - 240)),
+      duration: 200,
+      easing: Easing.out(Easing.cubic),
+      useNativeDriver: false,
+    });
+    animation.start();
+    return () => animation.stop();
+  }, [agendaPaneWidth, memoDocId, screenWidth, viewportWidth]);
+
   const refreshFeed = useCallback(
     async (silent = false) => {
+      const requestSequence = ++feedRequestSequence.current;
       if (!silent) setLoadingFeed(true);
       try {
         const [feedRes, agendaRes] = await Promise.all([
           fetchFeed({}),
-          agenda ? Promise.resolve(null) : fetchAgenda({}),
+          latestAgenda.current ? Promise.resolve(null) : fetchAgenda({}),
         ]);
+        if (requestSequence < appliedFeedSequence.current) return;
+        appliedFeedSequence.current = requestSequence;
         setInboxItems((prev) => {
           const prevUnreadIds = new Set(prev.filter((i) => i.unread).map((i) => i.workspaceId));
           const newlyReadIds = feedRes.inboxItems
@@ -639,17 +1231,21 @@ export function SecretaryScreen({ theme, navigation }: PluginScreenProps) {
         setSecretaryMessages(feedRes.secretaryMessages);
         setSecretaryAgentId(feedRes.secretaryAgentId);
         setSecretaryStatus(feedRes.secretaryStatus);
+        setSecretaryActivityLabel(feedRes.secretaryActivityLabel ?? null);
         setReceipts(feedRes.receipts);
+        setLeaderRoster(feedRes.leaderRoster);
+        setRunningLeaders(feedRes.runningLeaders ?? []);
+        setMentionableLeaders(feedRes.mentionableLeaders ?? []);
         setJevStatus(feedRes.jevStatus);
         setRunningCount(feedRes.runningCount);
-        if (agendaRes) setAgenda(agendaRes.agenda);
+        if (agendaRes) updateAgenda(agendaRes.agenda);
       } catch {
         // Ignore transient fetch errors
       } finally {
         if (!silent) setLoadingFeed(false);
       }
     },
-    [agenda, fetchAgenda, fetchFeed],
+    [fetchAgenda, fetchFeed, updateAgenda],
   );
 
   // Initial load + gentle background refresh every 5s so new Leader notifications arrive live while staying on this screen
@@ -661,13 +1257,22 @@ export function SecretaryScreen({ theme, navigation }: PluginScreenProps) {
     });
   }, [refreshFeed]);
 
+  const runningRosterCount = useMemo(
+    () => leaderRoster.filter((entry) => entry.liveState === "running").length,
+    [leaderRoster],
+  );
   useEffect(() => {
-    const intervalMs = secretaryStatus === "running" ? 1500 : 5000;
+    const intervalMs =
+      secretaryStatus === "running"
+        ? 800
+        : runningRosterCount > 0
+          ? 2500
+          : 5000;
     const timer = setInterval(() => {
       void refreshFeed(true);
     }, intervalMs);
     return () => clearInterval(timer);
-  }, [refreshFeed, secretaryStatus]);
+  }, [refreshFeed, runningRosterCount, secretaryStatus]);
 
   const openWorkspaceById = useCallback(
     (workspaceId: string) => {
@@ -685,36 +1290,258 @@ export function SecretaryScreen({ theme, navigation }: PluginScreenProps) {
     [inboxItems],
   );
 
-  const itemsWithPlans = useMemo(() => {
-    const withPlan = inboxItems.filter((i) => Boolean(i.plan && i.plan.nodes.length > 0));
-    return [...withPlan].sort((a, b) => {
-      if (a.unread !== b.unread) return a.unread ? -1 : 1;
-      return (b.updatedAt ?? "").localeCompare(a.updatedAt ?? "");
-    });
-  }, [inboxItems]);
+  const activeMapEntry = useMemo(
+    () =>
+      leaderRoster.find((entry) => entry.workspaceId === focusedMapWsId) ??
+      leaderRoster.find((entry) => entry.liveState === "running" && entry.plan) ??
+      leaderRoster.find((entry) => entry.plan) ??
+      leaderRoster[0] ??
+      null,
+    [focusedMapWsId, leaderRoster],
+  );
+  const rosterPlanIds = useMemo(
+    () => new Set(leaderRoster.filter((entry) => entry.plan).map((entry) => entry.workspaceId)),
+    [leaderRoster],
+  );
 
-  const showSplitMap = canSplitMap && viewMode === "feed" && rightMapOpen && itemsWithPlans.length > 0;
+  const showLeftAgenda = !useMobilePager && leftAgendaOpen;
+  const showSplitMap = !useMobilePager && !useTabletSplit && rightMapOpen && leaderRoster.length > 0 &&
+    (!showLeftAgenda || !memoDocId || screenWidth >= 1240);
 
-  const quoteTarget: SecretaryInboxItem | null = useMemo(() => {
+  const quoteTarget = useMemo(() => {
     if (!quoteTargetWsId) return null;
-    return inboxItems.find((i) => i.workspaceId === quoteTargetWsId) ?? null;
-  }, [inboxItems, quoteTargetWsId]);
+    const fromMention = mentionableLeaders.find((m) => m.workspaceId === quoteTargetWsId);
+    if (fromMention) return fromMention;
+    const fromInbox = inboxItems.find((i) => i.workspaceId === quoteTargetWsId);
+    if (fromInbox?.agentId) {
+      return {
+        workspaceId: fromInbox.workspaceId,
+        workspaceTitle: fromInbox.workspaceTitle,
+        agentId: fromInbox.agentId,
+        running: false,
+      };
+    }
+    return null;
+  }, [inboxItems, mentionableLeaders, quoteTargetWsId]);
+
+  // Detect active `@query` at the end of composerText for instant Leader @mention autocomplete
+  const activeMentionMatch = useMemo(() => {
+    const m = composerText.match(/(?:^|\s)@([^\s@]*)$/);
+    return m ? { full: m[0], query: m[1] ?? "" } : null;
+  }, [composerText]);
+
+  const filteredMentions = useMemo(() => {
+    if (!activeMentionMatch) return [];
+    const q = activeMentionMatch.query.trim().toLowerCase();
+    return mentionableLeaders.filter(
+      (l) => !q || l.workspaceTitle.toLowerCase().includes(q),
+    );
+  }, [activeMentionMatch, mentionableLeaders]);
+
+  useEffect(() => {
+    setMentionIdx(0);
+  }, [activeMentionMatch?.query]);
+
+  const handlePickMention = useCallback(
+    (leader: MentionableLeader) => {
+      setQuoteTargetWsId(leader.workspaceId);
+      setComposerText((prev) => prev.replace(/(?:^|\s)@([^\s@]*)$/, (m) => (m.startsWith(" ") ? " " : "")).trimStart());
+      setMentionIdx(0);
+      focusComposer();
+    },
+    [focusComposer],
+  );
+
+  // Support Cmd+V / Ctrl+V image pasting anywhere on the Secretary screen (capture phase on window)
+  useEffect(() => {
+    const win =
+      typeof globalThis !== "undefined"
+        ? (globalThis as unknown as {
+            addEventListener?: (t: string, fn: (e: unknown) => void, capture?: boolean) => void;
+            removeEventListener?: (t: string, fn: (e: unknown) => void, capture?: boolean) => void;
+            document?: {
+              activeElement?: unknown;
+              createElement?: (tag: string) => {
+                width: number;
+                height: number;
+                getContext: (kind: string) => { drawImage: (img: unknown, x: number, y: number, w: number, h: number) => void } | null;
+                toDataURL: (mime: string, quality?: number) => string;
+              };
+            };
+            Image?: new () => {
+              onload: (() => void) | null;
+              onerror: (() => void) | null;
+              src: string;
+              naturalWidth: number;
+              naturalHeight: number;
+            };
+          })
+        : null;
+    if (!win?.addEventListener || !win?.removeEventListener) return;
+
+    const compressDataUrlIfNeeded = (
+      dataUrl: string,
+      mimeType: string,
+    ): Promise<{ dataUrl: string; data: string; mimeType: string }> => {
+      const commaIdx = dataUrl.indexOf(",");
+      const rawBase64 = commaIdx >= 0 ? dataUrl.slice(commaIdx + 1) : "";
+      // Keep small images (< 700KB base64) untouched
+      if (!rawBase64 || rawBase64.length < 700_000 || !win.document?.createElement || !win.Image) {
+        return Promise.resolve({ dataUrl, data: rawBase64, mimeType });
+      }
+      const ImageCtor = win.Image;
+      const createElement = win.document.createElement.bind(win.document);
+      return new Promise((resolve) => {
+        try {
+          const img = new ImageCtor();
+          img.onload = () => {
+            try {
+              const maxDim = 1600;
+              const scale = Math.min(1, maxDim / Math.max(img.naturalWidth || 1, img.naturalHeight || 1));
+              const w = Math.max(1, Math.round((img.naturalWidth || 1) * scale));
+              const h = Math.max(1, Math.round((img.naturalHeight || 1) * scale));
+              const canvas = createElement("canvas");
+              canvas.width = w;
+              canvas.height = h;
+              const ctx = canvas.getContext("2d");
+              if (!ctx) {
+                resolve({ dataUrl, data: rawBase64, mimeType });
+                return;
+              }
+              ctx.drawImage(img, 0, 0, w, h);
+              const outMime = "image/jpeg";
+              const outUrl = canvas.toDataURL(outMime, 0.86);
+              const idx = outUrl.indexOf(",");
+              resolve({
+                dataUrl: outUrl,
+                data: idx >= 0 ? outUrl.slice(idx + 1) : rawBase64,
+                mimeType: outMime,
+              });
+            } catch {
+              resolve({ dataUrl, data: rawBase64, mimeType });
+            }
+          };
+          img.onerror = () => resolve({ dataUrl, data: rawBase64, mimeType });
+          img.src = dataUrl;
+        } catch {
+          resolve({ dataUrl, data: rawBase64, mimeType });
+        }
+      });
+    };
+
+    const onPaste = (rawEvt: unknown) => {
+      const evt = rawEvt as {
+        target?: { closest?: (selector: string) => unknown } | null;
+        clipboardData?: {
+          items?: ArrayLike<{ kind?: string; type?: string; getAsFile?: () => Blob | null }>;
+          files?: ArrayLike<Blob & { type?: string; name?: string }>;
+        };
+        preventDefault?: () => void;
+      };
+      // Don't hijack pastes inside other inputs (e.g. agenda quick-add or Jev key input)
+      const activeEl = win.document?.activeElement as
+        | { tagName?: string; closest?: (selector: string) => unknown }
+        | null
+        | undefined;
+      // Window capture runs before the editor's paste listener. Leave editor pastes to it.
+      if (evt.target?.closest?.("[data-memo-rich-editor]") || activeEl?.closest?.("[data-memo-rich-editor]")) return;
+      const isOtherInput =
+        activeEl &&
+        activeEl !== composerInputRef.current &&
+        (activeEl.tagName === "INPUT" || activeEl.tagName === "TEXTAREA");
+      if (isOtherInput) return;
+
+      const items = evt.clipboardData?.items;
+      const imageBlobs: { blob: Blob; mimeType: string }[] = [];
+      if (items) {
+        for (let i = 0; i < items.length; i++) {
+          const item = items[i];
+          if (item && item.kind === "file") {
+            const f = item.getAsFile?.();
+            const mt = item.type || (f as { type?: string } | null)?.type || "";
+            const name = (f as { name?: string } | null)?.name || "";
+            const inferredMime =
+              mt.startsWith("image/")
+                ? mt
+                : /\.(png|jpe?g|webp|gif)$/i.test(name)
+                  ? `image/${name.split(".").pop()!.toLowerCase().replace("jpg", "jpeg")}`
+                  : "";
+            if (f && inferredMime) {
+              imageBlobs.push({ blob: f, mimeType: inferredMime });
+            }
+          }
+        }
+      }
+      if (imageBlobs.length === 0 && evt.clipboardData?.files) {
+        const files = evt.clipboardData.files;
+        for (let i = 0; i < files.length; i++) {
+          const f = files[i];
+          const mt = f?.type || "";
+          const name = f?.name || "";
+          const inferredMime =
+            mt.startsWith("image/")
+              ? mt
+              : /\.(png|jpe?g|webp|gif)$/i.test(name)
+                ? `image/${name.split(".").pop()!.toLowerCase().replace("jpg", "jpeg")}`
+                : "";
+          if (f && inferredMime) {
+            imageBlobs.push({ blob: f, mimeType: inferredMime });
+          }
+        }
+      }
+      if (imageBlobs.length === 0) return;
+
+      evt.preventDefault?.();
+      for (const { blob, mimeType } of imageBlobs) {
+        const reader = new FileReader();
+        reader.onload = () => {
+          const dataUrl = typeof reader.result === "string" ? reader.result : "";
+          if (!dataUrl) return;
+          void compressDataUrlIfNeeded(dataUrl, mimeType).then((compressed) => {
+            if (!compressed.data) return;
+            setPastedImages((prev) =>
+              prev.length >= 6
+                ? prev
+                : [
+                    ...prev,
+                    {
+                      id: `img_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+                      dataUrl: compressed.dataUrl,
+                      data: compressed.data,
+                      mimeType: compressed.mimeType,
+                    },
+                  ],
+            );
+          });
+        };
+        reader.onerror = () => {
+          showToast("读取剪贴板图片失败");
+        };
+        reader.readAsDataURL(blob);
+      }
+    };
+
+    win.addEventListener("paste", onPaste, true);
+    return () => {
+      win.removeEventListener?.("paste", onPaste, true);
+    };
+  }, [showToast]);
 
   const expandedReadSet = useMemo(() => new Set(expandedReadWsIds), [expandedReadWsIds]);
 
   const latestReplyableLeader = useMemo<SecretaryInboxItem | null>(() => {
-    const replyable = inboxItems.filter((i) => Boolean(i.agentId));
+    const replyable = inboxItems.filter((i) => i.unread && Boolean(i.agentId));
     if (replyable.length === 0) return null;
-    const sorted = [...replyable].sort((a, b) => {
-      if (a.unread !== b.unread) return a.unread ? -1 : 1;
-      return (b.updatedAt ?? "").localeCompare(a.updatedAt ?? "");
-    });
+    const sorted = [...replyable].sort((a, b) =>
+      (b.updatedAt ?? "").localeCompare(a.updatedAt ?? ""),
+    );
     return sorted[0] ?? null;
   }, [inboxItems]);
 
   const mergedFeed = useMemo<MergedFeedEntry[]>(() => {
     const entries: MergedFeedEntry[] = [];
     for (const item of inboxItems) {
+      if (!item.unread && !showProcessed) continue;
       entries.push({
         type: "leader",
         key: `leader:${item.workspaceId}`,
@@ -730,17 +1557,19 @@ export function SecretaryScreen({ theme, navigation }: PluginScreenProps) {
         message: msg,
       });
     }
-    for (const rcpt of receipts) {
-      entries.push({
-        type: "receipt",
-        key: `rcpt:${rcpt.id}`,
-        sortTime: rcpt.createdAt,
-        receipt: rcpt,
-      });
+    if (showProcessed) {
+      for (const rcpt of receipts) {
+        entries.push({
+          type: "receipt",
+          key: `rcpt:${rcpt.id}`,
+          sortTime: rcpt.createdAt,
+          receipt: rcpt,
+        });
+      }
     }
     entries.sort((a, b) => a.sortTime.localeCompare(b.sortTime));
     return entries;
-  }, [inboxItems, receipts, secretaryMessages]);
+  }, [inboxItems, receipts, secretaryMessages, showProcessed]);
 
   const handleToggleRead = useCallback(
     async (item: SecretaryInboxItem) => {
@@ -846,11 +1675,15 @@ export function SecretaryScreen({ theme, navigation }: PluginScreenProps) {
 
   const handleSend = useCallback(async () => {
     const clean = composerText.trim();
-    if (!clean || sending) return;
+    const hasImages = pastedImages.length > 0;
+    if ((!clean && !hasImages) || sending) return;
     setSending(true);
     try {
       const res = await sendMessageRpc({
         message: clean,
+        images: hasImages
+          ? pastedImages.map((img) => ({ data: img.data, mimeType: img.mimeType }))
+          : undefined,
         explicitTarget:
           quoteTarget && quoteTarget.agentId
             ? {
@@ -861,6 +1694,7 @@ export function SecretaryScreen({ theme, navigation }: PluginScreenProps) {
             : null,
       });
       setComposerText("");
+      setPastedImages([]);
       setQuoteTargetWsId(null);
 
       if (res.routedTo === "leader") {
@@ -892,7 +1726,47 @@ export function SecretaryScreen({ theme, navigation }: PluginScreenProps) {
     } finally {
       setSending(false);
     }
-  }, [composerText, quoteTarget, refreshFeed, sendMessageRpc, sending, showToast]);
+  }, [composerText, pastedImages, quoteTarget, refreshFeed, sendMessageRpc, sending, showToast]);
+
+  const handleSelectSecretaryModel = useCallback(
+    async (selection: {
+      provider: string;
+      model?: string | null;
+      modeId?: string | null;
+      thinkingOptionId?: string | null;
+      profileName?: string | null;
+    }) => {
+      if (savingModel) return;
+      setSavingModel(true);
+      try {
+        const res = await updateModelRpc({
+          provider: selection.provider,
+          model: selection.model ?? null,
+          modeId: selection.modeId ?? null,
+          thinkingOptionId: selection.thinkingOptionId ?? null,
+          profileName: selection.profileName ?? null,
+        });
+        setCurrentModel(res.current);
+        setOpenComposerPopover(null);
+        setModelSearch("");
+        const label =
+          res.current.profileName ||
+          (res.current.model ? `${res.current.provider}/${res.current.model}` : res.current.provider);
+        showToast(
+          res.recreated
+            ? `秘书已切换至 ${label}（新会话已就绪）`
+            : `秘书模型已切换至 ${label}`,
+        );
+        focusComposer();
+        void refreshFeed(true);
+      } catch (e) {
+        showToast(e instanceof Error ? e.message : String(e));
+      } finally {
+        setSavingModel(false);
+      }
+    },
+    [focusComposer, refreshFeed, savingModel, showToast, updateModelRpc],
+  );
 
   const handleSaveJevKey = useCallback(async () => {
     const key = jevKeyDraft.trim();
@@ -943,41 +1817,153 @@ export function SecretaryScreen({ theme, navigation }: PluginScreenProps) {
     [markReadRpc, refreshFeed, reviewGoal, showToast],
   );
 
-  const handleAddAgenda = useCallback(async () => {
-    const clean = newAgendaTitle.trim();
-    if (!clean) return;
-    setNewAgendaTitle("");
+  const handleOpenAgendaItem = useCallback((item: AgendaItem) => {
+    setSelectedAgendaId((prev) => {
+      if (prev === item.id) return null;
+      setAgendaDraftTitle(item.title);
+      setAgendaDraftNotes(item.notes ?? "");
+      setAgendaDraftDue(item.dueLabel ?? "");
+      return item.id;
+    });
+    setDispatchingItemId((prev) => (prev && prev !== item.id ? null : prev));
+  }, []);
+
+  const handleSaveAgendaDetail = useCallback(
+    async (
+      item: AgendaItem,
+      overrides?: { dueLabel?: string },
+    ) => {
+      const nextTitle = agendaDraftTitle.trim() || item.title;
+      const nextNotes = agendaDraftNotes.trim();
+      const nextDue = (overrides?.dueLabel ?? agendaDraftDue).trim();
+      if (
+        nextTitle === item.title &&
+        nextNotes === (item.notes ?? "").trim() &&
+        nextDue === item.dueLabel.trim()
+      ) {
+        return true;
+      }
+      setSavingAgendaEdit(true);
+      try {
+        const res = await upsertAgenda({
+          id: item.id,
+          title: nextTitle,
+          notes: nextNotes,
+          dueLabel: nextDue,
+        });
+        updateAgenda(res.agenda);
+        return true;
+      } catch (e) {
+        showToast(e instanceof Error ? e.message : String(e));
+        return false;
+      } finally {
+        setSavingAgendaEdit(false);
+      }
+    },
+    [agendaDraftDue, agendaDraftNotes, agendaDraftTitle, showToast, updateAgenda, upsertAgenda],
+  );
+
+  const clearCelebration = (id: string) => {
+    setCelebratingIds((current) => {
+      const next = new Set(current);
+      next.delete(id);
+      return next;
+    });
+  };
+
+  const celebrateAgendaDone = (item: AgendaItem) => {
+    if (completionTimers.current.has(item.id)) return;
+    setSelectedAgendaId((id) => (id === item.id ? null : id));
+    setDispatchingItemId((id) => (id === item.id ? null : id));
+    setCelebratingIds((current) => new Set(current).add(item.id));
+    const timer = setTimeout(async () => {
+      completionTimers.current.set(item.id, null);
+      try {
+        const current = latestAgenda.current?.items.find((entry) => entry.id === item.id);
+        if (!current || current.status === "done" || current.bucket === "memo") return;
+        const res = await latestAgendaUpsert.current({ id: item.id, title: current.title, status: "done" });
+        if (agendaMounted.current) updateAgenda(res.agenda);
+      } catch (e) {
+        if (agendaMounted.current) showToast(e instanceof Error ? e.message : String(e));
+        else reportBackgroundCompletionFailure.current(e);
+      } finally {
+        completionTimers.current.delete(item.id);
+        if (agendaMounted.current) clearCelebration(item.id);
+      }
+    }, AGENDA_COMPLETION_MS);
+    completionTimers.current.set(item.id, timer);
+  };
+
+  const closeMemo = async () => {
     try {
-      const res = await upsertAgenda({ title: clean, kind: "manual", status: "todo" });
-      setAgenda(res.agenda);
+      await memoEditor.current?.flush();
+      memoNavigation.current++;
+      setMemoDocId(null);
+      setMemoDoc(null);
+      setMemoLoadError(null);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  const openMemo = (id: string, doc?: MemoDoc) => {
+    memoNavigation.current++;
+    setAgendaBucket("memo");
+    setTodayDoneOpen(false);
+    setMemoLoadError(null);
+    setMemoDoc(doc ?? null);
+    setMemoDocId(id);
+  };
+
+  const saveNewMemo = async (content: string) => {
+    const result = await saveMemo({ content });
+    if (result.status !== "saved") throw new Error("无法创建新备忘");
+    return result.doc;
+  };
+
+  const createMemo = async () => {
+    if (creatingMemo) return;
+    const navigationVersion = memoNavigation.current;
+    setCreatingMemo(true);
+    try {
+      const doc = await saveNewMemo("# 新备忘\n\n## 任务清单\n- [ ] ");
+      if (agendaMounted.current && memoNavigation.current === navigationVersion) openMemo(doc.id, doc);
     } catch (e) {
       showToast(e instanceof Error ? e.message : String(e));
+    } finally {
+      setCreatingMemo(false);
     }
-  }, [newAgendaTitle, showToast, upsertAgenda]);
+  };
 
-  const handleToggleAgendaDone = useCallback(
+  const todayMemoTasks = useMemo(() => new Set(
+    (agenda?.items ?? []).flatMap(({ status, bucket, memoRef }) =>
+      status !== "done" && bucket === "today" && memoRef?.docId === memoDocId ? [memoRef.taskText] : [],
+    ),
+  ), [agenda, memoDocId]);
+
+  const handleRestoreAgenda = useCallback(
     async (item: AgendaItem) => {
       try {
-        const nextStatus = item.status === "done" ? "todo" : "done";
-        const res = await upsertAgenda({ id: item.id, title: item.title, status: nextStatus });
-        setAgenda(res.agenda);
+        const res = await upsertAgenda({ id: item.id, title: item.title, status: "todo" });
+        updateAgenda(res.agenda);
       } catch (e) {
         showToast(e instanceof Error ? e.message : String(e));
       }
     },
-    [showToast, upsertAgenda],
+    [showToast, updateAgenda, upsertAgenda],
   );
 
   const handleDeleteAgenda = useCallback(
     async (id: string) => {
       try {
         const res = await deleteAgenda({ id });
-        setAgenda(res.agenda);
+        updateAgenda(res.agenda);
       } catch {
         // Ignore
       }
     },
-    [deleteAgenda],
+    [deleteAgenda, updateAgenda],
   );
 
   const handleDispatchToProject = useCallback(
@@ -1007,125 +1993,745 @@ export function SecretaryScreen({ theme, navigation }: PluginScreenProps) {
     [openWorkspaceById, paseo, showToast, upsertAgenda],
   );
 
-  const activeAgenda = useMemo(
-    () => (agenda?.items ?? []).filter((i) => i.status !== "done"),
-    [agenda],
+  const todayAgenda = useMemo(() => {
+    const now = new Date(agendaClock);
+    const runningIds = new Set(runningLeaders.map((leader) => leader.workspaceId));
+    return (agenda?.items ?? [])
+      .filter((item) => item.status !== "done" && item.bucket !== "memo")
+      .map((item) => {
+        const due = item.dueLabel.trim();
+        const badge = extractAgendaTimeBadge(due || item.title, now);
+        const timeDisplay = due || badge?.label || "";
+        const timeUrgent = badge?.urgent ?? false;
+        const linkedRunning = !!item.workspaceId && runningIds.has(item.workspaceId);
+        const priority = timeUrgent ? 0 : timeDisplay ? 1 : linkedRunning ? 2 : 3;
+        return { item, timeDisplay, timeUrgent, linkedRunning, priority };
+      })
+      .sort((a, b) => a.priority - b.priority || b.item.updatedAt.localeCompare(a.item.updatedAt));
+  }, [agenda, agendaClock, runningLeaders]);
+
+  const todayCount = todayAgenda.filter(({ item }) => !celebratingIds.has(item.id)).length;
+  const todayDoneItems = useMemo(() => {
+    const midnight = new Date(agendaClock);
+    midnight.setHours(0, 0, 0, 0);
+    const tomorrow = new Date(midnight);
+    tomorrow.setDate(tomorrow.getDate() + 1);
+    return (agenda?.items ?? [])
+      .flatMap((item) => {
+        if (item.bucket !== "today" || item.status !== "done" || !item.completedAt) return [];
+        const time = Date.parse(item.completedAt);
+        return time >= midnight.getTime() && time < tomorrow.getTime() ? [{ item, time }] : [];
+      })
+      .sort((a, b) => b.time - a.time);
+  }, [agenda, agendaClock]);
+
+  useEffect(() => {
+    if (!agenda) return;
+    const previous = previousTodayDoneIds.current;
+    previousTodayDoneIds.current = new Set(todayDoneItems.map(({ item }) => item.id));
+    if (todayDoneItems.length === 0) setTodayDoneOpen(false);
+    if (!previous || !todayDoneItems.some(({ item }) => !previous.has(item.id))) return;
+    agendaBadgeScale.stopAnimation();
+    agendaBadgeScale.setValue(1);
+    Animated.sequence([
+      Animated.timing(agendaBadgeScale, { toValue: 1.16, duration: 105, useNativeDriver: false }),
+      Animated.timing(agendaBadgeScale, { toValue: 1, duration: 145, useNativeDriver: false }),
+    ]).start();
+  }, [agenda, agendaBadgeScale, todayDoneItems]);
+
+  const closeAgenda = async () => {
+    if (memoDocId && !(await closeMemo())) return;
+    memoNavigation.current++;
+    setTodayDoneOpen(false);
+    setLeftAgendaOpen(false);
+  };
+  const agendaPanel = (
+    <Animated.View
+      testID="secretary-agenda-pane"
+      style={[
+        useMobilePager
+          ? styles.fullWidthPane
+          : [styles.leftAgendaPane, { width: agendaPaneWidth }],
+        { backgroundColor: theme.colors.surface0, borderRightColor: theme.colors.border },
+      ]}
+    >
+      <View style={[styles.leftAgendaHeader, { borderBottomColor: theme.colors.border }]}>
+        <View accessibilityRole="tablist" style={styles.leftAgendaTitleRow}>
+          {([
+            { bucket: "today", label: "今日", count: todayCount },
+            { bucket: "memo", label: "备忘", count: memoDocs?.length ?? 0 },
+          ] as const).map(({ bucket, label, count }) => {
+            const selected = agendaBucket === bucket;
+            return (
+              <Pressable
+                key={bucket}
+                testID={`secretary-${bucket}-tab`}
+                accessibilityRole="tab"
+                accessibilityLabel={label}
+                accessibilityState={{ selected }}
+                aria-selected={selected}
+                onPress={async () => {
+                  if (selected) return;
+                  if (memoDocId && !(await closeMemo())) return;
+                  memoNavigation.current++;
+                  setAgendaBucket(bucket);
+                  setTodayDoneOpen(false);
+                  setSelectedAgendaId(null);
+                  setDispatchingItemId(null);
+                }}
+                style={[
+                  styles.agendaTab,
+                  { backgroundColor: selected ? theme.colors.surface2 : "transparent" },
+                ]}
+              >
+                <Text style={[
+                  styles.leftAgendaHeading,
+                  {
+                    color: selected ? theme.colors.foreground : theme.colors.foregroundMuted,
+                    fontWeight: selected ? "600" : "400",
+                  },
+                ]}>
+                  {label}
+                </Text>
+                {count > 0 ? (
+                  <Text style={[styles.leftAgendaCountText, { color: theme.colors.foregroundMuted }]}>
+                    {count}
+                  </Text>
+                ) : null}
+              </Pressable>
+            );
+          })}
+        </View>
+        <View style={styles.agendaHeaderActions}>
+          {todayDoneItems.length > 0 ? (
+            <Animated.View style={{ transform: [{ scale: agendaBadgeScale }] }}>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={`今日战绩 ${todayDoneItems.length}`}
+                accessibilityState={{ expanded: todayDoneOpen }}
+                aria-expanded={todayDoneOpen}
+                onPress={() => setTodayDoneOpen((open) => !open)}
+                style={styles.agendaBadge}
+              >
+                <Text style={[styles.agendaBadgeText, { color: theme.colors.statusSuccess }]}>
+                  ✓ {todayDoneItems.length}
+                </Text>
+              </Pressable>
+            </Animated.View>
+          ) : null}
+          {!useMobilePager ? (
+            <Pressable accessibilityRole="button" accessibilityLabel="关闭待办面板" onPress={closeAgenda} hitSlop={8}>
+              <Text style={[styles.rightPaneClose, { color: theme.colors.foregroundMuted }]}>×</Text>
+            </Pressable>
+          ) : null}
+        </View>
+      </View>
+
+      {memoDocId ? (
+        memoDoc?.id === memoDocId ? (
+          <>
+          {memoLoadError ? (
+            <View style={styles.memoWarning}>
+              <Text style={[styles.leftTodoMiniBtnText, { color: theme.colors.foregroundMuted }]}>{memoLoadError}</Text>
+              {missingMemoIds.current.has(memoDocId) ? (
+                <Pressable accessibilityRole="button" onPress={() => memoEditor.current?.recover()}>
+                  <Text style={[styles.leftTodoMiniBtnText, { color: theme.colors.accent }]}>另存为新备忘</Text>
+                </Pressable>
+              ) : null}
+            </View>
+          ) : null}
+          <MemoWysiwygEditor
+            key={memoDocId}
+            ref={memoEditor}
+            doc={memoDoc}
+            theme={theme}
+            todayTaskTexts={todayMemoTasks}
+            onBack={() => { void closeMemo(); }}
+            onError={showToast}
+            onSaveImage={saveMemoImage}
+            onReadImage={readMemoImageByPath}
+            onPreviewImage={(dataUrl, caption) => setLightbox({ dataUrl, caption })}
+            onSave={(content, baseRevision) => saveMemo({ id: memoDocId, content, baseRevision })}
+            onSaveCopy={saveNewMemo}
+            onOpenCopy={(copy) => {
+              if (!agendaMounted.current) return;
+              openMemo(copy.id, copy);
+              showToast("草稿已另存，原备忘未被覆盖");
+            }}
+            onDelete={async () => {
+              const navigationVersion = memoNavigation.current;
+              await deleteMemo({ id: memoDocId });
+              missingMemoIds.current.add(memoDocId);
+              if (memoNavigation.current !== navigationVersion) return;
+              memoNavigation.current++;
+              setMemoDocId(null);
+              setMemoDoc(null);
+              setMemoLoadError(null);
+            }}
+            onPromote={async (taskText) => {
+              const { agenda: next } = await promoteMemo({ docId: memoDocId, taskText });
+              updateAgenda(next);
+              showToast("已迁入今日待办");
+            }}
+          />
+          </>
+        ) : (
+          <View style={styles.leftAgendaEmpty}>
+            <Pressable accessibilityRole="button" onPress={() => { void closeMemo(); }}>
+              <Text style={{ color: theme.colors.foreground }}>← 返回</Text>
+            </Pressable>
+            {memoLoadError ? (
+              <Text style={{ color: theme.colors.foregroundMuted }}>{memoLoadError}</Text>
+            ) : <ActivityIndicator color={theme.colors.foregroundMuted} />}
+          </View>
+        )
+      ) : agendaBucket === "today" ? (
+      <ScrollView
+        key={agendaBucket}
+        style={styles.leftAgendaScroll}
+        contentContainerStyle={styles.leftAgendaScrollContent}
+        keyboardShouldPersistTaps="handled"
+        showsVerticalScrollIndicator={false}
+      >
+        {todayAgenda.length === 0 ? (
+          <View style={styles.leftAgendaEmpty}>
+            <Text style={[styles.leftAgendaEmptyTitle, { color: theme.colors.foregroundMuted }]}>
+              今日已清零
+            </Text>
+            <Text style={[styles.leftAgendaEmptyHint, { color: theme.colors.foregroundMuted }]}>
+              直接告诉 ✦ 秘书帮你记事或记录小 Bug
+            </Text>
+          </View>
+        ) : (
+          todayAgenda.map(({ item, timeDisplay, timeUrgent, linkedRunning }) => {
+            const pending = celebratingIds.has(item.id);
+            const isExpanded = !pending && selectedAgendaId === item.id;
+            const memoRef = item.memoRef;
+            const memoTitle = memoRef
+              ? memoDocs?.find(({ id }) => id === memoRef.docId)?.title || memoRef.docTitle || memoRef.docId
+              : "";
+            const isPicking = dispatchingItemId === item.id;
+            const isDirty =
+              isExpanded &&
+              (agendaDraftTitle.trim() !== item.title ||
+                agendaDraftNotes.trim() !== (item.notes ?? "").trim() ||
+                agendaDraftDue.trim() !== (item.dueLabel ?? "").trim());
+            return (
+              <AgendaRowCollapse key={item.id} celebrating={pending}>
+                <View
+                  style={[
+                    styles.leftTodoItemWrap,
+                    isExpanded
+                      ? [styles.agendaExpandedRow, {
+                          backgroundColor: theme.colors.surface1,
+                          borderColor: theme.colors.border,
+                        }]
+                      : null,
+                  ]}
+                >
+                  <View style={styles.leftTodoRow}>
+                    <Pressable
+                      accessibilityRole="checkbox"
+                      accessibilityLabel={`完成 ${item.title}`}
+                      accessibilityState={{ checked: !!pending, disabled: !!pending }}
+                      aria-checked={pending}
+                      disabled={!!pending}
+                      onPress={() => celebrateAgendaDone(item)}
+                      hitSlop={6}
+                      style={[
+                        styles.leftTodoCircle,
+                        {
+                          borderColor: pending ? "#16a34a" : theme.colors.foregroundMuted,
+                          backgroundColor: pending ? "#16a34a" : "transparent",
+                        },
+                      ]}
+                    >
+                      {pending ? (
+                        <>
+                          <Text style={[styles.leftTodoCheckmark, { color: "#fff" }]}>✓</Text>
+                          <ConfettiBurst />
+                        </>
+                      ) : null}
+                    </Pressable>
+                    {isExpanded ? (
+                      <View style={styles.leftTodoBody}>
+                        <TextInput
+                          value={agendaDraftTitle}
+                          onChangeText={setAgendaDraftTitle}
+                          onBlur={() => void handleSaveAgendaDetail(item)}
+                          placeholder="待办标题"
+                          placeholderTextColor={theme.colors.foregroundMuted}
+                          style={[
+                            styles.leftTodoEditTitle,
+                            { color: theme.colors.foreground },
+                          ]}
+                        />
+                        <TextInput
+                          multiline
+                          value={agendaDraftNotes}
+                          onChangeText={setAgendaDraftNotes}
+                          onBlur={() => void handleSaveAgendaDetail(item)}
+                          placeholder="添加备注：小 Bug 详情、复现步骤、链接或背景…"
+                          placeholderTextColor={theme.colors.foregroundMuted}
+                          style={[
+                            styles.leftTodoEditNotes,
+                            {
+                              color: theme.colors.foreground,
+                              backgroundColor: theme.colors.surface0,
+                              borderColor: theme.colors.border,
+                            },
+                          ]}
+                        />
+                        <View style={styles.leftTodoDueRow}>
+                          <Text
+                            style={[
+                              styles.leftTodoDueIcon,
+                              { color: theme.colors.foregroundMuted },
+                            ]}
+                          >
+                            ◷
+                          </Text>
+                          <TextInput
+                            value={agendaDraftDue}
+                            onChangeText={setAgendaDraftDue}
+                            onBlur={() => void handleSaveAgendaDetail(item)}
+                            placeholder="时间（如 今天 15:50 / 明天）"
+                            placeholderTextColor={theme.colors.foregroundMuted}
+                            style={[
+                              styles.leftTodoDueInput,
+                              {
+                                color: theme.colors.foreground,
+                                borderBottomColor: theme.colors.border,
+                              },
+                            ]}
+                          />
+                          {agendaDraftDue ? (
+                            <Pressable
+                              onPress={() => {
+                                setAgendaDraftDue("");
+                                void handleSaveAgendaDetail(item, { dueLabel: "" });
+                              }}
+                              hitSlop={6}
+                            >
+                              <Text
+                                style={[
+                                  styles.leftTodoDueClear,
+                                  { color: theme.colors.foregroundMuted },
+                                ]}
+                              >
+                                ×
+                              </Text>
+                            </Pressable>
+                          ) : null}
+                        </View>
+                        <View style={styles.leftTodoQuickDueRow}>
+                          {["今天", "明天", "本周"].map((preset) => (
+                            <Pressable
+                              key={preset}
+                              onPress={() => {
+                                setAgendaDraftDue(preset);
+                                void handleSaveAgendaDetail(item, { dueLabel: preset });
+                              }}
+                              style={[
+                                styles.leftTodoQuickChip,
+                                {
+                                  backgroundColor:
+                                    agendaDraftDue === preset
+                                      ? theme.colors.surface2
+                                      : "transparent",
+                                  borderColor: theme.colors.border,
+                                },
+                              ]}
+                            >
+                              <Text
+                                style={[
+                                  styles.leftTodoQuickChipText,
+                                  { color: theme.colors.foregroundMuted },
+                                ]}
+                              >
+                                {preset}
+                              </Text>
+                            </Pressable>
+                          ))}
+                          <Pressable
+                            onPress={() => {
+                              void handleSaveAgendaDetail(item).then((saved) => {
+                                if (saved) setSelectedAgendaId((id) => (id === item.id ? null : id));
+                              });
+                            }}
+                            style={[
+                              styles.leftTodoQuickChip,
+                              {
+                                marginLeft: "auto",
+                                backgroundColor: isDirty ? theme.colors.surface2 : theme.colors.surface0,
+                                borderColor: theme.colors.border,
+                              },
+                            ]}
+                          >
+                            <Text
+                              style={[
+                                styles.leftTodoQuickChipText,
+                                {
+                                  color: isDirty
+                                    ? theme.colors.foreground
+                                    : theme.colors.foregroundMuted,
+                                },
+                              ]}
+                            >
+                              {savingAgendaEdit ? "保存中…" : isDirty ? "保存" : "收起"}
+                            </Text>
+                          </Pressable>
+                        </View>
+                      </View>
+                    ) : (
+                      <Pressable
+                        accessibilityRole="button"
+                        accessibilityLabel={item.title}
+                        disabled={!!pending}
+                        onPress={() => handleOpenAgendaItem(item)}
+                        style={[styles.leftTodoBody, pending && styles.agendaPending]}
+                      >
+                        <Text
+                          style={[
+                            styles.leftTodoTitle,
+                            { color: theme.colors.foreground },
+                            pending && styles.agendaStrike,
+                          ]}
+                        >
+                          {item.title}
+                        </Text>
+                        {item.notes ? (
+                          <Text
+                            numberOfLines={2}
+                            style={[
+                              styles.leftTodoNotes,
+                              { color: theme.colors.foregroundMuted },
+                            ]}
+                          >
+                            {item.notes}
+                          </Text>
+                        ) : null}
+                        {timeDisplay || item.workspaceId ? (
+                          <View style={styles.leftTodoMetaRow}>
+                            {timeDisplay ? (
+                              <View
+                                style={[
+                                  styles.leftTodoTimePill,
+                                  {
+                                    backgroundColor: timeUrgent
+                                      ? "rgba(217, 119, 6, 0.12)"
+                                      : theme.colors.surface2,
+                                  },
+                                ]}
+                              >
+                                <Text
+                                  style={[
+                                    styles.leftTodoTimeText,
+                                    {
+                                      color: timeUrgent
+                                        ? "#d97706"
+                                        : theme.colors.foregroundMuted,
+                                    },
+                                  ]}
+                                >
+                                  ◷ {timeDisplay}
+                                </Text>
+                              </View>
+                            ) : null}
+                            {item.workspaceId ? (
+                              <Pressable
+                                onPress={() => openWorkspaceById(item.workspaceId!)}
+                                style={[
+                                  styles.leftTodoLinkPill,
+                                  { backgroundColor: theme.colors.surface2 },
+                                ]}
+                              >
+                                <Text
+                                  style={[
+                                    styles.leftTodoTimeText,
+                                    {
+                                      color: linkedRunning
+                                        ? "#2563eb"
+                                        : theme.colors.foregroundMuted,
+                                    },
+                                  ]}
+                                >
+                                  {linkedRunning ? "● 运行中" : "已派发 →"}
+                                </Text>
+                              </Pressable>
+                            ) : null}
+                          </View>
+                        ) : null}
+                      </Pressable>
+                    )}
+                  </View>
+                  {memoRef ? (
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel={`打开备忘 ${memoTitle}`}
+                      disabled={pending}
+                      onPress={() => openMemo(memoRef.docId)}
+                      style={styles.agendaMemoRef}
+                    >
+                      <Text numberOfLines={1} style={[styles.leftTodoTimeText, { color: theme.colors.foregroundMuted }]}>
+                        📄 {memoTitle}
+                      </Text>
+                    </Pressable>
+                  ) : null}
+
+                  {isExpanded ? (
+                    <View style={styles.leftTodoActionBar}>
+                      {item.workspaceId ? (
+                        <Pressable
+                          onPress={() => openWorkspaceById(item.workspaceId!)}
+                          style={[
+                            styles.leftTodoMiniBtn,
+                            {
+                              backgroundColor: theme.colors.surface0,
+                              borderColor: theme.colors.border,
+                            },
+                          ]}
+                        >
+                          <Text
+                            style={[
+                              styles.leftTodoMiniBtnText,
+                              { color: theme.colors.foreground },
+                            ]}
+                          >
+                            进入任务 →
+                          </Text>
+                        </Pressable>
+                      ) : (
+                        <Pressable
+                          onPress={() =>
+                            setDispatchingItemId(isPicking ? null : item.id)
+                          }
+                          style={[
+                            styles.leftTodoMiniBtn,
+                            {
+                              backgroundColor: isPicking
+                                ? theme.colors.surface2
+                                : theme.colors.surface0,
+                              borderColor: theme.colors.border,
+                            },
+                          ]}
+                        >
+                          <Text
+                            style={[
+                              styles.leftTodoMiniBtnText,
+                              {
+                                color: theme.colors.foreground,
+                              },
+                            ]}
+                          >
+                            派给 Leader →
+                          </Text>
+                        </Pressable>
+                      )}
+                      <Pressable
+                        onPress={() => {
+                          setSelectedAgendaId(null);
+                          void handleDeleteAgenda(item.id);
+                        }}
+                        style={styles.leftTodoDeleteBtn}
+                      >
+                        <Text
+                          style={[
+                            styles.leftTodoMiniBtnText,
+                            { color: theme.colors.foregroundMuted },
+                          ]}
+                        >
+                          删除
+                        </Text>
+                      </Pressable>
+                    </View>
+                  ) : null}
+
+                  {isExpanded && isPicking ? (
+                    <View
+                      style={[
+                        styles.leftTodoDispatchBox,
+                        { borderTopColor: theme.colors.border },
+                      ]}
+                    >
+                      <Text
+                        style={[
+                          styles.leftTodoDispatchHint,
+                          { color: theme.colors.foregroundMuted },
+                        ]}
+                      >
+                        选择项目派发：
+                      </Text>
+                      <View style={styles.projectChipWrap}>
+                        {projectRefs.map((ref) => (
+                          <ProjectChip
+                            key={ref.key}
+                            projectRef={ref}
+                            disabled={dispatchBusy}
+                            theme={theme}
+                            onPick={(proj) => void handleDispatchToProject(item, proj)}
+                          />
+                        ))}
+                      </View>
+                    </View>
+                  ) : null}
+                </View>
+              </AgendaRowCollapse>
+            );
+          })
+        )}
+      </ScrollView>
+      ) : (
+        <ScrollView
+          style={styles.leftAgendaScroll}
+          contentContainerStyle={styles.leftAgendaScrollContent}
+          keyboardShouldPersistTaps="handled"
+          showsVerticalScrollIndicator={false}
+        >
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="新建文档"
+            testID="secretary-memo-new"
+            disabled={creatingMemo}
+            onPress={() => { void createMemo(); }}
+            style={styles.agendaMemoNew}
+          >
+            <Text style={[styles.leftTodoMiniBtnText, { color: theme.colors.foregroundMuted }]}>
+              {creatingMemo ? "新建中…" : "+ 新建文档"}
+            </Text>
+          </Pressable>
+          {memoDocs === null ? (
+            memoSubscription.status === "error" ? (
+              <Text style={{ color: theme.colors.foregroundMuted }}>{memoSubscription.error.message}</Text>
+            ) : <ActivityIndicator color={theme.colors.foregroundMuted} />
+          ) : memoDocs.length === 0 ? (
+            <View style={styles.leftAgendaEmpty}>
+              <Text style={[styles.leftAgendaEmptyTitle, { color: theme.colors.foregroundMuted }]}>暂无备忘</Text>
+              <Text style={[styles.leftAgendaEmptyHint, { color: theme.colors.foregroundMuted }]}>
+                把长期想法记在这里，和 ✦ 秘书一起维护。
+              </Text>
+            </View>
+          ) : memoDocs.map((doc) => (
+            <Pressable
+              key={doc.id}
+              accessibilityRole="button"
+              accessibilityLabel={doc.title}
+              testID={`secretary-memo-doc-${doc.id}`}
+              onPress={() => openMemo(doc.id)}
+              style={({ pressed }) => [
+                styles.agendaMemoRow,
+                { backgroundColor: pressed ? theme.colors.surface1 : "transparent" },
+              ]}
+            >
+              <View style={styles.agendaMemoTitleRow}>
+                <Text numberOfLines={1} style={[styles.agendaMemoTitle, { color: theme.colors.foreground }]}>
+                  {doc.title}
+                </Text>
+                {doc.checklistTotal > 0 ? (
+                  <Text style={[styles.leftAgendaCountText, { color: theme.colors.foregroundMuted }]}>
+                    {doc.checklistDone}/{doc.checklistTotal}
+                  </Text>
+                ) : null}
+              </View>
+              {doc.preview ? (
+                <Text numberOfLines={2} style={[styles.leftTodoNotes, { color: theme.colors.foregroundMuted }]}>
+                  {doc.preview}
+                </Text>
+              ) : null}
+            </Pressable>
+          ))}
+        </ScrollView>
+      )}
+
+      {todayDoneOpen && todayDoneItems.length > 0 ? (
+        <View
+          style={[
+            styles.agendaDonePopover,
+            { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
+          ]}
+        >
+          <Text style={[styles.agendaDoneHeading, { color: theme.colors.foreground }]}>今日战绩</Text>
+          <ScrollView style={styles.agendaDoneScroll} keyboardShouldPersistTaps="handled">
+            {todayDoneItems.map(({ item, time }) => {
+              const date = new Date(time);
+              const label = `${String(date.getHours()).padStart(2, "0")}:${String(date.getMinutes()).padStart(2, "0")}`;
+              return (
+                <View key={item.id} style={styles.agendaDoneRow}>
+                  <Text numberOfLines={1} style={[styles.leftTodoDoneTitle, { color: theme.colors.foregroundMuted }]}>
+                    {item.title}
+                  </Text>
+                  <Text style={[styles.leftAgendaCountText, { color: theme.colors.foregroundMuted }]}>{label}</Text>
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel={`恢复 ${item.title}`}
+                    onPress={() => void handleRestoreAgenda(item)}
+                    style={styles.leftTodoDeleteBtn}
+                  >
+                    <Text style={[styles.leftTodoMiniBtnText, { color: theme.colors.foreground }]}>恢复</Text>
+                  </Pressable>
+                </View>
+              );
+            })}
+          </ScrollView>
+        </View>
+      ) : null}
+    </Animated.View>
   );
-  const doneAgenda = useMemo(
-    () => (agenda?.items ?? []).filter((i) => i.status === "done"),
-    [agenda],
+
+  const mapPanel = (
+    <RightProgressMapPane
+      leaderRoster={leaderRoster}
+      activeEntry={activeMapEntry}
+      runningLeaderCount={runningRosterCount}
+      onSelectWsId={setFocusedMapWsId}
+      onOpenWorkspace={openWorkspaceById}
+      onOpenLightbox={(dataUrl, caption) => setLightbox({ dataUrl, caption })}
+      onReviewed={() => void refreshFeed(true)}
+      onClose={useMobilePager ? undefined : useTabletSplit ? () => setTabletView("feed") : () => setRightMapOpen(false)}
+      fullWidth={useMobilePager || useTabletSplit}
+      theme={theme}
+    />
+  );
+
+  const renderPanes = (chatPanel: React.ReactNode) => useMobilePager ? (
+    <ScrollView
+      ref={pagerRef}
+      testID="secretary-mobile-pager"
+      horizontal
+      pagingEnabled
+      showsHorizontalScrollIndicator={false}
+      keyboardShouldPersistTaps="handled"
+      nestedScrollEnabled
+      contentOffset={initialPagerOffset.current}
+      onScroll={handlePagerScroll}
+      scrollEventThrottle={16}
+      style={styles.mobilePager}
+    >
+      {[agendaPanel, chatPanel, mapPanel].map((panel, index) => (
+        <View
+          key={secretaryPageModes[index]}
+          testID={`secretary-mobile-page-${index}`}
+          style={[styles.mobilePagerPage, { width: pageWidth }]}
+        >
+          {panel}
+        </View>
+      ))}
+    </ScrollView>
+  ) : (
+    <View style={styles.splitBody}>
+      {showLeftAgenda ? agendaPanel : null}
+      {chatPanel}
+      {showSplitMap || viewMode === "map" ? mapPanel : null}
+    </View>
   );
 
   return (
     <View
       ref={screenRootRef}
+      onLayout={({ nativeEvent }) => setScreenWidth(nativeEvent.layout.width)}
       style={[styles.screenRoot, { backgroundColor: theme.colors.surface0 }]}
     >
-      {/* Top Toolbar */}
-      <View style={[styles.header, { borderBottomColor: theme.colors.border }]}>
-        <View style={styles.headerInner}>
-          <View style={styles.headerLeft}>
-            <Text style={[styles.headerTitle, { color: theme.colors.foreground }]}>✦ 秘书</Text>
-            <Text style={[styles.headerMeta, { color: theme.colors.foregroundMuted }]}>
-              {unreadCount > 0 ? `${unreadCount} 未读` : "已清零"}
-              {runningCount > 0 ? ` · ${runningCount} 运行中` : ""}
-            </Text>
-          </View>
-
-          <View style={styles.headerRight}>
-            {viewMode === "feed" && unreadCount > 0 ? (
-              <Pressable
-                onPress={() => void handleMarkAllRead()}
-                style={[
-                  styles.headerBtn,
-                  { backgroundColor: theme.colors.surface1, borderColor: theme.colors.border },
-                ]}
-              >
-                <Text style={[styles.headerBtnText, { color: theme.colors.foregroundMuted }]}>
-                  全部已读
-                </Text>
-              </Pressable>
-            ) : null}
-
-            {viewMode === "feed" && readCount > 0 ? (
-              <Pressable
-                onPress={() => void handleClearRead()}
-                style={[
-                  styles.headerBtn,
-                  { backgroundColor: theme.colors.surface1, borderColor: theme.colors.border },
-                ]}
-              >
-                <Text style={[styles.headerBtnText, { color: theme.colors.foregroundMuted }]}>
-                  清空已读({readCount})
-                </Text>
-              </Pressable>
-            ) : null}
-
-            <Pressable
-              onPress={() => setViewMode((m) => (m === "agenda" ? "feed" : "agenda"))}
-              style={[
-                styles.headerBtn,
-                {
-                  backgroundColor:
-                    viewMode === "agenda" ? theme.colors.surface2 : theme.colors.surface1,
-                  borderColor:
-                    viewMode === "agenda" ? theme.colors.accent : theme.colors.border,
-                },
-              ]}
-            >
-              <Text
-                style={[
-                  styles.headerBtnText,
-                  {
-                    color:
-                      viewMode === "agenda"
-                        ? theme.colors.foreground
-                        : theme.colors.foregroundMuted,
-                  },
-                ]}
-              >
-                {viewMode === "agenda" ? "← 返回对话流" : `待办(${activeAgenda.length})`}
-              </Text>
-            </Pressable>
-
-            {canSplitMap && viewMode === "feed" && itemsWithPlans.length > 0 ? (
-              <Pressable
-                onPress={() => setRightMapOpen((o) => !o)}
-                style={[
-                  styles.headerBtn,
-                  {
-                    backgroundColor: rightMapOpen ? theme.colors.surface2 : theme.colors.surface1,
-                    borderColor: rightMapOpen ? theme.colors.accent : theme.colors.border,
-                  },
-                ]}
-              >
-                <Text
-                  style={[
-                    styles.headerBtnText,
-                    { color: rightMapOpen ? theme.colors.foreground : theme.colors.foregroundMuted },
-                  ]}
-                >
-                  进展图
-                </Text>
-              </Pressable>
-            ) : null}
-
-            {lastWsId && !isCompact ? (
-              <Pressable
-                onPress={() => openWorkspaceById(lastWsId)}
-                style={[
-                  styles.headerBtn,
-                  { backgroundColor: theme.colors.surface1, borderColor: theme.colors.border },
-                ]}
-              >
-                <Text style={[styles.headerBtnText, { color: theme.colors.accent }]}>
-                  切回任务 ⌘M
-                </Text>
-              </Pressable>
-            ) : null}
-          </View>
-        </View>
-      </View>
+      {/* Toast notification only when needed — zero full-width stacked header bars! */}
 
       {toast ? (
         <View
@@ -1140,183 +2746,84 @@ export function SecretaryScreen({ theme, navigation }: PluginScreenProps) {
         </View>
       ) : null}
 
-      {viewMode === "agenda" ? (
-        /* Personal Agenda View */
-        <View style={styles.agendaView}>
-          <ScrollView
-            style={styles.fullScroll}
-            contentContainerStyle={styles.scrollContentCenter}
-            keyboardShouldPersistTaps="handled"
-          >
-            <View style={styles.centeredColumn}>
-              <TextInput
-                value={newAgendaTitle}
-                onChangeText={setNewAgendaTitle}
-                onSubmitEditing={() => void handleAddAgenda()}
-                placeholder="+ 记一件待办（回车添加，支持纯人工事项或一键派给 Leader）"
-                placeholderTextColor={theme.colors.foregroundMuted}
-                style={[
-                  styles.agendaAddInput,
-                  {
-                    color: theme.colors.foreground,
-                    backgroundColor: theme.colors.surface1,
-                    borderColor: theme.colors.border,
-                  },
-                ]}
-              />
-
-              {activeAgenda.length === 0 ? (
-                <View style={styles.emptyCenter}>
-                  <Text style={[styles.emptyTitle, { color: theme.colors.foreground }]}>
-                    暂无待办事项
-                  </Text>
-                  <Text style={[styles.emptyDesc, { color: theme.colors.foregroundMuted }]}>
-                    在上方输入这周要做的事，或直接在对话流里告诉 ✦ 秘书帮你记待办。
-                  </Text>
-                </View>
-              ) : (
-                activeAgenda.map((item) => {
-                  const isPicking = dispatchingItemId === item.id;
-                  return (
-                    <View
-                      key={item.id}
-                      style={[
-                        styles.agendaRowCard,
-                        {
-                          backgroundColor: theme.colors.surface1,
-                          borderColor: theme.colors.border,
-                        },
-                      ]}
-                    >
-                      <View style={styles.agendaRowMain}>
-                        <Pressable
-                          onPress={() => void handleToggleAgendaDone(item)}
-                          style={[styles.checkbox, { borderColor: theme.colors.border }]}
-                        />
-                        <Pressable
-                          onPress={() => {
-                            if (item.workspaceId) openWorkspaceById(item.workspaceId);
-                          }}
-                          style={styles.agendaTitleWrap}
-                        >
-                          <Text style={[styles.agendaTitle, { color: theme.colors.foreground }]}>
-                            {item.title}
-                          </Text>
-                        </Pressable>
-
-                        {!item.workspaceId ? (
-                          <Pressable
-                            onPress={() =>
-                              setDispatchingItemId((p) => (p === item.id ? null : item.id))
-                            }
-                            style={[
-                              styles.dispatchBtn,
-                              {
-                                borderColor: theme.colors.border,
-                                backgroundColor: theme.colors.surface0,
-                              },
-                            ]}
-                          >
-                            <Text style={[styles.dispatchBtnText, { color: theme.colors.accent }]}>
-                              派 Leader
-                            </Text>
-                          </Pressable>
-                        ) : (
-                          <Pressable onPress={() => openWorkspaceById(item.workspaceId!)}>
-                            <Text style={[styles.linkedTag, { color: theme.colors.accent }]}>
-                              已派给 Leader →
-                            </Text>
-                          </Pressable>
-                        )}
-
-                        <Pressable onPress={() => void handleDeleteAgenda(item.id)} hitSlop={6}>
-                          <Text style={[styles.removeX, { color: theme.colors.foregroundMuted }]}>
-                            ×
-                          </Text>
-                        </Pressable>
-                      </View>
-
-                      {isPicking ? (
-                        <View style={[styles.projectPicker, { borderTopColor: theme.colors.border }]}>
-                          <Text
-                            style={[styles.pickerHint, { color: theme.colors.foregroundMuted }]}
-                          >
-                            选择项目启动 Leader：
-                          </Text>
-                          <View style={styles.projectChipWrap}>
-                            {projectRefs.map((ref) => (
-                              <ProjectChip
-                                key={ref.key}
-                                projectRef={ref}
-                                theme={theme}
-                                disabled={dispatchBusy}
-                                onPick={(proj) => void handleDispatchToProject(item, proj)}
-                              />
-                            ))}
-                          </View>
-                        </View>
-                      ) : null}
-                    </View>
-                  );
-                })
-              )}
-
-              {doneAgenda.length > 0 ? (
-                <View style={[styles.doneSection, { borderTopColor: theme.colors.border }]}>
-                  <Pressable onPress={() => setDoneExpanded((p) => !p)}>
-                    <Text style={[styles.doneToggle, { color: theme.colors.foregroundMuted }]}>
-                      {doneExpanded ? "▾" : "▸"} 已完成（{doneAgenda.length}）
+      {renderPanes(
+        <View
+          testID="secretary-chat-pane"
+          style={[styles.feedContainer, useTabletSplit && viewMode === "map" && styles.hiddenPane]}
+        >
+          {/* Center Top Controls: only rendered when there are unread items or a collapsed side rail */}
+          {!useMobilePager && (unreadCount > 0 ||
+          !showLeftAgenda ||
+          useTabletSplit || (!rightMapOpen && leaderRoster.length > 0)) ? (
+            <View style={styles.centerMiniTopBar}>
+              <View style={styles.centerMiniLeft}>
+                {!showLeftAgenda ? (
+                  <Pressable
+                    accessibilityLabel="切换待办面板 (⌘⇧M)"
+                    onPress={() => setLeftAgendaOpen(true)}
+                    style={({ pressed }) => [
+                      styles.flatToggleBtn,
+                      { backgroundColor: pressed ? theme.colors.surface2 : "transparent" },
+                    ]}
+                  >
+                    <Text style={[styles.flatToggleText, { color: theme.colors.foregroundMuted }]}>
+                      待办{todayCount > 0 ? ` ${todayCount}` : ""}
                     </Text>
                   </Pressable>
-                  {doneExpanded
-                    ? doneAgenda.map((item) => (
-                        <View key={item.id} style={styles.doneRow}>
-                          <Pressable
-                            onPress={() => void handleToggleAgendaDone(item)}
-                            style={[
-                              styles.checkbox,
-                              {
-                                borderColor: theme.colors.statusSuccess,
-                                backgroundColor: theme.colors.statusSuccess,
-                              },
-                            ]}
-                          >
-                            <Text style={styles.checkboxMark}>✓</Text>
-                          </Pressable>
-                          <Text
-                            style={[
-                              styles.agendaTitle,
-                              styles.doneTitle,
-                              { color: theme.colors.foregroundMuted },
-                            ]}
-                          >
-                            {item.title}
-                          </Text>
-                          <Pressable onPress={() => void handleDeleteAgenda(item.id)} hitSlop={6}>
-                            <Text style={[styles.removeX, { color: theme.colors.foregroundMuted }]}>
-                              ×
-                            </Text>
-                          </Pressable>
-                        </View>
-                      ))
-                    : null}
-                </View>
-              ) : null}
+                ) : null}
+              </View>
+
+              <View style={styles.centerMiniRight}>
+                {unreadCount > 0 ? (
+                  <Pressable
+                    onPress={() => feedScrollRef.current?.scrollToEnd({ animated: true })}
+                    style={({ pressed }) => [
+                      styles.flatToggleBtn,
+                      { backgroundColor: pressed ? theme.colors.surface2 : "transparent" },
+                    ]}
+                  >
+                    <Text
+                      style={[
+                        styles.flatToggleText,
+                        { color: theme.colors.accent, fontWeight: "500" },
+                      ]}
+                    >
+                      未处理 {unreadCount}
+                    </Text>
+                  </Pressable>
+                ) : null}
+
+                {useTabletSplit || (!rightMapOpen && leaderRoster.length > 0) ? (
+                  <Pressable
+                    onPress={() => {
+                      if (useTabletSplit) setTabletView("map");
+                      else setRightMapOpen(true);
+                    }}
+                    style={({ pressed }) => [
+                      styles.flatToggleBtn,
+                      { backgroundColor: pressed ? theme.colors.surface2 : "transparent" },
+                    ]}
+                  >
+                    <Text style={[styles.flatToggleText, { color: theme.colors.foregroundMuted }]}>
+                      进展图{runningRosterCount > 0 ? ` · ${runningRosterCount}` : ""}
+                    </Text>
+                  </Pressable>
+                ) : null}
+              </View>
             </View>
-          </ScrollView>
-        </View>
-      ) : (
-        /* Full-Page Split View: Left Chat Feed | Right Dedicated Progress Map Pane */
-        <View style={styles.splitBody}>
-        <View style={styles.feedContainer}>
+          ) : null}
+
           <ScrollView
             ref={feedScrollRef}
             style={[
               styles.fullScroll,
               {
                 WebkitOverflowScrolling: "touch",
-                overscrollBehavior: "contain",
-                touchAction: "pan-y",
+                // The nested feed owns vertical scroll, but must leave horizontal panning
+                // available to the native pager when a gesture starts inside the feed.
+                overscrollBehaviorY: "contain",
+                touchAction: useMobilePager ? "auto" : "pan-y",
+                overscrollBehaviorX: useMobilePager ? "auto" : "contain",
               } as never,
             ]}
             contentContainerStyle={styles.scrollContentCenter}
@@ -1375,7 +2882,7 @@ export function SecretaryScreen({ theme, navigation }: PluginScreenProps) {
                               onPress={() => void handleRedirectToSecretary(r.text)}
                               hitSlop={4}
                             >
-                              <Text style={[styles.redirectLink, { color: theme.colors.accent }]}>
+                              <Text style={[styles.redirectLink, { color: theme.colors.foregroundMuted }]}>
                                 改发给秘书
                               </Text>
                             </Pressable>
@@ -1415,7 +2922,7 @@ export function SecretaryScreen({ theme, navigation }: PluginScreenProps) {
                                 }
                                 hitSlop={4}
                               >
-                                <Text style={[styles.redirectLink, { color: theme.colors.accent }]}>
+                                <Text style={[styles.redirectLink, { color: theme.colors.foregroundMuted }]}>
                                   改发给「{latestReplyableLeader.workspaceTitle}」
                                 </Text>
                               </Pressable>
@@ -1697,62 +3204,25 @@ export function SecretaryScreen({ theme, navigation }: PluginScreenProps) {
                       </View>
 
                       <View style={styles.bubbleFooter}>
-                        {item.agentId ? (
-                          <Pressable
-                            onPress={() => {
-                              setQuoteTargetWsId((prev) =>
-                                prev === item.workspaceId ? null : item.workspaceId,
-                              );
-                              if (item.plan && item.plan.nodes.length > 0) {
-                                setFocusedMapWsId(item.workspaceId);
-                              }
-                            }}
-                            style={[
-                              styles.inlineActionBtn,
-                              {
-                                backgroundColor: isQuotingThis
-                                  ? theme.colors.surface2
-                                  : "transparent",
-                                borderColor: isQuotingThis
-                                  ? theme.colors.accent
-                                  : theme.colors.border,
-                              },
-                            ]}
-                          >
-                            <Text
-                              style={[
-                                styles.inlineActionText,
-                                {
-                                  color: isQuotingThis
-                                    ? theme.colors.accent
-                                    : theme.colors.foregroundMuted,
-                                },
-                              ]}
-                            >
-                              {isQuotingThis ? "已引用" : "回复"}
-                            </Text>
-                          </Pressable>
-                        ) : null}
-
-                        {item.plan && item.plan.nodes.length > 0 && canSplitMap ? (
+                        {rosterPlanIds.has(item.workspaceId) ? (
                           <Pressable
                             onPress={() => {
                               setFocusedMapWsId(item.workspaceId);
-                              setRightMapOpen(true);
+                              if (useMobilePager) scrollToMobilePage(2);
+                              else if (useTabletSplit) setTabletView("map");
+                              else setRightMapOpen(true);
                             }}
                             style={[
                               styles.inlineActionBtn,
                               {
                                 backgroundColor:
                                   showSplitMap &&
-                                  (focusedMapWsId ?? itemsWithPlans[0]?.workspaceId) ===
-                                    item.workspaceId
+                                  activeMapEntry?.workspaceId === item.workspaceId
                                     ? theme.colors.surface2
                                     : "transparent",
                                 borderColor:
                                   showSplitMap &&
-                                  (focusedMapWsId ?? itemsWithPlans[0]?.workspaceId) ===
-                                    item.workspaceId
+                                  activeMapEntry?.workspaceId === item.workspaceId
                                     ? theme.colors.accent
                                     : theme.colors.border,
                               },
@@ -1807,7 +3277,7 @@ export function SecretaryScreen({ theme, navigation }: PluginScreenProps) {
                           onPress={() => openWorkspaceById(item.workspaceId)}
                           style={[styles.inlineActionBtn, { borderColor: theme.colors.border }]}
                         >
-                          <Text style={[styles.inlineActionText, { color: theme.colors.accent }]}>
+                          <Text style={[styles.inlineActionText, { color: theme.colors.foregroundMuted }]}>
                             原现场 →
                           </Text>
                         </Pressable>
@@ -1821,7 +3291,7 @@ export function SecretaryScreen({ theme, navigation }: PluginScreenProps) {
                 <View style={styles.thinkingRow}>
                   <ActivityIndicator size="small" color={theme.colors.accent} />
                   <Text style={[styles.thinkingText, { color: theme.colors.foregroundMuted }]}>
-                    ✦ 秘书正在思考回复…
+                    ✦ 秘书 · {secretaryActivityLabel || "正在思考回复…"}
                   </Text>
                 </View>
               ) : null}
@@ -1903,113 +3373,967 @@ export function SecretaryScreen({ theme, navigation }: PluginScreenProps) {
             </View>
           ) : null}
 
-          {/* Anchored Spacious Bottom Composer */}
-          <View style={[styles.composerBar, { borderTopColor: theme.colors.border }]}>
-            <View style={styles.centeredColumn}>
-              <View style={styles.replyQuoteRow}>
-                {quoteTarget ? (
-                  <View style={styles.quoteChipRow}>
-                    <Text style={[styles.replyQuoteText, { color: theme.colors.accent }]}>
-                      ↳ 直接回复「{quoteTarget.workspaceTitle}」Leader（0 延迟直发）
-                    </Text>
-                    <Pressable onPress={() => setQuoteTargetWsId(null)} hitSlop={6}>
-                      <Text style={[styles.cancelQuote, { color: theme.colors.foregroundMuted }]}>
-                        × 取消引用
-                      </Text>
-                    </Pressable>
-                  </View>
-                ) : (
-                  <Pressable
-                    onPress={() => setJevEditorOpen((o) => !o)}
-                    style={styles.jevStatusRow}
-                  >
+          {/* Native Paseo-style Floating Bottom Composer */}
+          <View style={styles.nativeComposerOuter}>
+            <View style={[styles.centeredColumn, styles.nativeComposerAnchor]}>
+              {(() => {
+                const activeProviderObj =
+                  modelProviders.find((p) => p.id === currentModel?.provider) ?? null;
+                const activeModelObj =
+                  activeProviderObj?.models.find((m) => m.id === currentModel?.model) ?? null;
+                const thinkingOptions = activeModelObj?.thinkingOptions ?? [];
+                const modeOptions = activeProviderObj?.modes ?? [];
+                const activeThinkingLabel =
+                  thinkingOptions.find((t) => t.id === currentModel?.thinkingOptionId)?.label ??
+                  currentModel?.thinkingOptionId ??
+                  null;
+                const activeModeLabel =
+                  modeOptions.find((m) => m.id === currentModel?.modeId)?.label ??
+                  currentModel?.modeId ??
+                  null;
+                const activeModelDisplay = currentModel
+                  ? currentModel.profileName
+                    ? currentModel.profileName
+                    : activeModelObj?.label || currentModel.model || currentModel.provider
+                  : "选择模型";
+                const composerPlaceholder = isCompact
+                  ? quoteTarget
+                    ? "发给该任务 Leader…"
+                    : mentionableLeaders.length > 0
+                      ? "给 ✦ 秘书发消息，@ 指定 Leader…"
+                      : "给 ✦ 秘书发消息…"
+                  : quoteTarget
+                    ? `发给 @${quoteTarget.workspaceTitle}（支持粘贴图片，Enter 发送）…`
+                    : "给 ✦ 秘书发消息，输入 @ 指定任务 Leader，支持 ⌘V 粘贴图片…";
+                const composerMeasureText = composerText || composerPlaceholder;
+
+                const q = modelSearch.trim().toLowerCase();
+                const filteredProfiles = modelProfiles.filter((prof) => {
+                  if (!q) return true;
+                  return (
+                    prof.name.toLowerCase().includes(q) ||
+                    prof.provider.toLowerCase().includes(q) ||
+                    (prof.model ?? "").toLowerCase().includes(q)
+                  );
+                });
+                const filteredProviders = modelProviders
+                  .filter((p) => p.available)
+                  .map((p) => ({
+                    ...p,
+                    models: p.models.filter((m) => {
+                      if (!q) return true;
+                      return (
+                        m.label.toLowerCase().includes(q) ||
+                        m.id.toLowerCase().includes(q) ||
+                        p.label.toLowerCase().includes(q)
+                      );
+                    }),
+                  }))
+                  .filter((p) => p.models.length > 0 || (!q && p.available));
+
+                return (
+                  <>
+                    {/* Floating Paseo-style Popover anchored above bottom-left triggers */}
+                    {openComposerPopover === "model" ? (
+                      <View
+                        testID="secretary-model-popover"
+                        style={[
+                          styles.floatingPopover,
+                          isCompact ? styles.compactPopoverWidth : styles.modelPopoverWidth,
+                          {
+                            backgroundColor: theme.colors.surface0,
+                            borderColor: theme.colors.border,
+                          },
+                        ]}
+                      >
+                        {/* Search bar matching Paseo native "搜索模型..." */}
+                        <View
+                          style={[
+                            styles.popoverSearchRow,
+                            { borderBottomColor: theme.colors.border },
+                          ]}
+                        >
+                          <Text
+                            style={[
+                              styles.popoverSearchIcon,
+                              { color: theme.colors.foregroundMuted },
+                            ]}
+                          >
+                            ⌕
+                          </Text>
+                          <TextInput
+                            value={modelSearch}
+                            onChangeText={setModelSearch}
+                            placeholder="搜索模型..."
+                            placeholderTextColor={theme.colors.foregroundMuted}
+                            style={[
+                              styles.popoverSearchInput,
+                              { color: theme.colors.foreground },
+                            ]}
+                          />
+                          {modelSearch ? (
+                            <Pressable onPress={() => setModelSearch("")} hitSlop={6}>
+                              <Text
+                                style={[
+                                  styles.popoverCloseText,
+                                  { color: theme.colors.foregroundMuted },
+                                ]}
+                              >
+                                ×
+                              </Text>
+                            </Pressable>
+                          ) : null}
+                        </View>
+
+                        {loadingModels && modelProviders.length === 0 ? (
+                          <View style={styles.popoverLoadingRow}>
+                            <ActivityIndicator size="small" color={theme.colors.accent} />
+                            <Text
+                              style={[
+                                styles.popoverMutedText,
+                                { color: theme.colors.foregroundMuted },
+                              ]}
+                            >
+                              加载模型列表…
+                            </Text>
+                          </View>
+                        ) : (
+                          <ScrollView
+                            style={styles.popoverScroll}
+                            nestedScrollEnabled
+                            showsVerticalScrollIndicator={false}
+                          >
+                            {filteredProfiles.length > 0 ? (
+                              <View style={styles.popoverGroup}>
+                                <Text
+                                  style={[
+                                    styles.popoverGroupHeader,
+                                    { color: theme.colors.foreground },
+                                  ]}
+                                >
+                                  智能体配置文件
+                                </Text>
+                                {filteredProfiles.map((prof) => {
+                                  const isSelected = currentModel?.profileName === prof.name;
+                                  return (
+                                    <Pressable
+                                      key={`prof-${prof.name}`}
+                                      disabled={savingModel}
+                                      onPress={() =>
+                                        void handleSelectSecretaryModel({
+                                          provider: prof.provider,
+                                          model: prof.model,
+                                          modeId: prof.modeId,
+                                          thinkingOptionId: prof.thinkingOptionId,
+                                          profileName: prof.name,
+                                        })
+                                      }
+                                      style={({ pressed }) => [
+                                        styles.popoverRow,
+                                        {
+                                          backgroundColor:
+                                            isSelected || pressed
+                                              ? theme.colors.surface1
+                                              : "transparent",
+                                        },
+                                      ]}
+                                    >
+                                      <Text
+                                        style={[
+                                          styles.popoverGlyph,
+                                          { color: theme.colors.foregroundMuted },
+                                        ]}
+                                      >
+                                        ✦
+                                      </Text>
+                                      <View style={styles.popoverRowMain}>
+                                        <Text
+                                          numberOfLines={1}
+                                          style={[
+                                            styles.popoverRowTitle,
+                                            { color: theme.colors.foreground },
+                                          ]}
+                                        >
+                                          {prof.name}
+                                        </Text>
+                                        <Text
+                                          numberOfLines={1}
+                                          style={[
+                                            styles.popoverRowSub,
+                                            { color: theme.colors.foregroundMuted },
+                                          ]}
+                                        >
+                                          {prof.model
+                                            ? `${prof.provider}/${prof.model}`
+                                            : prof.provider}
+                                        </Text>
+                                      </View>
+                                      {isSelected ? (
+                                        <Text
+                                          style={[
+                                            styles.popoverCheck,
+                                            { color: theme.colors.foregroundMuted },
+                                          ]}
+                                        >
+                                          ✓
+                                        </Text>
+                                      ) : null}
+                                    </Pressable>
+                                  );
+                                })}
+                              </View>
+                            ) : null}
+
+                            {filteredProviders.map((prov, pIdx) => (
+                              <View
+                                key={prov.id}
+                                style={[
+                                  styles.popoverGroup,
+                                  (pIdx > 0 || filteredProfiles.length > 0)
+                                    ? {
+                                        borderTopWidth: 1,
+                                        borderTopColor: theme.colors.border,
+                                      }
+                                    : null,
+                                ]}
+                              >
+                                <Text
+                                  style={[
+                                    styles.popoverGroupHeader,
+                                    { color: theme.colors.foreground },
+                                  ]}
+                                >
+                                  {prov.label}
+                                </Text>
+                                {prov.models.length === 0 ? (
+                                  <Pressable
+                                    disabled={savingModel}
+                                    onPress={() =>
+                                      void handleSelectSecretaryModel({
+                                        provider: prov.id,
+                                        model: null,
+                                        profileName: null,
+                                      })
+                                    }
+                                    style={({ pressed }) => [
+                                      styles.popoverRow,
+                                      {
+                                        backgroundColor: pressed
+                                          ? theme.colors.surface1
+                                          : "transparent",
+                                      },
+                                    ]}
+                                  >
+                                    <Text
+                                      style={[
+                                        styles.popoverGlyph,
+                                        { color: theme.colors.foregroundMuted },
+                                      ]}
+                                    >
+                                      {prov.label.slice(0, 1).toUpperCase()}
+                                    </Text>
+                                    <Text
+                                      style={[
+                                        styles.popoverRowTitle,
+                                        { color: theme.colors.foreground },
+                                      ]}
+                                    >
+                                      默认模型
+                                    </Text>
+                                  </Pressable>
+                                ) : (
+                                  prov.models.map((m) => {
+                                    const isSelected =
+                                      !currentModel?.profileName &&
+                                      currentModel?.provider === prov.id &&
+                                      currentModel?.model === m.id;
+                                    return (
+                                      <Pressable
+                                        key={`${prov.id}-${m.id}`}
+                                        disabled={savingModel}
+                                        onPress={() =>
+                                          void handleSelectSecretaryModel({
+                                            provider: prov.id,
+                                            model: m.id,
+                                            modeId:
+                                              currentModel?.provider === prov.id
+                                                ? currentModel?.modeId
+                                                : prov.modes[0]?.id ?? null,
+                                            thinkingOptionId:
+                                              m.thinkingOptions.find(
+                                                (t) => t.id === currentModel?.thinkingOptionId,
+                                              )?.id ??
+                                              m.thinkingOptions[0]?.id ??
+                                              null,
+                                            profileName: null,
+                                          })
+                                        }
+                                        style={({ pressed }) => [
+                                          styles.popoverRow,
+                                          {
+                                            backgroundColor:
+                                              isSelected || pressed
+                                                ? theme.colors.surface1
+                                                : "transparent",
+                                          },
+                                        ]}
+                                      >
+                                        <Text
+                                          style={[
+                                            styles.popoverGlyph,
+                                            { color: theme.colors.foregroundMuted },
+                                          ]}
+                                        >
+                                          {prov.label.slice(0, 1).toUpperCase()}
+                                        </Text>
+                                        <View style={styles.popoverRowMain}>
+                                          <Text
+                                            numberOfLines={1}
+                                            style={[
+                                              styles.popoverRowTitle,
+                                              { color: theme.colors.foreground },
+                                            ]}
+                                          >
+                                            {m.label}
+                                          </Text>
+                                          {m.id !== m.label ? (
+                                            <Text
+                                              numberOfLines={1}
+                                              style={[
+                                                styles.popoverRowSub,
+                                                { color: theme.colors.foregroundMuted },
+                                              ]}
+                                            >
+                                              {m.id}
+                                            </Text>
+                                          ) : null}
+                                        </View>
+                                        {isSelected ? (
+                                          <Text
+                                            style={[
+                                              styles.popoverCheck,
+                                              { color: theme.colors.foregroundMuted },
+                                            ]}
+                                          >
+                                            ✓
+                                          </Text>
+                                        ) : null}
+                                      </Pressable>
+                                    );
+                                  })
+                                )}
+                              </View>
+                            ))}
+                          </ScrollView>
+                        )}
+                      </View>
+                    ) : null}
+
+                    {openComposerPopover === "thinking" && thinkingOptions.length > 0 ? (
+                      <View
+                        testID="secretary-thinking-popover"
+                        style={[
+                          styles.floatingPopover,
+                          isCompact
+                            ? [styles.compactPopoverWidth, styles.smallPopoverPadding]
+                            : [styles.smallPopoverWidth, { left: 120 }],
+                          {
+                            backgroundColor: theme.colors.surface0,
+                            borderColor: theme.colors.border,
+                          },
+                        ]}
+                      >
+                        <Text
+                          style={[
+                            styles.popoverGroupHeader,
+                            { color: theme.colors.foregroundMuted, fontSize: 12 },
+                          ]}
+                        >
+                          思考深度
+                        </Text>
+                        {thinkingOptions.map((opt) => {
+                          const isSelected = currentModel?.thinkingOptionId === opt.id;
+                          return (
+                            <Pressable
+                              key={opt.id}
+                              disabled={savingModel}
+                              onPress={() =>
+                                void handleSelectSecretaryModel({
+                                  provider: currentModel!.provider,
+                                  model: currentModel!.model,
+                                  modeId: currentModel!.modeId,
+                                  thinkingOptionId: opt.id,
+                                  profileName: currentModel!.profileName,
+                                })
+                              }
+                              style={({ pressed }) => [
+                                styles.popoverRow,
+                                {
+                                  backgroundColor:
+                                    isSelected || pressed
+                                      ? theme.colors.surface1
+                                      : "transparent",
+                                },
+                              ]}
+                            >
+                              <Text
+                                style={[
+                                  styles.popoverRowTitle,
+                                  { color: theme.colors.foreground, flex: 1 },
+                                ]}
+                              >
+                                {opt.label}
+                              </Text>
+                              {isSelected ? (
+                                <Text
+                                  style={[
+                                    styles.popoverCheck,
+                                    { color: theme.colors.foregroundMuted },
+                                  ]}
+                                >
+                                  ✓
+                                </Text>
+                              ) : null}
+                            </Pressable>
+                          );
+                        })}
+                      </View>
+                    ) : null}
+
+                    {openComposerPopover === "mode" && modeOptions.length > 0 ? (
+                      <View
+                        testID="secretary-mode-popover"
+                        style={[
+                          styles.floatingPopover,
+                          isCompact
+                            ? [styles.compactPopoverWidth, styles.smallPopoverPadding]
+                            : [styles.smallPopoverWidth, { left: 210 }],
+                          {
+                            backgroundColor: theme.colors.surface0,
+                            borderColor: theme.colors.border,
+                          },
+                        ]}
+                      >
+                        <Text
+                          style={[
+                            styles.popoverGroupHeader,
+                            { color: theme.colors.foregroundMuted, fontSize: 12 },
+                          ]}
+                        >
+                          运行模式
+                        </Text>
+                        {modeOptions.map((m) => {
+                          const isSelected = currentModel?.modeId === m.id;
+                          return (
+                            <Pressable
+                              key={m.id}
+                              disabled={savingModel}
+                              onPress={() =>
+                                void handleSelectSecretaryModel({
+                                  provider: currentModel!.provider,
+                                  model: currentModel!.model,
+                                  modeId: m.id,
+                                  thinkingOptionId: currentModel!.thinkingOptionId,
+                                  profileName: currentModel!.profileName,
+                                })
+                              }
+                              style={({ pressed }) => [
+                                styles.popoverRow,
+                                {
+                                  backgroundColor:
+                                    isSelected || pressed
+                                      ? theme.colors.surface1
+                                      : "transparent",
+                                },
+                              ]}
+                            >
+                              <Text
+                                style={[
+                                  styles.popoverRowTitle,
+                                  { color: theme.colors.foreground, flex: 1 },
+                                ]}
+                              >
+                                {m.label}
+                              </Text>
+                              {isSelected ? (
+                                <Text
+                                  style={[
+                                    styles.popoverCheck,
+                                    { color: theme.colors.foregroundMuted },
+                                  ]}
+                                >
+                                  ✓
+                                </Text>
+                              ) : null}
+                            </Pressable>
+                          );
+                        })}
+                      </View>
+                    ) : null}
+
+                    {/* @Mention Leader Autocomplete Popover (Paseo native floating style) */}
+                    {(!isCompact || !openComposerPopover) &&
+                    activeMentionMatch && filteredMentions.length > 0 ? (
+                      <View
+                        testID="secretary-mention-popover"
+                        style={[
+                          styles.floatingPopover,
+                          isCompact ? styles.compactPopoverWidth : styles.modelPopoverWidth,
+                          {
+                            backgroundColor: theme.colors.surface0,
+                            borderColor: theme.colors.border,
+                          },
+                        ]}
+                      >
+                        <Text
+                          style={[
+                            styles.popoverGroupHeader,
+                            { color: theme.colors.foregroundMuted, fontSize: 12 },
+                          ]}
+                        >
+                          @ 指定任务 Leader 直发
+                        </Text>
+                        <ScrollView style={styles.mentionScroll} nestedScrollEnabled>
+                          {filteredMentions.map((leader, idx) => {
+                            const isActive = idx === Math.min(mentionIdx, filteredMentions.length - 1);
+                            return (
+                              <Pressable
+                                key={leader.workspaceId}
+                                onPress={() => handlePickMention(leader)}
+                                style={({ pressed }) => [
+                                  styles.popoverRow,
+                                  {
+                                    backgroundColor:
+                                      isActive || pressed ? theme.colors.surface1 : "transparent",
+                                  },
+                                ]}
+                              >
+                                <View
+                                  style={[
+                                    styles.mentionDot,
+                                    {
+                                      backgroundColor: leader.running
+                                        ? "#2563eb"
+                                        : theme.colors.border,
+                                    },
+                                  ]}
+                                />
+                                <Text
+                                  numberOfLines={1}
+                                  style={[
+                                    styles.popoverRowTitle,
+                                    { color: theme.colors.foreground, flex: 1 },
+                                  ]}
+                                >
+                                  @{leader.workspaceTitle}
+                                </Text>
+                                {leader.running ? (
+                                  <Text style={[styles.popoverRowSub, { color: "#2563eb" }]}>
+                                    运行中
+                                  </Text>
+                                ) : null}
+                              </Pressable>
+                            );
+                          })}
+                        </ScrollView>
+                      </View>
+                    ) : null}
+
+                    {/* Floating Composer Card matching Paseo's exact native geometry */}
                     <View
+                      testID="secretary-composer"
                       style={[
-                        styles.jevDot,
+                        styles.nativeComposerCard,
                         {
-                          backgroundColor:
-                            jevStatus?.lastStatus === "error"
-                              ? "#d97706"
-                              : jevStatus?.configured
-                                ? theme.colors.statusSuccess
-                                : theme.colors.foregroundMuted,
+                          backgroundColor: theme.colors.surface1,
+                          borderColor: quoteTarget
+                            ? theme.colors.accent
+                            : composerFocused
+                              ? theme.colors.foregroundMuted
+                              : theme.colors.border,
                         },
                       ]}
-                    />
-                    <Text
-                      numberOfLines={1}
-                      style={[styles.replyQuoteHint, { color: theme.colors.foregroundMuted }]}
                     >
-                      {jevStatus?.lastStatus === "error"
-                        ? "Jev 异常（自动兜底给秘书 · 点此换 Key）"
-                        : jevStatus?.configured
-                          ? isCompact
-                            ? `⚡ Jev 自动路由${
-                                jevStatus.lastLatencyMs != null
-                                  ? ` · ${jevStatus.lastLatencyMs}ms`
-                                  : "已就绪"
-                              }`
-                            : `⚡ Jev 策略路由已就绪${
-                                jevStatus.lastLatencyMs != null
-                                  ? ` · ${jevStatus.lastLatencyMs}ms`
-                                  : ""
-                              } · 自动区分回复 Leader 或找秘书`
-                          : "未配置 Jev · 默认发给 ✦ 秘书（点此配置）"}
-                    </Text>
-                  </Pressable>
-                )}
-              </View>
+                      {quoteTarget ? (
+                        <View
+                          style={[
+                            styles.nativeQuoteBanner,
+                            {
+                              backgroundColor: theme.colors.surface2,
+                              borderColor: theme.colors.border,
+                            },
+                          ]}
+                        >
+                          <Text
+                            numberOfLines={1}
+                            style={[
+                              styles.replyQuoteText,
+                              { color: theme.colors.accent, flex: 1 },
+                            ]}
+                          >
+                            @{quoteTarget.workspaceTitle}（直发给该任务 Leader）
+                          </Text>
+                          <Pressable onPress={() => setQuoteTargetWsId(null)} hitSlop={6}>
+                            <Text
+                              style={[
+                                styles.cancelQuote,
+                                { color: theme.colors.foregroundMuted },
+                              ]}
+                            >
+                              ×
+                            </Text>
+                          </Pressable>
+                        </View>
+                      ) : null}
 
-              <View style={styles.composerInputRow}>
-                <TextInput
-                  value={composerText}
-                  onChangeText={setComposerText}
-                  onSubmitEditing={() => void handleSend()}
-                  placeholder={
-                    quoteTarget
-                      ? `直接回复「${quoteTarget.workspaceTitle}」Leader（回车发送）…`
-                      : "直接打字：自然回复某位 Leader，或让 ✦ 秘书查全局进度 / 记待办…"
-                  }
-                  placeholderTextColor={theme.colors.foregroundMuted}
-                  style={[
-                    styles.composerInput,
-                    {
-                      color: theme.colors.foreground,
-                      backgroundColor: theme.colors.surface1,
-                      borderColor: quoteTarget ? theme.colors.accent : theme.colors.border,
-                    },
-                  ]}
-                />
-                <Pressable
-                  disabled={sending || !composerText.trim()}
-                  onPress={() => void handleSend()}
-                  style={[
-                    styles.sendBtn,
-                    {
-                      backgroundColor: theme.colors.accent,
-                      opacity: sending || !composerText.trim() ? 0.45 : 1,
-                    },
-                  ]}
-                >
-                  <Text style={[styles.sendBtnText, { color: theme.colors.accentForeground }]}>
-                    {sending ? "发送中" : "发送"}
-                  </Text>
-                </Pressable>
-              </View>
+                      {pastedImages.length > 0 ? (
+                        <ScrollView
+                          horizontal
+                          showsHorizontalScrollIndicator={false}
+                          style={isolatedHorizontalScroll}
+                          contentContainerStyle={styles.pastedImageTray}
+                        >
+                          {pastedImages.map((img) => (
+                            <View
+                              key={img.id}
+                              style={[
+                                styles.pastedThumbWrap,
+                                { borderColor: theme.colors.border },
+                              ]}
+                            >
+                              <Pressable
+                                onPress={() =>
+                                  setLightbox({ dataUrl: img.dataUrl, caption: "粘贴图片预览" })
+                                }
+                              >
+                                <Image
+                                  source={{ uri: img.dataUrl }}
+                                  style={styles.pastedThumbImg}
+                                  resizeMode="cover"
+                                />
+                              </Pressable>
+                              <Pressable
+                                onPress={() =>
+                                  setPastedImages((prev) => prev.filter((x) => x.id !== img.id))
+                                }
+                                style={styles.pastedThumbRemove}
+                                hitSlop={4}
+                              >
+                                <Text style={styles.pastedThumbRemoveText}>×</Text>
+                              </Pressable>
+                            </View>
+                          ))}
+                        </ScrollView>
+                      ) : null}
+
+                      {isCompact ? (
+                        // Measure wrapping independently of the field's current height so it
+                        // also expands for a scaled placeholder and shrinks after deletion.
+                        <Text
+                          aria-hidden
+                          importantForAccessibility="no-hide-descendants"
+                          pointerEvents="none"
+                          style={[styles.nativeComposerTypography, styles.compactComposerMeasure]}
+                          onLayout={({ nativeEvent }) => {
+                            setCompactComposerHeight(
+                              Math.max(24, Math.min(140, Math.ceil(nativeEvent.layout.height) + 4)),
+                            );
+                          }}
+                        >
+                          {composerMeasureText.endsWith("\n")
+                            ? `${composerMeasureText}\u200b`
+                            : composerMeasureText}
+                        </Text>
+                      ) : null}
+                      <TextInput
+                        testID="secretary-composer-input"
+                        ref={composerInputRef}
+                        autoFocus={!useMobilePager}
+                        multiline
+                        value={composerText}
+                        onChangeText={(value) => {
+                          if (isCompact) setOpenComposerPopover(null);
+                          setComposerText(value);
+                        }}
+                        onFocus={() => setComposerFocused(true)}
+                        onBlur={() => setComposerFocused(false)}
+                        onContentSizeChange={isCompact ? undefined : (e) => {
+                          const nextH = Math.max(
+                            24,
+                            Math.min(160, Math.ceil(e.nativeEvent.contentSize.height)),
+                          );
+                          setComposerHeight(nextH);
+                        }}
+                        onKeyPress={(e) => {
+                          const ne = e.nativeEvent as unknown as {
+                            key?: string;
+                            shiftKey?: boolean;
+                            isComposing?: boolean;
+                            preventDefault?: () => void;
+                          };
+                          if (activeMentionMatch && filteredMentions.length > 0) {
+                            if (ne.key === "ArrowDown") {
+                              (e as unknown as { preventDefault?: () => void }).preventDefault?.();
+                              ne.preventDefault?.();
+                              setMentionIdx((i) => (i + 1) % filteredMentions.length);
+                              return;
+                            }
+                            if (ne.key === "ArrowUp") {
+                              (e as unknown as { preventDefault?: () => void }).preventDefault?.();
+                              ne.preventDefault?.();
+                              setMentionIdx(
+                                (i) =>
+                                  (i - 1 + filteredMentions.length) % filteredMentions.length,
+                              );
+                              return;
+                            }
+                            if ((ne.key === "Enter" || ne.key === "Tab") && !ne.isComposing) {
+                              (e as unknown as { preventDefault?: () => void }).preventDefault?.();
+                              ne.preventDefault?.();
+                              const picked =
+                                filteredMentions[
+                                  Math.min(mentionIdx, filteredMentions.length - 1)
+                                ];
+                              if (picked) handlePickMention(picked);
+                              return;
+                            }
+                            if (ne.key === "Escape") {
+                              setComposerText((prev) =>
+                                prev.replace(/(?:^|\s)@([^\s@]*)$/, ""),
+                              );
+                              return;
+                            }
+                          }
+                          if (ne.key === "Enter" && !ne.shiftKey && !ne.isComposing) {
+                            (e as unknown as { preventDefault?: () => void }).preventDefault?.();
+                            ne.preventDefault?.();
+                            void handleSend();
+                          }
+                        }}
+                        placeholder={composerPlaceholder}
+                        placeholderTextColor={theme.colors.foregroundMuted}
+                        style={[
+                          styles.nativeComposerTextInput,
+                          styles.nativeComposerTypography,
+                          isCompact && styles.compactComposerInput,
+                          {
+                            color: theme.colors.foreground,
+                            height: isCompact ? compactComposerHeight : composerHeight,
+                          },
+                        ]}
+                      />
+
+                      {/* Native Bottom Toolbar Row inside the card */}
+                      <View style={[styles.nativeToolbarRow, isCompact && styles.compactToolbarRow]}>
+                        <ComposerToolbarLeft compact={isCompact}>
+                          <Pressable
+                            onPress={() => {
+                              setJevEditorOpen(false);
+                              setOpenComposerPopover((prev) => {
+                                const next = prev === "model" ? null : "model";
+                                if (next) void loadModelCatalog();
+                                return next;
+                              });
+                            }}
+                            style={({ pressed }) => [
+                              styles.nativeGhostTrigger,
+                              isCompact && styles.compactGhostTrigger,
+                              {
+                                backgroundColor:
+                                  openComposerPopover === "model" || pressed
+                                    ? theme.colors.surface2
+                                    : "transparent",
+                              },
+                            ]}
+                          >
+                            <Text
+                              numberOfLines={1}
+                              style={[
+                                styles.nativeModelLabel,
+                                { color: theme.colors.foreground },
+                              ]}
+                            >
+                              {activeModelDisplay}
+                            </Text>
+                            <Text
+                              style={[
+                                styles.nativeChevron,
+                                { color: theme.colors.foregroundMuted },
+                              ]}
+                            >
+                              ⌄
+                            </Text>
+                          </Pressable>
+
+                          {thinkingOptions.length > 0 ? (
+                            <Pressable
+                              onPress={() => {
+                                setJevEditorOpen(false);
+                                setOpenComposerPopover((prev) =>
+                                  prev === "thinking" ? null : "thinking",
+                                );
+                              }}
+                              style={({ pressed }) => [
+                                styles.nativeGhostTrigger,
+                                isCompact && styles.compactGhostTrigger,
+                                {
+                                  backgroundColor:
+                                    openComposerPopover === "thinking" || pressed
+                                      ? theme.colors.surface2
+                                      : "transparent",
+                                },
+                              ]}
+                            >
+                              <Text
+                                numberOfLines={1}
+                                style={[
+                                  styles.nativeThinkingLabel,
+                                  { color: theme.colors.foregroundMuted },
+                                ]}
+                              >
+                                {activeThinkingLabel || thinkingOptions[0]?.label}
+                              </Text>
+                              <Text
+                                style={[
+                                  styles.nativeChevron,
+                                  { color: theme.colors.foregroundMuted },
+                                ]}
+                              >
+                                ⌄
+                              </Text>
+                            </Pressable>
+                          ) : null}
+
+                          {modeOptions.length > 0 ? (
+                            <Pressable
+                              onPress={() => {
+                                setJevEditorOpen(false);
+                                setOpenComposerPopover((prev) =>
+                                  prev === "mode" ? null : "mode",
+                                );
+                              }}
+                              style={({ pressed }) => [
+                                styles.nativeGhostTrigger,
+                                isCompact && styles.compactGhostTrigger,
+                                {
+                                  backgroundColor:
+                                    openComposerPopover === "mode" || pressed
+                                      ? theme.colors.surface2
+                                      : "transparent",
+                                },
+                              ]}
+                            >
+                              <Text
+                                numberOfLines={1}
+                                style={[
+                                  styles.nativeThinkingLabel,
+                                  { color: theme.colors.foregroundMuted },
+                                ]}
+                              >
+                                {activeModeLabel || modeOptions[0]?.label}
+                              </Text>
+                              <Text
+                                style={[
+                                  styles.nativeChevron,
+                                  { color: theme.colors.foregroundMuted },
+                                ]}
+                              >
+                                ⌄
+                              </Text>
+                            </Pressable>
+                          ) : null}
+
+                          <Pressable
+                            accessibilityLabel={isCompact ? "Jev 路由配置" : undefined}
+                            onPress={() => {
+                              setOpenComposerPopover(null);
+                              setJevEditorOpen((o) => !o);
+                            }}
+                            style={({ pressed }) => [
+                              styles.nativeGhostTrigger,
+                              isCompact && styles.compactGhostTrigger,
+                              {
+                                backgroundColor:
+                                  jevEditorOpen || pressed
+                                    ? theme.colors.surface2
+                                    : "transparent",
+                              },
+                            ]}
+                          >
+                            <View
+                              style={[
+                                styles.jevDot,
+                                {
+                                  backgroundColor:
+                                    jevStatus?.lastStatus === "error"
+                                      ? "#b45309"
+                                      : theme.colors.foregroundMuted,
+                                },
+                              ]}
+                            />
+                            <Text
+                              numberOfLines={1}
+                              style={[
+                                styles.nativeThinkingLabel,
+                                { color: theme.colors.foregroundMuted },
+                              ]}
+                            >
+                              {isCompact
+                                ? "Jev"
+                                : jevStatus?.lastStatus === "error"
+                                ? "Jev 异常"
+                                : jevStatus?.configured
+                                  ? jevStatus.lastLatencyMs != null
+                                    ? `Jev ${jevStatus.lastLatencyMs}ms`
+                                    : "Jev"
+                                  : "配置 Jev"}
+                            </Text>
+                          </Pressable>
+                        </ComposerToolbarLeft>
+
+                        <View style={styles.nativeToolbarRight}>
+                          <Pressable
+                            testID="secretary-composer-send"
+                            disabled={sending || (!composerText.trim() && pastedImages.length === 0)}
+                            onPress={() => void handleSend()}
+                            accessibilityLabel="发送"
+                            style={({ pressed }) => [
+                              styles.nativeSendDisc,
+                              {
+                                backgroundColor: theme.colors.accent,
+                                opacity:
+                                  sending || (!composerText.trim() && pastedImages.length === 0)
+                                    ? 0.32
+                                    : pressed
+                                      ? 0.75
+                                      : 1,
+                              },
+                            ]}
+                          >
+                            {sending ? (
+                              <ActivityIndicator
+                                size="small"
+                                color={theme.colors.accentForeground}
+                              />
+                            ) : (
+                              <Text
+                                style={[
+                                  styles.nativeSendArrow,
+                                  { color: theme.colors.accentForeground },
+                                ]}
+                              >
+                                ↑
+                              </Text>
+                            )}
+                          </Pressable>
+                        </View>
+                      </View>
+                    </View>
+                  </>
+                );
+              })()}
             </View>
           </View>
-        </View>
-
-        {showSplitMap ? (
-          <RightProgressMapPane
-            itemsWithPlans={itemsWithPlans}
-            focusedWsId={focusedMapWsId}
-            onSelectWsId={setFocusedMapWsId}
-            onOpenWorkspace={openWorkspaceById}
-            onClose={() => setRightMapOpen(false)}
-            theme={theme}
-          />
-        ) : null}
         </View>
       )}
 
@@ -2105,6 +4429,58 @@ const styles = StyleSheet.create({
     paddingHorizontal: 18,
     paddingVertical: 7,
     borderBottomWidth: 1,
+  },
+  heartbeatBar: {
+    paddingHorizontal: 18,
+    paddingVertical: 8,
+    borderBottomWidth: 1,
+  },
+  heartbeatInner: {
+    width: "100%",
+    maxWidth: 1180,
+    alignSelf: "center",
+    flexDirection: "row",
+    flexWrap: "wrap",
+    alignItems: "center",
+    gap: 8,
+  },
+  heartbeatPill: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    paddingHorizontal: 10,
+    paddingVertical: 4.5,
+    borderRadius: 16,
+    borderWidth: 1,
+    maxWidth: 340,
+  },
+  heartbeatPillMain: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    flexShrink: 1,
+    minWidth: 0,
+  },
+  heartbeatDot: {
+    width: 7,
+    height: 7,
+    borderRadius: 3.5,
+    backgroundColor: "#2563eb",
+    flexShrink: 0,
+  },
+  heartbeatTitle: {
+    fontSize: 12,
+    fontWeight: "600",
+    flexShrink: 1,
+  },
+  heartbeatActivity: {
+    fontSize: 11.5,
+    flexShrink: 1,
+  },
+  heartbeatJump: {
+    fontSize: 12,
+    fontWeight: "600",
+    flexShrink: 0,
   },
   toastText: {
     fontSize: 12,
@@ -2450,80 +4826,38 @@ const styles = StyleSheet.create({
     fontSize: 13,
     fontWeight: "600",
   },
-  agendaView: {
+  fullWidthPane: {
+    width: "100%",
     flex: 1,
+    minWidth: 0,
     minHeight: 0,
   },
-  agendaAddInput: {
-    fontSize: 13.5,
-    paddingHorizontal: 14,
-    paddingVertical: 10,
-    borderRadius: 10,
-    borderWidth: 1,
+  hiddenPane: {
+    display: "none",
   },
-  agendaRowCard: {
-    borderRadius: 10,
-    borderWidth: 1,
-    paddingHorizontal: 14,
-    paddingVertical: 11,
-    gap: 8,
+  mobilePager: {
+    flex: 1,
+    minHeight: 0,
+    minWidth: 0,
+    ...(Platform.OS === "web" ? ({
+      scrollSnapType: "x mandatory",
+      overscrollBehaviorX: "contain",
+      WebkitOverflowScrolling: "touch",
+    } as object) : {}),
   },
-  agendaRowMain: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 10,
-  },
-  checkbox: {
-    width: 16,
-    height: 16,
-    borderRadius: 4,
-    borderWidth: 1.5,
-    alignItems: "center",
-    justifyContent: "center",
+  mobilePagerPage: {
+    height: "100%",
     flexShrink: 0,
-  },
-  checkboxMark: {
-    color: "#ffffff",
-    fontSize: 10,
-    fontWeight: "700",
-  },
-  agendaTitleWrap: {
-    flex: 1,
-  },
-  agendaTitle: {
-    fontSize: 13.5,
-    lineHeight: 20,
-  },
-  doneTitle: {
-    textDecorationLine: "line-through",
-    opacity: 0.7,
-    flex: 1,
-  },
-  dispatchBtn: {
-    paddingHorizontal: 9,
-    paddingVertical: 4,
-    borderRadius: 6,
-    borderWidth: 1,
-  },
-  dispatchBtnText: {
-    fontSize: 11.5,
-    fontWeight: "600",
-  },
-  linkedTag: {
-    fontSize: 12,
+    minHeight: 0,
+    ...(Platform.OS === "web" ? ({
+      scrollSnapAlign: "start",
+      scrollSnapStop: "always",
+    } as object) : {}),
   },
   removeX: {
     fontSize: 16,
     lineHeight: 16,
     paddingHorizontal: 4,
-  },
-  projectPicker: {
-    paddingTop: 8,
-    borderTopWidth: StyleSheet.hairlineWidth,
-    gap: 6,
-  },
-  pickerHint: {
-    fontSize: 11.5,
   },
   projectChipWrap: {
     flexDirection: "row",
@@ -2539,23 +4873,6 @@ const styles = StyleSheet.create({
   projectChipText: {
     fontSize: 12,
     fontWeight: "500",
-  },
-  doneSection: {
-    marginTop: 12,
-    paddingTop: 12,
-    borderTopWidth: StyleSheet.hairlineWidth,
-    gap: 8,
-  },
-  doneToggle: {
-    fontSize: 12,
-    fontWeight: "600",
-  },
-  doneRow: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 10,
-    paddingHorizontal: 6,
-    paddingVertical: 4,
   },
   emptyCenter: {
     alignItems: "center",
@@ -2644,11 +4961,14 @@ const styles = StyleSheet.create({
     borderBottomWidth: StyleSheet.hairlineWidth,
   },
   rightPaneTabPill: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
     paddingHorizontal: 8,
     paddingVertical: 3.5,
-    borderRadius: 12,
+    borderRadius: 6,
     borderWidth: 1,
-    maxWidth: 160,
+    maxWidth: 168,
   },
   rightPaneTabText: {
     fontSize: 11,
@@ -2660,111 +4980,986 @@ const styles = StyleSheet.create({
     justifyContent: "center",
     padding: 24,
   },
-  rightPaneScroll: {
-    paddingHorizontal: 14,
-    paddingVertical: 12,
-    gap: 12,
+  composerMetaRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 8,
+    flexWrap: "wrap",
   },
-  rightPaneSummary: {
-    borderRadius: 9,
+  modelPillBtn: {
+    paddingHorizontal: 9,
+    paddingVertical: 3,
+    borderRadius: 999,
     borderWidth: 1,
-    paddingHorizontal: 11,
-    paddingVertical: 9,
-    gap: 6,
+    maxWidth: 260,
   },
-  rightPaneSummaryTop: {
+  modelPillText: {
+    fontSize: 11.5,
+    fontWeight: "600",
+  },
+  modelPickerBox: {
+    borderRadius: 10,
+    borderWidth: 1,
+    padding: 10,
+    gap: 10,
+    marginBottom: 8,
+  },
+  modelPickerHeader: {
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
     gap: 8,
   },
-  rightPaneTaskName: {
-    fontSize: 12.5,
-    fontWeight: "600",
-    flex: 1,
+  modelPickerTitle: {
+    fontSize: 12,
+    fontWeight: "700",
   },
-  rightPaneTrack: {
-    width: "100%",
-    height: 5,
-    borderRadius: 3,
-    overflow: "hidden",
-  },
-  rightPaneGoalText: {
-    fontSize: 11.5,
-    lineHeight: 16,
-  },
-  verticalDag: {
+  modelPickerLoading: {
+    flexDirection: "row",
     alignItems: "center",
+    gap: 8,
+    paddingVertical: 6,
+  },
+  modelSection: {
     gap: 6,
   },
-  verticalDagArrow: {
-    fontSize: 12,
-    opacity: 0.55,
+  modelSectionLabel: {
+    fontSize: 11,
+    fontWeight: "600",
   },
-  verticalDagRow: {
-    width: "100%",
+  modelChipWrap: {
     flexDirection: "row",
     flexWrap: "wrap",
-    justifyContent: "center",
     gap: 6,
   },
-  verticalDagNode: {
+  modelOptionChip: {
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: 999,
+    borderWidth: 1,
+  },
+  modelOptionChipText: {
+    fontSize: 11.5,
+    fontWeight: "600",
+  },
+  providerTabRow: {
     flexDirection: "row",
     alignItems: "center",
-    gap: 5,
-    paddingHorizontal: 9,
-    paddingVertical: 6,
-    borderRadius: 8,
+    gap: 6,
+  },
+  providerTabBtn: {
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+    borderRadius: 999,
     borderWidth: 1,
-    flexGrow: 1,
-    flexBasis: 140,
-    maxWidth: "100%",
   },
-  inlineMapFill: {
-    height: "100%",
-    borderRadius: 3,
-  },
-  inlineMapCount: {
+  providerTabText: {
     fontSize: 11.5,
     fontWeight: "600",
-    flexShrink: 0,
   },
-  inlineMapToggle: {
-    fontSize: 11.5,
-    fontWeight: "600",
-    flexShrink: 0,
+  modelListScroll: {
+    maxHeight: 170,
   },
-  inlineMapNodeIcon: {
-    fontSize: 11,
-    fontWeight: "700",
-    flexShrink: 0,
+  modelListContent: {
+    gap: 4,
   },
-  inlineMapNodeTitle: {
-    fontSize: 11.5,
-    fontWeight: "500",
-    lineHeight: 15,
-    flexShrink: 1,
-  },
-  inlineNodeDetail: {
+  modelListRow: {
     borderRadius: 8,
     borderWidth: 1,
     paddingHorizontal: 10,
-    paddingVertical: 8,
-    gap: 4,
+    paddingVertical: 6,
+    gap: 6,
   },
-  inlineNodeDetailHead: {
+  modelListMainBtn: {
+    paddingVertical: 1,
+  },
+  modelListItem: {
+    borderRadius: 8,
+    borderWidth: 1,
+    paddingHorizontal: 10,
+    paddingVertical: 7,
+  },
+  modelListItemText: {
+    fontSize: 12,
+  },
+  modelThinkingRow: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    gap: 5,
+  },
+  thinkingChip: {
+    paddingHorizontal: 7,
+    paddingVertical: 2,
+    borderRadius: 999,
+    borderWidth: 1,
+  },
+  thinkingChipText: {
+    fontSize: 10.5,
+    fontWeight: "600",
+  },
+  nativeComposerOuter: {
+    paddingHorizontal: 18,
+    paddingTop: 6,
+    paddingBottom: 16,
+  },
+  nativeComposerCard: {
+    borderRadius: 16,
+    borderWidth: 1,
+    paddingTop: 14,
+    paddingBottom: 10,
+    paddingHorizontal: 16,
+    gap: 10,
+  },
+  nativeQuoteBanner: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    borderRadius: 8,
+    borderWidth: 1,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    gap: 8,
+  },
+  nativeComposerTextInput: {
+    width: "100%",
+    paddingVertical: 0,
+    paddingHorizontal: 0,
+    borderWidth: 0,
+    backgroundColor: "transparent",
+    ...({
+      outline: "none",
+      outlineStyle: "none",
+      outlineWidth: 0,
+      outlineColor: "transparent",
+      boxShadow: "none",
+      resize: "none",
+    } as object),
+  },
+  nativeComposerTypography: {
+    fontSize: 14,
+    lineHeight: 20,
+  },
+  compactComposerMeasure: {
+    position: "absolute",
+    top: 0,
+    left: 17,
+    right: 17,
+    opacity: 0,
+  },
+  compactComposerInput: {
+    minHeight: 24,
+    maxHeight: 140,
+    textAlignVertical: "top",
+  },
+  nativeToolbarRow: {
+    minHeight: 30,
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
     gap: 8,
   },
-  inlineNodeDetailTitle: {
+  nativeToolbarLeft: {
+    flex: 1,
+    minWidth: 0,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+    marginLeft: -6,
+  },
+  compactToolbarRow: {
+    gap: 0,
+  },
+  compactToolbarClip: {
+    flex: 1,
+    minWidth: 0,
+    height: 30,
+    marginRight: 8,
+    overflow: "hidden",
+  },
+  compactToolbarScroll: {
+    flex: 1,
+    minWidth: 0,
+  },
+  nativeToolbarLeftContent: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+  },
+  nativeToolbarRight: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+  },
+  nativeGhostTrigger: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
+    height: 28,
+    paddingHorizontal: 8,
+    borderRadius: 8,
+    maxWidth: 220,
+  },
+  compactGhostTrigger: {
+    paddingHorizontal: 6,
+  },
+  nativeModelLabel: {
+    fontSize: 12.5,
+    fontWeight: "500",
+  },
+  nativeThinkingLabel: {
+    fontSize: 12,
+  },
+  nativeChevron: {
+    fontSize: 10,
+    marginTop: 1,
+  },
+  nativeSendDisc: {
+    width: 30,
+    height: 30,
+    borderRadius: 999,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  nativeSendArrow: {
+    fontSize: 16,
+    fontWeight: "700",
+    lineHeight: 18,
+  },
+  nativeComposerAnchor: {
+    position: "relative",
+    overflow: "visible",
+  },
+  floatingPopover: {
+    position: "absolute",
+    bottom: "100%",
+    left: 0,
+    marginBottom: 8,
+    borderRadius: 12,
+    borderWidth: 1,
+    zIndex: 80,
+    overflow: "hidden",
+    ...({ boxShadow: "0 8px 28px rgba(0, 0, 0, 0.12)" } as object),
+  },
+  modelPopoverWidth: {
+    width: 340,
+    maxWidth: "100%",
+  },
+  compactPopoverWidth: {
+    left: 0,
+    right: 0,
+    width: undefined,
+  },
+  smallPopoverWidth: {
+    minWidth: 160,
+    maxWidth: 240,
+    paddingBottom: 4,
+  },
+  smallPopoverPadding: {
+    paddingBottom: 4,
+  },
+  popoverSearchRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    paddingHorizontal: 14,
+    height: 40,
+    borderBottomWidth: 1,
+    gap: 8,
+  },
+  popoverSearchIcon: {
+    fontSize: 15,
+  },
+  popoverSearchInput: {
+    flex: 1,
+    fontSize: 13.5,
+    paddingVertical: 0,
+    borderWidth: 0,
+    backgroundColor: "transparent",
+    ...({ outline: "none", outlineStyle: "none", boxShadow: "none" } as object),
+  },
+  popoverCloseText: {
+    fontSize: 15,
+    fontWeight: "600",
+  },
+  popoverLoadingRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    padding: 14,
+  },
+  popoverMutedText: {
+    fontSize: 12.5,
+  },
+  popoverScroll: {
+    maxHeight: 330,
+  },
+  popoverGroup: {
+    paddingVertical: 4,
+  },
+  popoverGroupHeader: {
+    fontSize: 12.5,
+    fontWeight: "600",
+    paddingHorizontal: 14,
+    paddingTop: 8,
+    paddingBottom: 4,
+  },
+  popoverRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    paddingHorizontal: 14,
+    paddingVertical: 8,
+    gap: 9,
+  },
+  popoverGlyph: {
+    width: 16,
+    textAlign: "center",
+    fontSize: 12,
+    fontWeight: "700",
+    flexShrink: 0,
+  },
+  popoverRowMain: {
+    flex: 1,
+    minWidth: 0,
+    flexDirection: "row",
+    alignItems: "baseline",
+    gap: 6,
+  },
+  popoverRowTitle: {
+    fontSize: 13.5,
+    fontWeight: "500",
+    flexShrink: 0,
+  },
+  popoverRowSub: {
+    fontSize: 12,
+    flexShrink: 1,
+  },
+  popoverCheck: {
+    fontSize: 13,
+    fontWeight: "600",
+    flexShrink: 0,
+  },
+  leftAgendaPane: {
+    flexShrink: 0,
+    borderRightWidth: 1,
+    minHeight: 0,
+  },
+  leftAgendaHeader: {
+    height: 44,
+    paddingHorizontal: 14,
+    borderBottomWidth: 1,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+  },
+  leftAgendaTitleRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 3,
+  },
+  agendaTab: {
+    flexDirection: "row",
+    alignItems: "baseline",
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+    gap: 4,
+    borderRadius: 5,
+  },
+  leftAgendaHeading: {
+    fontSize: 13,
+  },
+  leftAgendaCountText: {
+    fontSize: 11,
+    fontVariant: ["tabular-nums"],
+  },
+  agendaHeaderActions: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 10,
+  },
+  agendaBadge: {
+    borderRadius: 999,
+    paddingHorizontal: 7,
+    paddingVertical: 2,
+    backgroundColor: "rgba(34, 197, 94, 0.1)",
+  },
+  agendaBadgeText: {
+    fontSize: 11,
+    fontWeight: "600",
+  },
+  agendaDonePopover: {
+    position: "absolute",
+    top: 42,
+    right: 8,
+    left: 8,
+    maxWidth: 340,
+    borderWidth: 1,
+    borderRadius: 12,
+    zIndex: 80,
+    paddingVertical: 5,
+    elevation: 4,
+    shadowColor: "#000000",
+    shadowOffset: { width: 0, height: 8 },
+    shadowOpacity: 0.12,
+    shadowRadius: 14,
+  },
+  agendaDoneHeading: {
     fontSize: 12,
     fontWeight: "600",
-    flex: 1,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
   },
-  inlineNodeDetailText: {
+  agendaDoneScroll: {
+    maxHeight: 252,
+  },
+  agendaDoneRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+  },
+  leftAgendaScroll: {
+    flex: 1,
+    minHeight: 0,
+  },
+  leftAgendaScrollContent: {
+    paddingHorizontal: 8,
+    paddingVertical: 8,
+  },
+  leftAgendaEmpty: {
+    paddingHorizontal: 10,
+    paddingVertical: 28,
+    alignItems: "center",
+    gap: 6,
+  },
+  leftAgendaEmptyTitle: {
+    fontSize: 13,
+    fontWeight: "600",
+  },
+  leftAgendaEmptyHint: {
     fontSize: 11.5,
+    textAlign: "center",
     lineHeight: 17,
+    opacity: 0.8,
+  },
+  leftTodoItemWrap: {
+    paddingHorizontal: 8,
+    paddingVertical: 7,
+    gap: 6,
+  },
+  agendaMeasuredRow: {
+    paddingBottom: 2,
+  },
+  agendaExpandedRow: {
+    borderRadius: 10,
+    borderWidth: 1,
+    marginVertical: 3,
+  },
+  agendaMemoRow: {
+    borderRadius: 6,
+    paddingHorizontal: 8,
+    paddingVertical: 8,
+    gap: 3,
+    marginBottom: 2,
+  },
+  agendaMemoTitleRow: {
+    flexDirection: "row",
+    alignItems: "baseline",
+    justifyContent: "space-between",
+    gap: 8,
+  },
+  agendaMemoTitle: {
+    flexShrink: 1,
+    fontSize: 13,
+    fontWeight: "500",
+  },
+  agendaMemoNew: {
+    alignSelf: "flex-start",
+    paddingHorizontal: 8,
+    paddingVertical: 8,
+    marginBottom: 4,
+  },
+  agendaMemoRef: {
+    alignSelf: "flex-start",
+    marginLeft: 25,
+    maxWidth: "88%",
+  },
+  memoWarning: {
+    flexDirection: "row",
+    justifyContent: "space-between",
+    gap: 8,
+    paddingHorizontal: 16,
+    paddingVertical: 8,
+  },
+  agendaPending: {
+    opacity: 0.55,
+  },
+  agendaStrike: {
+    textDecorationLine: "line-through",
+  },
+  leftTodoRow: {
+    flexDirection: "row",
+    alignItems: "flex-start",
+    gap: 9,
+  },
+  leftTodoCircle: {
+    width: 16,
+    height: 16,
+    borderRadius: 999,
+    borderWidth: 1.5,
+    alignItems: "center",
+    justifyContent: "center",
+    marginTop: 2,
+    flexShrink: 0,
+  },
+  leftTodoCheckmark: {
+    fontSize: 10,
+    fontWeight: "700",
+    lineHeight: 12,
+  },
+  leftTodoBody: {
+    flex: 1,
+    minWidth: 0,
+    gap: 3,
+  },
+  leftTodoTitle: {
+    fontSize: 13,
+    lineHeight: 18.5,
+    fontWeight: "500",
+  },
+  leftTodoNotes: {
+    fontSize: 11.5,
+    lineHeight: 16,
+  },
+  leftTodoMetaRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    flexWrap: "wrap",
+    gap: 5,
+    marginTop: 2,
+  },
+  leftTodoTimePill: {
+    paddingHorizontal: 6,
+    paddingVertical: 1.5,
+    borderRadius: 5,
+  },
+  leftTodoLinkPill: {
+    paddingHorizontal: 6,
+    paddingVertical: 1.5,
+    borderRadius: 5,
+  },
+  leftTodoTimeText: {
+    fontSize: 10.5,
+    fontWeight: "600",
+  },
+  leftTodoActionBar: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    paddingLeft: 25,
+    gap: 8,
+  },
+  leftTodoMiniBtn: {
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    borderRadius: 6,
+    borderWidth: 1,
+  },
+  leftTodoMiniBtnText: {
+    fontSize: 11,
+    fontWeight: "600",
+  },
+  leftTodoDeleteBtn: {
+    paddingHorizontal: 6,
+    paddingVertical: 3,
+  },
+  leftTodoDispatchBox: {
+    marginLeft: 25,
+    paddingTop: 6,
+    borderTopWidth: 1,
+    gap: 6,
+  },
+  leftTodoDispatchHint: {
+    fontSize: 11,
+  },
+  leftTodoDoneTitle: {
+    flex: 1,
+    fontSize: 12.5,
+    textDecorationLine: "line-through",
+  },
+  leftTodoEditTitle: {
+    fontSize: 13,
+    fontWeight: "600",
+    lineHeight: 18,
+    paddingVertical: 0,
+    borderWidth: 0,
+    backgroundColor: "transparent",
+    ...({ outline: "none", outlineStyle: "none", boxShadow: "none" } as object),
+  },
+  leftTodoEditNotes: {
+    fontSize: 12,
+    lineHeight: 17,
+    minHeight: 54,
+    maxHeight: 120,
+    borderRadius: 7,
+    borderWidth: 1,
+    paddingHorizontal: 8,
+    paddingVertical: 6,
+    marginTop: 4,
+    textAlignVertical: "top",
+    ...({ outline: "none", outlineStyle: "none", boxShadow: "none", resize: "none" } as object),
+  },
+  leftTodoDueRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
+    marginTop: 4,
+  },
+  leftTodoDueIcon: {
+    fontSize: 12,
+  },
+  leftTodoDueInput: {
+    flex: 1,
+    fontSize: 11.5,
+    paddingVertical: 2,
+    borderBottomWidth: 1,
+    backgroundColor: "transparent",
+    ...({ outline: "none", outlineStyle: "none", boxShadow: "none" } as object),
+  },
+  leftTodoDueClear: {
+    fontSize: 13,
+    fontWeight: "600",
+    paddingHorizontal: 3,
+  },
+  leftTodoQuickDueRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+    marginTop: 4,
+  },
+  leftTodoQuickChip: {
+    paddingHorizontal: 7,
+    paddingVertical: 2,
+    borderRadius: 5,
+    borderWidth: 1,
+  },
+  leftTodoQuickChipText: {
+    fontSize: 10.5,
+    fontWeight: "600",
+  },
+  flatTopBar: {
+    height: 40,
+    paddingHorizontal: 14,
+    borderBottomWidth: 1,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 10,
+  },
+  flatTopLeftScroll: {
+    flex: 1,
+    minWidth: 0,
+  },
+  flatTopLeft: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+  },
+  flatStatusText: {
+    fontSize: 12,
+    fontWeight: "500",
+  },
+  flatRunningChip: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    height: 26,
+    paddingHorizontal: 9,
+    borderRadius: 6,
+    maxWidth: 260,
+  },
+  flatRunningDot: {
+    width: 6,
+    height: 6,
+    borderRadius: 999,
+    flexShrink: 0,
+  },
+  flatRunningTitle: {
+    fontSize: 12,
+    fontWeight: "600",
+    flexShrink: 1,
+  },
+  flatRunningMeta: {
+    fontSize: 11.5,
+    flexShrink: 1,
+  },
+  flatRunningJump: {
+    fontSize: 11.5,
+    fontWeight: "600",
+  },
+  flatTopRight: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 2,
+    flexShrink: 0,
+  },
+  flatToggleBtn: {
+    height: 26,
+    paddingHorizontal: 8,
+    borderRadius: 6,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  flatToggleText: {
+    fontSize: 12,
+  },
+  centerMiniTopBar: {
+    height: 36,
+    paddingHorizontal: 14,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 8,
+  },
+  centerMiniLeft: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+  },
+  centerUnreadBadge: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    borderRadius: 999,
+  },
+  centerUnreadDot: {
+    width: 6,
+    height: 6,
+    borderRadius: 999,
+    backgroundColor: "#d97706",
+  },
+  centerUnreadText: {
+    fontSize: 12,
+    fontWeight: "600",
+    color: "#b45309",
+  },
+  centerClearText: {
+    fontSize: 12,
+    fontWeight: "500",
+  },
+  centerMiniRight: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 2,
+  },
+  rosterIndicator: {
+    width: ORBIT_SIZE,
+    height: ORBIT_SIZE,
+    alignItems: "center",
+    justifyContent: "center",
+    flexShrink: 0,
+  },
+  orbitTrack: {
+    ...StyleSheet.absoluteFillObject,
+    borderWidth: 1,
+    borderRadius: ORBIT_CENTER,
+    borderColor: "rgba(37, 99, 235, 0.24)",
+  },
+  orbitCore: {
+    width: 3,
+    height: 3,
+    borderRadius: 1.5,
+    backgroundColor: "rgba(96, 165, 250, 0.55)",
+  },
+  orbitSatellite: {
+    position: "absolute",
+    boxShadow: "0 0 3px rgba(37, 99, 235, 0.45)",
+  },
+  rosterOrbitGroup: {
+    flexDirection: "row",
+    alignItems: "center",
+    flexShrink: 0,
+    gap: 3,
+  },
+  rosterWorkerCount: {
+    minWidth: 15,
+    paddingHorizontal: 3,
+    backgroundColor: "rgba(37, 99, 235, 0.12)",
+    borderRadius: 999,
+    fontSize: 10,
+    lineHeight: 14,
+    fontWeight: "700",
+    textAlign: "center",
+  },
+  rightLiveBadge: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
+    paddingHorizontal: 7,
+    paddingVertical: 2,
+    borderRadius: 999,
+  },
+  rightLiveBadgeText: {
+    fontSize: 11,
+    fontWeight: "600",
+  },
+  rightRunningUnmapped: {
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    borderBottomWidth: 1,
+    gap: 6,
+  },
+  rightLiveTickerRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    paddingHorizontal: 10,
+    paddingVertical: 7,
+    borderRadius: 8,
+    borderWidth: 1,
+  },
+  rightLiveTickerBody: {
+    flex: 1,
+    minWidth: 0,
+    gap: 1,
+  },
+  rightLiveTickerTitle: {
+    fontSize: 12,
+    fontWeight: "600",
+  },
+  rightLiveTickerMeta: {
+    fontSize: 11,
+  },
+  rosterScroll: {
+    flexGrow: 0,
+    maxHeight: "48%",
+    borderBottomWidth: 1,
+  },
+  rosterContent: {
+    paddingHorizontal: 8,
+    paddingVertical: 6,
+    gap: 3,
+  },
+  rosterRow: {
+    borderRadius: 7,
+    paddingHorizontal: 9,
+    paddingVertical: 6,
+    gap: 5,
+  },
+  rosterRowTop: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 7,
+  },
+  rosterRowMainBtn: {
+    flex: 1,
+    minWidth: 0,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 7,
+  },
+  rosterStaticDot: {
+    width: 6,
+    height: 6,
+    borderRadius: 999,
+  },
+  rosterTitle: {
+    fontSize: 12.5,
+    flexShrink: 1,
+  },
+  rosterMeta: {
+    fontSize: 11,
+    flex: 1,
+    textAlign: "right",
+  },
+  rosterProgressText: {
+    fontSize: 11,
+    fontWeight: "600",
+    flexShrink: 0,
+    minWidth: 26,
+    textAlign: "right",
+  },
+  rosterJumpHover: {
+    fontSize: 11,
+    fontWeight: "500",
+    flexShrink: 0,
+  },
+  rosterJumpTouch: {
+    minWidth: 32,
+    minHeight: 32,
+    flexShrink: 0,
+    justifyContent: "center",
+    alignItems: "center",
+  },
+  rosterTrack: {
+    height: 2.5,
+    borderRadius: 999,
+    overflow: "hidden",
+    marginLeft: 23,
+  },
+  rosterTrackFill: {
+    height: "100%",
+    borderRadius: 999,
+    overflow: "hidden",
+  },
+  rosterShimmer: {
+    height: "100%",
+    borderRadius: 999,
+    backgroundColor: "rgba(219, 234, 254, 0.28)",
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  rosterShimmerHighlight: {
+    height: "100%",
+    width: "52%",
+    borderRadius: 999,
+    backgroundColor: "rgba(255, 255, 255, 0.28)",
+  },
+  mentionScroll: {
+    maxHeight: 220,
+    paddingBottom: 4,
+  },
+  mentionDot: {
+    width: 6,
+    height: 6,
+    borderRadius: 999,
+    flexShrink: 0,
+  },
+  pastedImageTray: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    paddingBottom: 2,
+  },
+  pastedThumbWrap: {
+    width: 54,
+    height: 54,
+    borderRadius: 8,
+    borderWidth: 1,
+    overflow: "hidden",
+    position: "relative",
+  },
+  pastedThumbImg: {
+    width: 54,
+    height: 54,
+  },
+  pastedThumbRemove: {
+    position: "absolute",
+    top: 2,
+    right: 2,
+    width: 16,
+    height: 16,
+    borderRadius: 999,
+    backgroundColor: "rgba(0,0,0,0.65)",
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  pastedThumbRemoveText: {
+    color: "#ffffff",
+    fontSize: 11,
+    fontWeight: "700",
+    lineHeight: 13,
   },
 });

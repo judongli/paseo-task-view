@@ -1,30 +1,30 @@
-Task Workbench & Secretary turns Paseo into a task-centric multi-agent workbench with three coordinated surfaces: a bucketed task sidebar, a goal-driven Progress Map panel, and a full-screen Secretary command center.
+# v2.0.0 — Secretary v2 Workbench
+
+Task Workbench & Secretary adds a bucketed task sidebar, a goal-driven Progress Map, and a full-screen ✦ Secretary workbench to Paseo.
 
 ## What it does
 
-- **Task sidebar view**: Groups root workspaces into Pending, In Progress, Paused, and Completed buckets with inline rename, pause/resume, complete/restore, and archive actions. Child worktrees and background helper agents stay out of the top-level list.
-- **Goal-driven Progress Map**: Adds a Progress Map workspace panel and injects `task_map_*` tools into foreground Leader sessions. Path nodes auto-verify when automated checks pass; the single Goal node enters human review with an acceptance report and verified local screenshots.
-- **Full-screen Secretary screen (`⌘M`)**: Provides a unified chronological feed combining Leader notifications, a dedicated hidden background Secretary agent, personal agenda items with one-click Leader dispatch, and a split-view Progress Map pane on wide displays. Pressing `⌘M` toggles between the Secretary screen and the last active task workspace.
-- **Optional Jev policy routing**: When configured with a System One API key, natural-language replies in the Secretary composer are scored by a low-latency choice router. High-confidence matches route directly to the target Leader; ambiguous or general messages fall back to the Secretary agent.
+- **Task sidebar.** Groups root workspaces into Pending, In Progress, Paused, and Completed. Rename, pause, resume, complete, restore, or archive tasks in place. Child worktrees and background helpers stay out of the top-level list.
+- **Three-column Secretary workbench.** The left column holds Today and Memos. The center offers a native-style conversation, direct `@Leader` messaging, `⌘V` image paste, and Model, Thinking, and Mode popovers. The right shows the unified Progress Map and active Leaders. Use `⌘M` to toggle between Secretary and the last task workspace, or `⌘⇧M` to open Today and focus quick add.
+- **Shared Markdown memory.** A Typora- and Obsidian-style Live Preview renders bold, italic, inline code, lists, images, and checkboxes in place. The editor has a single-row icon-only toolbar and `⌘V` image paste. Use **→ Today** to turn a note into a task. A completion plays a 550 ms confetti animation and updates the `✓ N` daily counter. Completing a linked task or approving its Goal marks the source checklist item `- [x]`.
+- **Unified Progress Map.** Secretary and Leader workspaces use the same map for node details, acceptance reports, a screenshot lightbox, and Goal approval or requests for changes. Active Leaders show a live Worker count and up to seven unevenly spaced satellites moving at different speeds in both directions.
+- **Mobile layout.** Below 900 px, three touch-driven pages snap into place without a tab bar. Swipe between Today/Memos, conversation, and Progress Map. The composer reflows so its controls do not overlap.
 
 ## How it works
 
-The plugin registers a sidebar view, a workspace panel, a full-page screen, a sidebar header item, Command Center commands, plugin RPCs/subscriptions, and an `agent.open.before` hook.
-
-- Foreground root-workspace sessions receive the Leader coordination protocol (including your configured Paseo Agent Profiles) and `task_map_*` tools.
-- The dedicated background Secretary agent (labeled `paseo.role=secretary`) receives only Secretary tools for managing your agenda, inspecting active task summaries, replying to Leaders, and creating task workspaces.
-- Leader notifications remain persisted locally across refreshes and automatically fold into single-line read strips once marked read, replied to in the Secretary screen, replied to directly in the original workspace, or reviewed via the Goal acceptance flow.
+- Foreground root-workspace Leaders receive a coordination protocol that reads your Paseo Agent Profiles, plus `task_map_*` tools. Path nodes can verify automatically when checks pass. The single Goal node goes to human review with an acceptance report and any attached local screenshots.
+- A dedicated background Secretary agent can manage Today and Memos, summarize active tasks, reply to Leaders, and create task workspaces. Leader notifications persist across refreshes and fold into expandable one-line summaries after they are read, answered, or resolved through Goal review.
+- Explicit `@Leader` messages go directly to the selected Leader. Optional Jev policy routing can route unaddressed messages to a high-confidence Leader match. Other messages go to the Secretary agent.
 
 ## Setup
 
-- **Requirements**: Paseo `>= 0.18.2`.
-- **Switch sidebar view**: Select **Task View** (`任务视图`) in Paseo's sidebar view selector to use the bucketed task list.
-- **Worker profiles**: Configure your preferred Worker models in Paseo's built-in **Agent Profiles**; Leader sessions automatically read those profiles.
-- **Optional Jev policy router**: Set `TYPESAFE_API_KEY` (and optionally `TYPESAFE_ENDPOINT`) in the daemon environment, or click the Jev status strip above the Secretary composer to save an API key and endpoint locally. Without a Jev key, all non-quoted messages go directly to the Secretary agent.
+- **Requirements.** Paseo `>= 0.18.2`. The listed keyboard shortcuts use macOS notation. The Command Center and sidebar also provide access.
+- **Task sidebar.** Select **Task View** (`任务视图`) in Paseo’s sidebar view selector.
+- **Worker profiles.** Configure preferred Worker models in Paseo’s **Agent Profiles**.
+- **Optional Jev routing.** Set `TYPESAFE_API_KEY` and optionally `TYPESAFE_ENDPOINT` in the daemon environment, or use the Jev status strip above the composer to save settings locally. No routing key is needed to use Secretary or direct messaging.
 
 ## Data access, storage, and limitations
 
-- **Local storage**: Task plans, personal agenda items, read markers, routing receipts, archived feed snapshots, and optional Jev configuration (saved with `0600` permissions) are stored under `~/.paseo/plugin-data/paseo-task-view/`.
-- **External data flow**: Prompts, tool inputs, and tool results are sent to the configured Paseo agent providers. When Jev policy routing is enabled, your message text together with compact summaries of active task titles, goals, branches, and recent Leader snippets are sent to the configured System One endpoint.
-- **No background downloads**: The plugin does not download or install external binaries or packages at runtime.
-- **Vanilla host compatibility**: All core surfaces work on stock Paseo `>= 0.18.2`. Optional host extensions for rendering GenUI cards inside the Secretary feed and switching child worktree branches from the Explorer toolbar degrade gracefully when not present on the host.
+- **Local storage.** Shared notes are real `.md` files in `~/.paseo/plugin-data/paseo-task-view/memos/`. Task plans, Today items, read markers, routing receipts, archived feed snapshots, and optional Jev configuration are also stored under the plugin’s data directory. Local Jev configuration uses `0600` permissions.
+- **External data flow.** Prompts, attachments, tool inputs, and tool results go to the configured Paseo agent providers as part of agent runs. This can include memo content when the Secretary reads it for a request. If Jev routing is enabled, message text and compact summaries of active task titles, goals, branches, and recent Leader snippets go to the configured System One endpoint.
+- **Runtime limits.** The plugin does not download or install external binaries or packages at runtime. Optional host extensions add GenUI cards and an Explorer branch switcher. Without them, the feed uses Markdown and the branch switcher is hidden.

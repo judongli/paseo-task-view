@@ -1,7 +1,8 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Animated, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
-import type { PluginTheme, PluginWorkspaceSnapshot } from "@getpaseo/plugin";
+import type { PluginAgentSnapshot, PluginTheme, PluginWorkspaceSnapshot } from "@getpaseo/plugin";
 import {
+  useAgent,
   useAgents,
   usePaseo,
   useSubscription,
@@ -15,6 +16,12 @@ import {
   watchAllPlanSummariesSubscription,
   type TaskPlanSummary,
 } from "../shared/plan-contracts";
+import {
+  resolveTaskLiveState,
+  SECRETARY_ROLE_LABEL,
+  SECRETARY_ROLE_VALUE,
+  type LeaderRosterLiveState,
+} from "../shared/secretary-contracts";
 import type { PluginWorkspaceLayoutHandle } from "./layout-bridge";
 import {
   getLastWorkspaceId,
@@ -41,23 +48,11 @@ interface TaskLiveState {
   readonly badgeBg: string;
   readonly badgeText: string;
   readonly pulsing: boolean;
-  readonly priority: number;
   readonly isPendingReview: boolean;
 }
 
-/**
- * Unified 3-state live model:
- *  1) pending  — needs human action (reply/permission, goal pending_review, failed, attention)
- *  2) running  — agent(s) actively working
- *  3) idle     — quiet, no action needed
- */
-function resolveTaskLiveState(
-  ws: PluginWorkspaceSnapshot,
-  planSummary: TaskPlanSummary | undefined,
-  runningWorkerCount: number,
-  theme: PluginTheme,
-): TaskLiveState {
-  if (ws.indicator === "needs_input") {
+function styleTaskLiveState(liveState: LeaderRosterLiveState, theme: PluginTheme): TaskLiveState {
+  if (liveState === "needs_input") {
     return {
       category: "pending",
       badgeLabel: "待回复",
@@ -65,47 +60,10 @@ function resolveTaskLiveState(
       badgeBg: "#ea580c",
       badgeText: "#ffffff",
       pulsing: true,
-      priority: 0,
       isPendingReview: false,
     };
   }
-  if (planSummary?.goalStatus === "pending_review") {
-    return {
-      category: "pending",
-      badgeLabel: "待验收",
-      color: "#d97706",
-      badgeBg: "#d97706",
-      badgeText: "#ffffff",
-      pulsing: true,
-      priority: 1,
-      isPendingReview: true,
-    };
-  }
-  if (ws.indicator === "failed" || (planSummary?.failed ?? 0) > 0) {
-    return {
-      category: "pending",
-      badgeLabel: "异常",
-      color: theme.colors.statusDanger,
-      badgeBg: theme.colors.statusDanger,
-      badgeText: "#ffffff",
-      pulsing: false,
-      priority: 2,
-      isPendingReview: false,
-    };
-  }
-  if (ws.indicator === "attention") {
-    return {
-      category: "pending",
-      badgeLabel: "待查看",
-      color: "#d97706",
-      badgeBg: "rgba(217, 119, 6, 0.14)",
-      badgeText: "#b45309",
-      pulsing: true,
-      priority: 3,
-      isPendingReview: false,
-    };
-  }
-  if (ws.indicator === "running" || runningWorkerCount > 0 || (planSummary?.inProgress ?? 0) > 0) {
+  if (liveState === "running") {
     return {
       category: "running",
       badgeLabel: "运行中",
@@ -113,7 +71,39 @@ function resolveTaskLiveState(
       badgeBg: "#2563eb",
       badgeText: "#ffffff",
       pulsing: true,
-      priority: 4,
+      isPendingReview: false,
+    };
+  }
+  if (liveState === "pending_review") {
+    return {
+      category: "pending",
+      badgeLabel: "待验收",
+      color: "#d97706",
+      badgeBg: "#d97706",
+      badgeText: "#ffffff",
+      pulsing: true,
+      isPendingReview: true,
+    };
+  }
+  if (liveState === "failed") {
+    return {
+      category: "pending",
+      badgeLabel: "异常",
+      color: theme.colors.statusDanger,
+      badgeBg: theme.colors.statusDanger,
+      badgeText: "#ffffff",
+      pulsing: false,
+      isPendingReview: false,
+    };
+  }
+  if (liveState === "attention") {
+    return {
+      category: "pending",
+      badgeLabel: "待查看",
+      color: "#d97706",
+      badgeBg: "rgba(217, 119, 6, 0.14)",
+      badgeText: "#b45309",
+      pulsing: true,
       isPendingReview: false,
     };
   }
@@ -124,28 +114,52 @@ function resolveTaskLiveState(
     badgeBg: "transparent",
     badgeText: theme.colors.foregroundMuted,
     pulsing: false,
-    priority: 5,
     isPendingReview: false,
   };
 }
 
 function quickPriority(ws: PluginWorkspaceSnapshot, planSummary?: TaskPlanSummary): number {
   if (ws.indicator === "needs_input") return 0;
+  if (ws.indicator === "running") return 4;
   if (planSummary?.goalStatus === "pending_review") return 1;
   if (ws.indicator === "failed" || (planSummary?.failed ?? 0) > 0) return 2;
   if (ws.indicator === "attention") return 3;
-  if (ws.indicator === "running" || (planSummary?.inProgress ?? 0) > 0) return 4;
   return 5;
 }
 
 function isWorkspacePending(ws: PluginWorkspaceSnapshot, planSummary?: TaskPlanSummary): boolean {
+  if (ws.indicator === "needs_input") return true;
+  if (ws.indicator === "running") return false;
   return (
-    ws.indicator === "needs_input" ||
     ws.indicator === "failed" ||
     ws.indicator === "attention" ||
     planSummary?.goalStatus === "pending_review" ||
     (planSummary?.failed ?? 0) > 0
   );
+}
+
+function workspaceKey(hostId: string, workspaceId: string): string {
+  return JSON.stringify([hostId, workspaceId]);
+}
+
+const childWorkspacesByParentQuery = {
+  groupBy: (ws: PluginWorkspaceSnapshot) => {
+    const parentId = ws.parentWorkspace?.id || readTaskParentId(ws.metadata);
+    return parentId ? workspaceKey(ws.hostId, parentId) : [];
+  },
+};
+
+const runningWorkspacesQuery = {
+  where: (ws: PluginWorkspaceSnapshot) => !ws.background && ws.status === "running",
+};
+
+function isForegroundTaskAgent(agent: PluginAgentSnapshot): boolean {
+  return !agent.background && agent.labels[SECRETARY_ROLE_LABEL] !== SECRETARY_ROLE_VALUE;
+}
+
+function selectLeaderState(agent: PluginAgentSnapshot) {
+  const { status, attentionReason, requiresAttention } = agent;
+  return { status, attentionReason, requiresAttention };
 }
 
 function PulseDot({ color, size = 7 }: { color: string; size?: number }) {
@@ -178,6 +192,8 @@ function PulseDot({ color, size = 7 }: { color: string; size?: number }) {
 interface TaskRowProps {
   workspaceRef: WorkspaceRef;
   activeWorkspaceId: string | null;
+  childrenByParent: ReadonlyMap<string, readonly WorkspaceRef[]>;
+  runningWorkspaceKeys: ReadonlySet<string>;
   search: string;
   planSummary?: TaskPlanSummary;
   theme: PluginTheme;
@@ -188,6 +204,8 @@ interface TaskRowProps {
 function TaskRow({
   workspaceRef,
   activeWorkspaceId,
+  childrenByParent,
+  runningWorkspaceKeys,
   search,
   planSummary,
   theme,
@@ -196,7 +214,7 @@ function TaskRow({
 }: TaskRowProps) {
   const paseo = usePaseo();
   const ws = useWorkspace(workspaceRef);
-  const rootId = ws?.id ?? workspaceRef.id;
+  const { id: rootId, hostId } = workspaceRef;
 
   const childQuery = useMemo(
     (): Query<PluginWorkspaceSnapshot> & { groupBy?: undefined } => ({
@@ -210,18 +228,47 @@ function TaskRow({
   );
   const childRefs = useWorkspaces(childQuery);
 
-  const familyIds = useMemo(
-    () => new Set([rootId, ...childRefs.map((c) => c.id)]),
-    [childRefs, rootId],
-  );
-  const runningFamilyAgentsQuery = useMemo(
+  const familyIds = useMemo(() => {
+    const ids = new Set([rootId]);
+    for (const id of ids) {
+      for (const child of childrenByParent.get(workspaceKey(hostId, id)) ?? []) {
+        ids.add(child.id);
+      }
+    }
+    return ids;
+  }, [childrenByParent, hostId, rootId]);
+
+  const leaderQuery = useMemo<Query<PluginAgentSnapshot> & { groupBy?: undefined }>(
     () => ({
-      where: (agent: { workspaceId: string; status: string; background: boolean }) =>
-        !agent.background && agent.status === "running" && familyIds.has(agent.workspaceId),
+      hosts: [hostId],
+      where: (agent) =>
+        agent.workspaceId === rootId &&
+        isForegroundTaskAgent(agent) &&
+        !agent.labels["paseo.parent-agent-id"],
+      orderBy: ["updatedAt", "desc"],
     }),
-    [familyIds],
+    [hostId, rootId],
+  );
+  const leaderRefs = useAgents(leaderQuery);
+  const leader = useAgent(leaderRefs[0] ?? "", selectLeaderState);
+
+  const runningFamilyAgentsQuery = useMemo(
+    (): Query<PluginAgentSnapshot> & { groupBy?: undefined } => ({
+      hosts: [hostId],
+      where: (agent) =>
+        isForegroundTaskAgent(agent) &&
+        (agent.status === "running" || agent.status === "initializing") &&
+        familyIds.has(agent.workspaceId),
+    }),
+    [familyIds, hostId],
   );
   const runningFamilyAgents = useAgents(runningFamilyAgentsQuery);
+  const childWorkspaceRunning = useMemo(() => {
+    for (const id of familyIds) {
+      if (id !== rootId && runningWorkspaceKeys.has(workspaceKey(hostId, id))) return true;
+    }
+    return false;
+  }, [familyIds, runningWorkspaceKeys, hostId, rootId]);
 
   const [hovered, setHovered] = useState(false);
   const [editing, setEditing] = useState(false);
@@ -311,7 +358,13 @@ function TaskRow({
   const completed = bucket === "completed";
   const paused = bucket === "paused";
   const isActiveBucket = bucket === "active";
-  const state = resolveTaskLiveState(ws, planSummary, runningFamilyAgents.length, theme);
+  const liveState = resolveTaskLiveState({
+    rawStatus: ws.status,
+    leader,
+    isRunning: ws.status === "running" || runningFamilyAgents.length > 0 || childWorkspaceRunning,
+    summary: planSummary,
+  });
+  const state = styleTaskLiveState(liveState, theme);
   const label = ws.title?.trim() || ws.name || ws.projectDisplayName;
   const adds = ws.diffStat?.additions ?? 0;
   const dels = ws.diffStat?.deletions ?? 0;
@@ -320,7 +373,7 @@ function TaskRow({
   const showInlineActions = !editing && (hovered || isSelected || confirmingArchive);
 
   return (
-    <View style={styles.taskGroup}>
+    <View testID={`task-sidebar-row-${rootId}`} style={styles.taskGroup}>
       <Pressable
         onPress={() => {
           if (!editing) onOpenWorkspace(ws.ref);
@@ -353,7 +406,10 @@ function TaskRow({
           ) : state.pulsing ? (
             <PulseDot color={state.color} size={7} />
           ) : (
-            <View style={[styles.statusDot, { backgroundColor: state.color }]} />
+            <View
+              testID={isActiveBucket && liveState === "idle" ? "task-sidebar-state-idle" : undefined}
+              style={[styles.statusDot, { backgroundColor: state.color }]}
+            />
           )}
 
           {editing ? (
@@ -390,6 +446,7 @@ function TaskRow({
 
           {!editing && isActiveBucket && state.badgeLabel ? (
             <Pressable
+              testID={`task-sidebar-state-${liveState}`}
               onPress={(e) => {
                 e.stopPropagation?.();
                 if (state.isPendingReview) {
@@ -633,6 +690,16 @@ export function TaskSidebarView({
   const activeRefs = useWorkspaces(activeQuery);
   const pausedRefs = useWorkspaces(pausedQuery);
   const completedRefs = useWorkspaces(completedQuery);
+  const childWorkspaceGroups = useWorkspaces(childWorkspacesByParentQuery);
+  const runningWorkspaces = useWorkspaces(runningWorkspacesQuery);
+  const childrenByParent = useMemo(
+    () => new Map(childWorkspaceGroups.map(({ key, items }) => [key, items])),
+    [childWorkspaceGroups],
+  );
+  const runningWorkspaceKeys = useMemo(
+    () => new Set(runningWorkspaces.map(({ hostId, id }) => workspaceKey(hostId, id))),
+    [runningWorkspaces],
+  );
 
   const workspaceRefById = useMemo(() => {
     const map = new Map<string, WorkspaceRef>();
@@ -740,15 +807,6 @@ export function TaskSidebarView({
         stopPropagation?: () => void;
       };
       const mod = Boolean(event.metaKey || event.ctrlKey);
-      const isM = event.code === "KeyM" || (event.key ?? "").toLowerCase() === "m";
-      // Cmd+M (or Ctrl+M, or Option+M as macOS non-minimize fallback)
-      if ((mod && !event.shiftKey && !event.altKey && isM) || (event.altKey && !mod && !event.shiftKey && isM)) {
-        event.preventDefault?.();
-        event.stopPropagation?.();
-        toggleSecretaryScreen();
-        dismiss();
-        return;
-      }
       if (mod && event.shiftKey && (event.code === "BracketRight" || event.key === "]" || event.key === "}")) {
         event.preventDefault?.();
         event.stopPropagation?.();
@@ -802,6 +860,8 @@ export function TaskSidebarView({
                     key={ref.key}
                     workspaceRef={ref}
                     activeWorkspaceId={activeWorkspaceId}
+                    childrenByParent={childrenByParent}
+                    runningWorkspaceKeys={runningWorkspaceKeys}
                     search={search}
                     planSummary={summaryByRoot.get(ref.id)}
                     theme={theme}
@@ -825,6 +885,8 @@ export function TaskSidebarView({
                     key={ref.key}
                     workspaceRef={ref}
                     activeWorkspaceId={activeWorkspaceId}
+                    childrenByParent={childrenByParent}
+                    runningWorkspaceKeys={runningWorkspaceKeys}
                     search={search}
                     planSummary={summaryByRoot.get(ref.id)}
                     theme={theme}
@@ -852,6 +914,8 @@ export function TaskSidebarView({
                         key={ref.key}
                         workspaceRef={ref}
                         activeWorkspaceId={activeWorkspaceId}
+                        childrenByParent={childrenByParent}
+                        runningWorkspaceKeys={runningWorkspaceKeys}
                         search={search}
                         planSummary={summaryByRoot.get(ref.id)}
                         theme={theme}
@@ -880,6 +944,8 @@ export function TaskSidebarView({
                         key={ref.key}
                         workspaceRef={ref}
                         activeWorkspaceId={activeWorkspaceId}
+                        childrenByParent={childrenByParent}
+                        runningWorkspaceKeys={runningWorkspaceKeys}
                         search={search}
                         planSummary={summaryByRoot.get(ref.id)}
                         theme={theme}

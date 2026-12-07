@@ -16,6 +16,35 @@ import {
 
 const ALLOWED_IMAGE_EXTS = new Set([".png", ".jpg", ".jpeg", ".webp", ".gif"]);
 
+/**
+ * Invariant: a `goal` node CANNOT remain in `pending_review`, `failed`, or `done`
+ * while any path node is still unfinished (`!== "done"`).
+ * Whenever new incomplete work is added or in progress, the goal cleanly reverts to `planned`.
+ */
+function reconcileGoalStatus(plan: TaskPlan): TaskPlan {
+  const goalIdx = plan.nodes.findIndex((n) => n.role === "goal");
+  if (goalIdx < 0) return plan;
+  const goal = plan.nodes[goalIdx]!;
+  if (goal.status !== "pending_review" && goal.status !== "failed" && goal.status !== "done") {
+    return plan;
+  }
+  const hasUnfinishedPath = plan.nodes.some(
+    (n) => n.id !== goal.id && n.status !== "done",
+  );
+  if (!hasUnfinishedPath) return plan;
+
+  const nextNodes = plan.nodes.map((n, idx) =>
+    idx === goalIdx
+      ? {
+          ...n,
+          status: "planned" as const,
+          failureReason: null,
+        }
+      : n,
+  );
+  return { ...plan, nodes: nextNodes };
+}
+
 async function validateReportScreenshots(
   screenshots: readonly { path: string; caption?: string | null }[],
 ): Promise<{ path: string; caption: string }[]> {
@@ -226,7 +255,7 @@ export class TaskPlanStore {
         const full = path.join(this.baseDir, file);
         try {
           const raw = await readFile(full, "utf-8");
-          const parsed = taskPlanSchema.parse(JSON.parse(raw));
+          const parsed = reconcileGoalStatus(taskPlanSchema.parse(JSON.parse(raw)));
           if (!this.cache.has(parsed.taskRootWorkspaceId)) {
             this.cache.set(parsed.taskRootWorkspaceId, parsed);
           }
@@ -267,7 +296,7 @@ export class TaskPlanStore {
     if (cached) return cached;
     try {
       const raw = await readFile(this.filePathFor(taskRootWorkspaceId), "utf-8");
-      const parsed = taskPlanSchema.parse(JSON.parse(raw));
+      const parsed = reconcileGoalStatus(taskPlanSchema.parse(JSON.parse(raw)));
       this.cache.set(taskRootWorkspaceId, parsed);
       return parsed;
     } catch {
@@ -278,15 +307,16 @@ export class TaskPlanStore {
   }
 
   private async persist(plan: TaskPlan): Promise<TaskPlan> {
+    const reconciled = reconcileGoalStatus(plan);
     await mkdir(this.baseDir, { recursive: true });
     await writeFile(
-      this.filePathFor(plan.taskRootWorkspaceId),
-      `${JSON.stringify(plan, null, 2)}\n`,
+      this.filePathFor(reconciled.taskRootWorkspaceId),
+      `${JSON.stringify(reconciled, null, 2)}\n`,
       "utf-8",
     );
-    this.cache.set(plan.taskRootWorkspaceId, plan);
-    this.emit(plan);
-    return plan;
+    this.cache.set(reconciled.taskRootWorkspaceId, reconciled);
+    this.emit(reconciled);
+    return reconciled;
   }
 
   async upsertNodes(

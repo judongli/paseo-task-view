@@ -9,6 +9,7 @@ import { mountExplorerBranchSwitchers } from "./client/explorer-branch-switcher"
 import { getWorkspaceLayoutFromClient } from "./client/layout-bridge";
 import { ProgressMapPanel } from "./client/progress-map-panel";
 import {
+  openSecretaryAgenda,
   registerSecretaryScreenOpener,
   setSecretaryScreenActive,
   toggleSecretaryScreen,
@@ -29,6 +30,47 @@ function SecretarySidebarHeaderItem({ currentScreen, openScreen }: PluginSidebar
   useEffect(() => {
     setSecretaryScreenActive(isActive);
   }, [isActive]);
+
+  useEffect(() => {
+    const win =
+      typeof globalThis !== "undefined"
+        ? (globalThis as unknown as {
+            addEventListener?: (t: string, fn: (e: unknown) => void, capture?: boolean) => void;
+            removeEventListener?: (t: string, fn: (e: unknown) => void, capture?: boolean) => void;
+          })
+        : null;
+    if (!win?.addEventListener || !win?.removeEventListener) return;
+    const onKeyDown = (rawEvent: unknown) => {
+      const event = rawEvent as {
+        key?: string;
+        code?: string;
+        metaKey?: boolean;
+        ctrlKey?: boolean;
+        shiftKey?: boolean;
+        altKey?: boolean;
+        preventDefault?: () => void;
+        stopPropagation?: () => void;
+      };
+      const mod = Boolean(event.metaKey || event.ctrlKey);
+      const isM = event.code === "KeyM" || (event.key ?? "").toLowerCase() === "m";
+      // Cmd+Shift+M (or Ctrl+Shift+M / Option+Shift+M): jump straight to Secretary Agenda & focus quick-add
+      if ((mod && event.shiftKey && !event.altKey && isM) || (event.altKey && event.shiftKey && !mod && isM)) {
+        event.preventDefault?.();
+        event.stopPropagation?.();
+        openSecretaryAgenda();
+        return;
+      }
+      if ((mod && !event.shiftKey && !event.altKey && isM) || (event.altKey && !mod && !event.shiftKey && isM)) {
+        event.preventDefault?.();
+        event.stopPropagation?.();
+        toggleSecretaryScreen();
+      }
+    };
+    win.addEventListener("keydown", onKeyDown, true);
+    return () => {
+      win.removeEventListener?.("keydown", onKeyDown, true);
+    };
+  }, []);
 
   return (
     <SidebarRow
@@ -69,11 +111,21 @@ export default function contribute(client: PluginClientContext) {
 
   const removeSecretaryCmd = client.addCommandCenterItem({
     id: "open-secretary",
-    title: "打开 ✦ 秘书",
+    title: "打开 ✦ 秘书 (⌘M)",
     icon: "Sparkles",
     context: "global",
     onSelect({ openScreen }) {
       openScreen({ screenId: "secretary" });
+    },
+  });
+
+  const removeSecretaryAgendaCmd = client.addCommandCenterItem({
+    id: "open-secretary-agenda",
+    title: "打开 ✦ 秘书待办 (⌘⇧M)",
+    icon: "CheckSquare",
+    context: "global",
+    onSelect() {
+      openSecretaryAgenda();
     },
   });
 
@@ -173,6 +225,7 @@ export default function contribute(client: PluginClientContext) {
     removeProgressMapCmd();
     removeProgressMapPanel();
     removeSidebarView();
+    removeSecretaryAgendaCmd();
     removeSecretaryCmd();
     removeSecretaryHeaderItem();
     removeSecretaryScreen();
