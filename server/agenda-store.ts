@@ -1,6 +1,7 @@
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { z } from "zod";
 import {
   agendaDocumentSchema,
   routingReceiptSchema,
@@ -11,7 +12,6 @@ import {
   type AgendaItemKind,
   type AgendaItemStatus,
   type RoutingReceipt,
-  type SecretaryInboxItem,
 } from "../shared/secretary-contracts";
 
 function createEmptyAgenda(): AgendaDocument {
@@ -23,6 +23,11 @@ function createEmptyAgenda(): AgendaDocument {
 }
 
 type SyncChecklist = (memoRef: NonNullable<AgendaItem["memoRef"]>, checked: boolean) => Promise<unknown>;
+const savedFeedItemSchema = secretaryInboxItemSchema.extend({
+  summary: z.string().nullish().catch(undefined),
+  lastLeaderMessageAt: z.string().nullish().catch(undefined),
+});
+type SavedFeedItem = z.infer<typeof savedFeedItemSchema>;
 
 export class AgendaStore {
   private readonly filePath: string;
@@ -32,7 +37,7 @@ export class AgendaStore {
   private cache: AgendaDocument | null = null;
   private readMarkersCache: Record<string, string> | null = null;
   private receiptsCache: RoutingReceipt[] | null = null;
-  private feedArchiveCache: Record<string, SecretaryInboxItem> | null = null;
+  private feedArchiveCache: Record<string, SavedFeedItem> | null = null;
   private readonly listeners = new Set<(doc: AgendaDocument) => void>();
   private writeLock: Promise<unknown> = Promise.resolve();
 
@@ -44,16 +49,16 @@ export class AgendaStore {
     this.feedArchivePath = path.join(path.dirname(this.filePath), "secretary-feed.json");
   }
 
-  async getSavedFeedItems(): Promise<Record<string, SecretaryInboxItem>> {
+  async getSavedFeedItems(): Promise<Record<string, SavedFeedItem>> {
     if (this.feedArchiveCache) return this.feedArchiveCache;
     try {
       const raw = await readFile(this.feedArchivePath, "utf-8");
       const parsed = JSON.parse(raw);
       if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-        const valid: Record<string, SecretaryInboxItem> = {};
+        const valid: Record<string, SavedFeedItem> = {};
         for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
-          const res = secretaryInboxItemSchema.safeParse(v);
-          if (res.success) valid[k] = res.data;
+          const res = savedFeedItemSchema.safeParse(v);
+          if (res.success && res.data.workspaceId === k) valid[k] = res.data;
         }
         this.feedArchiveCache = valid;
         return valid;
@@ -65,22 +70,36 @@ export class AgendaStore {
     return this.feedArchiveCache;
   }
 
-  async saveFeedItems(items: readonly SecretaryInboxItem[]): Promise<void> {
+  async saveFeedItems(items: readonly SavedFeedItem[]): Promise<void> {
     if (items.length === 0) return;
     return this.enqueue(async () => {
       const current = { ...(await this.getSavedFeedItems()) };
       let changed = false;
       for (const item of items) {
         const prev = current[item.workspaceId];
+        const messageSource = item.lastLeaderMessage || item.summary ? item : prev;
+        const next: SavedFeedItem = {
+          ...item,
+          // A partial or failed timeline fetch must not erase our fallback.
+          lastLeaderMessage: item.lastLeaderMessage ?? prev?.lastLeaderMessage ?? null,
+          lastUserMessage: item.lastUserMessage ?? prev?.lastUserMessage ?? null,
+          summary: item.summary ?? prev?.summary,
+          lastLeaderMessageAt: messageSource?.lastLeaderMessageAt === undefined
+            ? messageSource?.updatedAt
+            : messageSource.lastLeaderMessageAt,
+        };
         if (
           !prev ||
-          prev.updatedAt !== item.updatedAt ||
-          prev.kind !== item.kind ||
-          prev.lastLeaderMessage !== item.lastLeaderMessage ||
-          prev.reportSummary !== item.reportSummary ||
-          prev.planProgress !== item.planProgress
+          prev.updatedAt !== next.updatedAt ||
+          prev.kind !== next.kind ||
+          prev.lastLeaderMessage !== next.lastLeaderMessage ||
+          prev.lastUserMessage !== next.lastUserMessage ||
+          prev.lastLeaderMessageAt !== next.lastLeaderMessageAt ||
+          prev.summary !== next.summary ||
+          prev.reportSummary !== next.reportSummary ||
+          prev.planProgress !== next.planProgress
         ) {
-          current[item.workspaceId] = item;
+          current[item.workspaceId] = next;
           changed = true;
         }
       }

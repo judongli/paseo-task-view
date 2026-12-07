@@ -1,4 +1,5 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
+import type { PaseoApi } from "@getpaseo/client";
 import { readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import {
@@ -21,14 +22,30 @@ import { PinnedTargetStore } from "./server/store";
 import { TaskPlanStore } from "./server/plan-store";
 import { AgendaStore } from "./server/agenda-store";
 import { MemoDocStore, promoteMemoTask, syncMemoChecklist, upsertAgendaItem } from "./server/memo-store";
+import { isDreamScheduleDue, MemoryStore } from "./server/memory-store";
+import { MEMORY_DREAM_LABEL, MemoryDream } from "./server/memory-dream";
+import { connectLocalDreamPaseo } from "./server/local-dream-paseo";
 import { JevPolicyRouter } from "./server/jev-router";
+import { readTimelineMessage, readTimelineType } from "./server/timeline-utils";
 import {
+  isActiveSecretaryWorkspace,
+  listSecretaryAgents,
+  listSecretaryWorkspaces,
+  readTaskParentWorkspaceId,
+  selectSecretaryLeaders,
+  TASK_PARENT_META_KEY,
+} from "./server/secretary-directory";
+import {
+  buildSecretaryMemoryPromptSection,
+  buildSecretarySystemPrompt,
   createSecretaryAgentTools,
   ensureSecretaryAgent,
   findSecretaryAgent,
   getSavedSecretaryModeId,
   getSecretaryModelCatalog,
-  SECRETARY_SYSTEM_PROMPT,
+  SECRETARY_DISPATCH_GUIDANCE,
+  SECRETARY_SAVED_PROMPT_LABEL,
+  SECRETARY_SAVED_PROMPT_VERSION,
   updateSecretaryModel,
 } from "./server/secretary-agent";
 import {
@@ -71,6 +88,13 @@ import {
   type RunningLeader,
   saveMemoDocRpc,
   saveMemoImageRpc,
+  secretaryMemoryDeleteRpc,
+  secretaryMemoryDreamConfigGetRpc,
+  secretaryMemoryDreamConfigSetRpc,
+  secretaryMemoryDreamRpc,
+  secretaryMemoryListRpc,
+  secretaryMemoryReadRpc,
+  secretaryMemorySaveRpc,
   sendSecretaryMessageRpc,
   type SecretaryChatMessage,
   type SecretaryInboxItem,
@@ -86,12 +110,14 @@ const store = new PinnedTargetStore();
 const planStore = new TaskPlanStore();
 const agendaStore = new AgendaStore();
 const memoStore = new MemoDocStore();
+const memoryStore = new MemoryStore();
 const memoMigration = memoStore.migrateLegacyMemos(agendaStore).catch(() => {});
 const jevRouter = new JevPolicyRouter();
 const planTools = createPlanAgentTools(planStore);
-const secretaryTools = createSecretaryAgentTools(agendaStore, planStore, memoStore);
-const TASK_PARENT_META_KEY = "paseo.taskParentWorkspaceId";
-const TASK_BUCKET_META_KEY = "paseo.taskBucket";
+const secretaryTools = createSecretaryAgentTools(agendaStore, planStore, memoStore, memoryStore);
+const memoryLookupTools = secretaryTools.filter(({ name }) =>
+  name === "secretary_memory_list" || name === "secretary_memory_read"
+);
 
 async function completeAgendaForVerifiedGoal(
   plan: TaskPlan,
@@ -109,47 +135,17 @@ async function completeAgendaForVerifiedGoal(
   ));
 }
 
-function extractTimelineText(item: unknown): string | null {
-  if (!item || typeof item !== "object") return null;
-  const obj = item as Record<string, unknown>;
-  if (typeof obj.text === "string" && obj.text.trim()) return obj.text.trim();
-  if (typeof obj.content === "string" && obj.content.trim()) return obj.content.trim();
-  if (typeof obj.message === "string" && obj.message.trim()) return obj.message.trim();
-  if (Array.isArray(obj.parts)) {
-    const joined = obj.parts
-      .map((p) => (p && typeof p === "object" && typeof (p as { text?: unknown }).text === "string" ? (p as { text: string }).text : ""))
-      .filter(Boolean)
-      .join("\n")
-      .trim();
-    if (joined) return joined;
-  }
-  return null;
-}
-
-function readTimelineType(item: unknown): string {
-  if (!item || typeof item !== "object") return "";
-  const obj = item as Record<string, unknown>;
-  return typeof obj.type === "string" ? obj.type : "";
-}
-
-function readTimelineTimestamp(entry: unknown): string | null {
-  if (!entry || typeof entry !== "object") return null;
-  const e = entry as { timestamp?: unknown; item?: { timestamp?: unknown } };
-  if (typeof e.item?.timestamp === "string" && e.item.timestamp) return e.item.timestamp;
-  if (typeof e.timestamp === "string" && e.timestamp) return e.timestamp;
-  return null;
-}
-
 function describeRunningActivity(entries: readonly { item?: unknown }[], isSecretary = false): string {
   for (let i = entries.length - 1; i >= 0; i--) {
     const item = entries[i]?.item;
     if (!item || typeof item !== "object") continue;
     const obj = item as Record<string, unknown>;
-    const t = typeof obj.type === "string" ? obj.type : "";
+    const t = readTimelineType(item);
     if (t === "tool_call" || t === "tool_use" || t === "tool") {
       const name = String(obj.name ?? obj.toolName ?? obj.tool ?? "").toLowerCase();
       if (isSecretary) {
         if (name.includes("tasks_overview")) return "正在读取全局任务…";
+        if (name.includes("read_leader_messages")) return "正在读取 Leader 对话…";
         if (name.includes("agenda")) return "正在更新待办…";
         if (name.includes("reply_leader")) return "正在转达给 Leader…";
         if (name.includes("dispatch_task")) return "正在创建新任务…";
@@ -184,14 +180,6 @@ function sanitizeBranchSlug(raw: string): string {
   return slug || `wt-${Date.now().toString(36)}`;
 }
 
-function readTaskParentWorkspaceId(metadata: unknown): string | null {
-  if (!metadata || typeof metadata !== "object" || Array.isArray(metadata)) {
-    return null;
-  }
-  const value = (metadata as Record<string, unknown>)[TASK_PARENT_META_KEY];
-  return typeof value === "string" && value.trim().length > 0 ? value.trim() : null;
-}
-
 const GROUP_PRIORITY: Record<TargetGroup, number> = {
   current: 0,
   subagent: 1,
@@ -206,27 +194,59 @@ const LEADER_ROSTER_PRIORITY: Record<LeaderRosterLiveState, number> = {
   attention: 4,
   idle: 5,
 };
-const SECRETARY_PAGE_SIZE = 200;
-
-async function listAllSecretaryEntries<Entry>(
-  loadPage: (cursor?: string) => Promise<{
-    entries: Entry[];
-    pageInfo: { hasMore: boolean; nextCursor: string | null };
-  }>,
-  getId: (entry: Entry) => string,
-): Promise<Entry[]> {
-  const entries = new Map<string, Entry>();
-  let cursor: string | undefined;
-  do {
-    const page = await loadPage(cursor);
-    for (const entry of page.entries) entries.set(getId(entry), entry);
-    const next = page.pageInfo.hasMore ? page.pageInfo.nextCursor : null;
-    cursor = next && next !== cursor ? next : undefined;
-  } while (cursor);
-  return [...entries.values()];
-}
-
 export default function contribute(server: PluginServerContext) {
+  const memoryDream = new MemoryDream(memoryStore);
+  let scheduledPaseo: PaseoApi | undefined;
+  let stopped = false;
+  let tickInFlight: Promise<void> | undefined;
+  const tickDream = () => {
+    if (stopped || tickInFlight) return;
+    tickInFlight = (async () => {
+      const now = new Date();
+      if (scheduledPaseo) {
+        await memoryDream.tickScheduled(scheduledPaseo, now);
+      } else if (isDreamScheduleDue(await memoryStore.getDreamSchedule(), now) && !stopped) {
+        // No RPC or hook has run yet. Connect to this plugin's own daemon only.
+        const connection = await connectLocalDreamPaseo();
+        try {
+          if (!stopped) await memoryDream.tickScheduled(connection.paseo, now);
+        } finally {
+          await connection.close();
+        }
+      }
+    })().catch(() => {
+      if (!stopped) console.warn("秘书记忆自动整理检查失败，将在下一次定时检查重试。");
+    }).finally(() => { tickInFlight = undefined; });
+  };
+  const dreamStartup = setTimeout(tickDream, 30_000);
+  const dreamInterval = setInterval(tickDream, 15 * 60_000);
+  dreamStartup.unref();
+  dreamInterval.unref();
+
+  server.handle(secretaryMemoryListRpc, async () => ({ files: await memoryStore.listFiles() }));
+  server.handle(secretaryMemoryReadRpc, async ({ name }) => {
+    const file = await memoryStore.readFile(name);
+    if (!file) throw new Error("MEMORY_NOT_FOUND: 找不到该记忆文件。");
+    return { file };
+  });
+  server.handle(secretaryMemorySaveRpc, async (input) => ({ file: await memoryStore.saveFile(input) }));
+  server.handle(secretaryMemoryDeleteRpc, async ({ name }) => {
+    await memoryStore.deleteFile(name);
+    return { ok: true as const };
+  });
+  server.handle(secretaryMemoryDreamRpc, (input, { paseo }) => {
+    scheduledPaseo = paseo;
+    return memoryDream.run(paseo, input);
+  });
+  server.handle(secretaryMemoryDreamConfigGetRpc, async (_input, { paseo }) => {
+    scheduledPaseo = paseo;
+    return { schedule: await memoryStore.getDreamSchedule() };
+  });
+  server.handle(secretaryMemoryDreamConfigSetRpc, async (input, { paseo }) => {
+    scheduledPaseo = paseo;
+    return { schedule: await memoryStore.updateDreamSchedule(input) };
+  });
+
   server.handle(listTargetsRpc, async ({ workspaceId }, { paseo }) => {
     const [pinnedDirs, agentsRes, workspacesRes] = await Promise.all([
       store.getPinned(workspaceId),
@@ -769,14 +789,8 @@ export default function contribute(server: PluginServerContext) {
 
   const collectSecretaryInbox = async (paseo: Parameters<Parameters<typeof server.handle>[1]>[1]["paseo"]) => {
     const [workspaces, agents, summaries, readMarkers, savedFeed] = await Promise.all([
-      listAllSecretaryEntries(
-        (cursor) => paseo.workspaces.list({ page: { limit: SECRETARY_PAGE_SIZE, cursor } }),
-        (ws) => ws.id,
-      ).catch(() => []),
-      listAllSecretaryEntries(
-        (cursor) => paseo.agents.list({ page: { limit: SECRETARY_PAGE_SIZE, cursor } }),
-        ({ agent }) => agent.id,
-      ).catch(() => []),
+      listSecretaryWorkspaces(paseo).catch(() => []),
+      listSecretaryAgents(paseo).catch(() => []),
       planStore.listPlanSummaries(),
       agendaStore.getReadMarkers(),
       agendaStore.getSavedFeedItems(),
@@ -784,18 +798,7 @@ export default function contribute(server: PluginServerContext) {
 
     const summaryByRoot = new Map(summaries.map((s) => [s.taskRootWorkspaceId, s]));
 
-    // Map each workspace to its primary foreground Leader agent (most recently updated, no parent-agent-id)
-    const leaderByWs = new Map<string, (typeof agents)[number]["agent"]>();
-    for (const entry of agents) {
-      const a = entry.agent;
-      if (a.background || !a.workspaceId) continue;
-      if (a.labels?.["paseo.parent-agent-id"]) continue;
-      if (a.labels?.[SECRETARY_ROLE_LABEL] === SECRETARY_ROLE_VALUE) continue;
-      const prev = leaderByWs.get(a.workspaceId);
-      if (!prev || (a.updatedAt ?? "") > (prev.updatedAt ?? "")) {
-        leaderByWs.set(a.workspaceId, a);
-      }
-    }
+    const leaderByWs = selectSecretaryLeaders(agents);
 
     // Resolve each workspace -> its task root workspace ID (so child worktree workers roll up to the root task)
     const wsById = new Map(workspaces.map((w) => [w.id, w]));
@@ -828,10 +831,9 @@ export default function contribute(server: PluginServerContext) {
 
     const runningWorkersByRoot = new Map<
       string,
-      (typeof agents)[number]["agent"][]
+      (typeof agents)[number][]
     >();
-    for (const entry of agents) {
-      const a = entry.agent;
+    for (const a of agents) {
       if (a.background || !a.workspaceId) continue;
       if (a.labels?.[SECRETARY_ROLE_LABEL] === SECRETARY_ROLE_VALUE) continue;
       if (a.status !== "running" && a.status !== "initializing") continue;
@@ -843,14 +845,7 @@ export default function contribute(server: PluginServerContext) {
       runningWorkersByRoot.set(rootId, list);
     }
 
-    const rootWorkspaces = workspaces.filter((ws) => {
-      if (ws.background) return false;
-      if (ws.parentWorkspaceId || readTaskParentWorkspaceId(ws.metadata)) return false;
-      const meta = ws.metadata as Record<string, unknown> | null | undefined;
-      const bucket = meta?.[TASK_BUCKET_META_KEY];
-      if (bucket === "completed" || bucket === "paused") return false;
-      return true;
-    });
+    const rootWorkspaces = workspaces.filter(isActiveSecretaryWorkspace);
     const activeWsById = new Map(rootWorkspaces.map((ws) => [ws.id, ws]));
     const rosterById = new Map<string, LeaderRosterEntry>();
     const planReads = new Map<string, ReturnType<typeof planStore.getPlan>>();
@@ -865,15 +860,15 @@ export default function contribute(server: PluginServerContext) {
     let runningCount = 0;
     const runningCandidateWorkspaces: {
       ws: (typeof rootWorkspaces)[number];
-      leader: (typeof agents)[number]["agent"] | null;
+      leader: (typeof agents)[number] | null;
       leaderRunning: boolean;
-      runningWorkers: (typeof agents)[number]["agent"][];
+      runningWorkers: (typeof agents)[number][];
     }[] = [];
     const candidates: {
       ws: (typeof rootWorkspaces)[number];
       kind: SecretaryInboxKind;
       priority: number;
-      leader: (typeof agents)[number]["agent"] | null;
+      leader: (typeof agents)[number] | null;
       summary: (typeof summaries)[number] | undefined;
       isRunning: boolean;
     }[] = [];
@@ -1005,14 +1000,13 @@ export default function contribute(server: PluginServerContext) {
               .timeline.refetch({ direction: "tail", limit: 6, wholeTurns: true });
             const entries = (tl as { entries?: readonly { item?: unknown }[] })?.entries ?? [];
             for (let i = entries.length - 1; i >= 0; i--) {
-              const item = entries[i]?.item;
-              const t = readTimelineType(item);
-              const text = extractTimelineText(item);
-              if (!text) continue;
-              if (!lastLeaderMessage && (t === "assistant_message" || t === "assistant")) {
+              const message = readTimelineMessage(entries[i]);
+              if (!message) continue;
+              const { text, role, timestamp } = message;
+              if (!lastLeaderMessage && role === "assistant") {
                 lastLeaderMessage = text.length > 16000 ? `${text.slice(0, 16000)}…` : text;
-                lastAssistantTimestamp = readTimelineTimestamp(entries[i]);
-              } else if (!lastUserMessage && (t === "user_message" || t === "user")) {
+                lastAssistantTimestamp = timestamp;
+              } else if (!lastUserMessage && role === "user") {
                 lastUserMessage = text.length > 260 ? `${text.slice(0, 260)}…` : text;
               }
               if (lastLeaderMessage && lastUserMessage) break;
@@ -1060,6 +1054,7 @@ export default function contribute(server: PluginServerContext) {
           plan: fullPlan,
           lastUserMessage,
           lastLeaderMessage,
+          lastLeaderMessageAt: lastAssistantTimestamp,
           reportSummary,
           reportScreenshots,
           updatedAt: messageAt,
@@ -1202,29 +1197,15 @@ export default function contribute(server: PluginServerContext) {
         }
         for (let i = 0; i < entries.length; i++) {
           const entry = entries[i];
-          const item = entry?.item;
-          const t = readTimelineType(item);
-          const text = extractTimelineText(item);
-          if (!text) continue;
-          const rawTs =
-            (item && typeof item === "object" && typeof (item as { timestamp?: unknown }).timestamp === "string"
-              ? (item as { timestamp: string }).timestamp
-              : entry?.timestamp) ?? null;
-          if (t === "user_message" || t === "user") {
-            secretaryMessages.push({
-              id: `sec_u_${entry?.seq ?? i}`,
-              role: "user",
-              text,
-              timestamp: rawTs,
-            });
-          } else if (t === "assistant_message" || t === "assistant") {
-            secretaryMessages.push({
-              id: `sec_a_${entry?.seq ?? i}`,
-              role: "assistant",
-              text: text.length > 16000 ? `${text.slice(0, 16000)}…` : text,
-              timestamp: rawTs,
-            });
-          }
+          const message = readTimelineMessage(entry);
+          if (!message) continue;
+          const { role, text, timestamp } = message;
+          secretaryMessages.push({
+            id: `sec_${role === "user" ? "u" : "a"}_${entry?.seq ?? i}`,
+            role,
+            text: role === "assistant" && text.length > 16000 ? `${text.slice(0, 16000)}…` : text,
+            timestamp,
+          });
         }
       } catch {
         // Ignore timeline errors
@@ -1255,7 +1236,7 @@ export default function contribute(server: PluginServerContext) {
 
     // Layer 0: Explicit force-secretary (e.g., Jev correction button "改发给秘书")
     if (forceSecretary) {
-      const secId = await ensureSecretaryAgent(paseo);
+      const secId = await ensureSecretaryAgent(paseo, memoryStore);
       const sessionMode = await getSavedSecretaryModeId();
       await paseo.agents.ref(secId).send(effectiveText, {
         ...(sessionMode ? { sessionMode } : {}),
@@ -1355,7 +1336,7 @@ export default function contribute(server: PluginServerContext) {
     }
 
     // Layer 3: Dedicated hidden Secretary Agent
-    const secId = await ensureSecretaryAgent(paseo);
+    const secId = await ensureSecretaryAgent(paseo, memoryStore);
     const sessionMode = await getSavedSecretaryModeId();
     await paseo.agents.ref(secId).send(effectiveText, {
       ...(sessionMode ? { sessionMode } : {}),
@@ -1383,21 +1364,47 @@ export default function contribute(server: PluginServerContext) {
   });
 
   server.handle(updateSecretaryModelRpc, async (input, { paseo }) => {
-    return updateSecretaryModel(paseo, input);
+    return updateSecretaryModel(paseo, input, memoryStore);
   });
 
   // ─── Inject Tools & Protocol: Secretary vs Leader Sessions ───────────────
   const removeOpenHook = server.addHook("agent.open.before", async ({ request }, { paseo }) => {
+    scheduledPaseo = paseo;
+    const dreamToken = request.labels[MEMORY_DREAM_LABEL];
+    if (dreamToken) {
+      if (!request.background || request.purpose !== "interactive") return;
+      const tools = memoryDream.toolsFor(dreamToken, request.agentId);
+      if (!tools.length) return;
+      const existingNames = new Set(request.tools.map((tool) => tool.name));
+      const additions = [...memoryLookupTools, ...tools].filter((tool) => !existingNames.has(tool.name));
+      return {
+        ...request,
+        tools: [...request.tools, ...additions],
+      };
+    }
+
     // 0) Dedicated Secretary Agent (background, labeled paseo.role=secretary)
     if (request.labels?.[SECRETARY_ROLE_LABEL] === SECRETARY_ROLE_VALUE) {
       const existingNames = new Set(request.tools.map((t) => t.name));
       const additions = secretaryTools.filter((t) => !existingNames.has(t.name));
+      const promptVersion = request.labels[SECRETARY_SAVED_PROMPT_LABEL];
+      const needsDispatchGuidance = promptVersion === "true";
+      const savedPrompt = needsDispatchGuidance || promptVersion === SECRETARY_SAVED_PROMPT_VERSION;
+      const memoryIndex = savedPrompt && request.reason === "create"
+        ? ""
+        : await memoryStore.getStandingIndexForPrompt().catch(() => "");
+      const prompt = savedPrompt
+        ? request.reason === "create" ? "" : buildSecretaryMemoryPromptSection(memoryIndex) ||
+          "MEMORY.md 当前为空或不可用。请以 secretary_memory_read 的结果为准，不要沿用旧快照。"
+        : buildSecretarySystemPrompt(memoryIndex);
       return {
         ...request,
         tools: [...request.tools, ...additions],
         appendSystemPrompt: [
           ...(request.appendSystemPrompt ?? []),
-          SECRETARY_SYSTEM_PROMPT,
+          // A reload may replay the original "create" request for a live session.
+          ...(needsDispatchGuidance ? [SECRETARY_DISPATCH_GUIDANCE] : []),
+          ...(prompt ? [prompt] : []),
         ],
       };
     }
@@ -1440,7 +1447,12 @@ export default function contribute(server: PluginServerContext) {
     };
   });
 
-  return () => {
+  return async () => {
+    stopped = true;
+    clearTimeout(dreamStartup);
+    clearInterval(dreamInterval);
+    await memoryDream.close();
+    await tickInFlight;
     removeOpenHook();
   };
 }

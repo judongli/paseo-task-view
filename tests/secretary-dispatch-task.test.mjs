@@ -1,0 +1,230 @@
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { mkdtemp, rm } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+import { createSecretaryAgentTools } from "../server/secretary-agent.ts";
+
+const dispatchName = "secretary_dispatch_task";
+const workspaceId = "workspace-example";
+const leaderId = "leader-example";
+const projectPath = "/example/project";
+const title = "Review project documentation";
+
+function fixture(config) {
+  const calls = [];
+  const paseo = {
+    config: { get: async () => ({ config }) },
+    workspaces: {
+      async create(input) {
+        calls.push(["workspace", input]);
+        return {
+          id: workspaceId,
+          agents: {
+            async create(options) {
+              calls.push(["leader", options]);
+              return { id: leaderId };
+            },
+          },
+        };
+      },
+    },
+  };
+  const agenda = { upsertItem: async (item) => { calls.push(["agenda", item]); } };
+  const tool = createSecretaryAgentTools(agenda, {}, {}).find(({ name }) => name === dispatchName);
+  assert.ok(tool);
+  async function dispatch(input) {
+    const result = await tool.execute(tool.input.parse(input), {
+      paseo,
+      signal: new AbortController().signal,
+      agent: { id: "secretary-example", background: true },
+    });
+    assert.notEqual(result.isError, true, result.text);
+    return result.structuredContent ?? JSON.parse(result.text);
+  }
+  return { calls, dispatch };
+}
+
+test("secretary dispatch creates the workspace before launching a parentless foreground Leader with the requested task", async () => {
+  const { calls, dispatch } = fixture({
+    defaultProvider: "codex",
+    agentProfiles: [{ provider: "codex", model: "example-default" }],
+  });
+  const initialPrompt = "Read the project documentation and explain what should be reviewed.";
+  const result = await dispatch({
+    projectPath,
+    title,
+    initialPrompt: `  ${initialPrompt}  `,
+    provider: "claude",
+    model: "example-selected",
+    modeId: "example-mode",
+    thinkingOptionId: "example-depth",
+    addToAgenda: false,
+  });
+  assert.deepEqual(calls, [
+    ["workspace", { source: { kind: "directory", path: projectPath }, title, background: false }],
+    ["leader", {
+      title,
+      background: false,
+      config: { provider: "claude/example-selected", modeId: "example-mode", thinkingOptionId: "example-depth" },
+      prompt: initialPrompt,
+    }],
+  ]);
+  assert.deepEqual(result, {
+    ok: true, workspaceId, title, leaderAgentId: leaderId, provider: "claude", model: "example-selected", started: true,
+  });
+});
+
+test("old path/title dispatch creates an idle Leader with the configured defaults and adds it to Agenda", async () => {
+  const { calls, dispatch } = fixture({
+    defaultProvider: "codex",
+    agentProfiles: [
+      { provider: "claude", model: "unrelated-model" },
+      { provider: "codex", model: "example-default", modeId: "example-mode", thinkingOptionId: "example-depth" },
+    ],
+  });
+  const result = await dispatch({ projectPath, title });
+  assert.deepEqual(calls.map(([op]) => op), ["workspace", "leader", "agenda"]);
+  const [, leader] = calls[1];
+  assert.equal(leader.background, false);
+  assert.equal(leader.parent, undefined);
+  assert.equal(leader.labels?.["paseo.parent-agent-id"], undefined);
+  assert.equal(leader.prompt, undefined);
+  assert.deepEqual(leader.config, {
+    provider: "codex/example-default", modeId: "example-mode", thinkingOptionId: "example-depth",
+  });
+  assert.equal(calls[2][1].workspaceId, workspaceId);
+  assert.deepEqual(result, {
+    ok: true, workspaceId, title, leaderAgentId: leaderId, provider: "codex", model: "example-default", started: false,
+  });
+});
+
+test("branch and base are forwarded to a top-level worktree and a blank prompt does not start a turn", async () => {
+  const { calls, dispatch } = fixture({ agentProfiles: [{ provider: "codex", model: "example-default" }] });
+  const result = await dispatch({ projectPath, title, branchName: "feature/docs", baseBranch: "main", initialPrompt: "  " });
+  assert.deepEqual(calls[0][1], {
+    source: { kind: "worktree", cwd: projectPath, action: "branch-off", branchName: "feature/docs", baseBranch: "main" },
+    title,
+    background: false,
+  });
+  assert.equal(calls[1][1].prompt, undefined);
+  assert.equal(result.started, false);
+});
+
+async function assertRegisteredHooks() {
+  const assert = (await import("node:assert/strict")).default;
+  const { default: contribute } = await import("./index.server.ts");
+  const { SECRETARY_SAVED_PROMPT_LABEL, SECRETARY_DISPATCH_GUIDANCE } = await import("./server/secretary-agent.ts");
+  const { selectSecretaryLeaders } = await import("./server/secretary-directory.ts");
+  const { SECRETARY_ROLE_LABEL, SECRETARY_ROLE_VALUE } = await import("./shared/secretary-contracts.ts");
+  const hookHandlers = new Map();
+  const cleanup = contribute({
+    handle() {},
+    addHook(name, handler) {
+      hookHandlers.set(name, handler);
+      return () => hookHandlers.delete(name);
+    },
+  });
+  try {
+    const open = hookHandlers.get("agent.open.before");
+    assert.equal(typeof open, "function");
+    const agents = [];
+    const workspaces = [];
+    const dispatchedPrompts = [];
+    let leaderLaunch;
+    const signal = new AbortController().signal;
+    const rootId = "new-task-root";
+    const leaderId = "new-task-leader";
+    const profiles = [{ provider: "codex", model: "example-default", name: "Example profile" }];
+    const paseo = {
+      config: { get: async () => ({ config: { defaultProvider: "codex", agentProfiles: profiles } }) },
+      agents: {
+        list: async () => ({ entries: agents.map((agent) => ({ agent })) }),
+        ref: () => ({ timeline: { refetch: async () => ({ entries: [] }) } }),
+      },
+      workspaces: {
+        list: async () => ({ entries: workspaces }),
+        async create({ title, background }) {
+          workspaces.push({ id: rootId, title, background, metadata: {}, status: "idle", projectDisplayName: "Example project" });
+          return {
+            id: rootId,
+            agents: {
+              async create(options) {
+                const snapshot = {
+                  id: leaderId,
+                  workspaceId: rootId,
+                  background: options.background,
+                  labels: options.labels ?? {},
+                };
+                leaderLaunch = await open({
+                  request: {
+                    agentId: snapshot.id, workspaceId: snapshot.workspaceId, background: snapshot.background,
+                    labels: snapshot.labels, purpose: "interactive", reason: "create", tools: [],
+                  },
+                }, { paseo, signal });
+                agents.push(snapshot);
+                if (options.prompt) dispatchedPrompts.push(options.prompt);
+                return { id: leaderId };
+              },
+            },
+          };
+        },
+      },
+    };
+    const savedSecretary = {
+      agentId: "secretary-example", background: true, workspaceId: null,
+      labels: { [SECRETARY_ROLE_LABEL]: SECRETARY_ROLE_VALUE, [SECRETARY_SAVED_PROMPT_LABEL]: "true" },
+      purpose: "interactive", tools: [],
+    };
+    let secretary;
+    for (const reason of ["create", "resume"]) {
+      secretary = await open({ request: { ...savedSecretary, reason } }, { paseo, signal });
+      assert.ok(SECRETARY_DISPATCH_GUIDANCE && secretary.appendSystemPrompt.some((prompt) =>
+        prompt.includes(SECRETARY_DISPATCH_GUIDANCE)),
+      `an existing saved secretary receives dispatch guidance on ${reason} hook replay`);
+    }
+    const dispatch = secretary.tools.find(({ name }) => name === "secretary_dispatch_task");
+    const initialPrompt = "Review the project documentation.";
+    const result = await dispatch.execute(dispatch.input.parse({
+      projectPath: "/example/project", title: "Documentation review", initialPrompt, addToAgenda: false,
+    }), { paseo, signal, agent: { id: "secretary-example", background: true } });
+    assert.equal((result.structuredContent ?? JSON.parse(result.text)).leaderAgentId, leaderId);
+    assert.equal(leaderLaunch?.background, false);
+    assert.equal(leaderLaunch.labels["paseo.parent-agent-id"], undefined);
+    assert.deepEqual(dispatchedPrompts, [initialPrompt]);
+    assert.match(leaderLaunch.appendSystemPrompt.join("\n"), /Leader 角色职责与任务进展图协作协议/);
+    assert.match(leaderLaunch.appendSystemPrompt.join("\n"), /Example profile/);
+    for (const name of ["task_map_get", "task_map_upsert_nodes", "task_map_start_node", "task_map_verify_node"]) {
+      assert.ok(leaderLaunch.tools.some((tool) => tool.name === name), name);
+    }
+    assert.ok(leaderLaunch.tools.every((tool) => tool.name !== "secretary_dispatch_task"));
+    const child = { id: "worker", workspaceId: rootId, labels: { "paseo.parent-agent-id": leaderId } };
+    agents.push(child);
+    assert.equal((await open({
+      request: { ...leaderLaunch, agentId: child.id, labels: child.labels, tools: [] },
+    }, { paseo, signal })), undefined, "Workers must not inherit Leader tools");
+    assert.equal(selectSecretaryLeaders(agents).get(rootId)?.id, leaderId);
+    const overview = secretary.tools.find(({ name }) => name === "secretary_tasks_overview");
+    const response = await overview.execute({}, { paseo, signal });
+    assert.equal(JSON.parse(response.text).tasks.find((task) => task.workspaceId === rootId)?.leaderAgentId, leaderId);
+  } finally {
+    await cleanup();
+  }
+}
+
+test("registered plugin hooks give the dispatched Leader plan tools and make it visible to the secretary", async (t) => {
+  const home = await mkdtemp(path.join(os.tmpdir(), "secretary-dispatch-"));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  // The real entry migrates legacy memo files at module load. A separate home
+  // protects user state and keeps these checks independent of the running daemon.
+  const result = spawnSync(process.execPath, ["-e", `await (${assertRegisteredHooks.toString()})();`], {
+    cwd: fileURLToPath(new URL("..", import.meta.url)),
+    env: { ...process.env, HOME: home, USERPROFILE: home },
+    encoding: "utf8",
+    timeout: 15_000,
+  });
+  assert.ifError(result.error);
+  assert.equal(result.status, 0, result.stderr || result.stdout);
+});

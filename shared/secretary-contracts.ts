@@ -63,6 +63,53 @@ const saveMemoDocResultSchema = z.discriminatedUnion("status", [
 ]);
 export type SaveMemoDocResult = z.infer<typeof saveMemoDocResultSchema>;
 
+export const MAX_MEMORY_FILE_BYTES = 64 * 1024;
+
+export const secretaryMemoryFileSummarySchema = z.object({
+  name: z.string(),
+  title: z.string(),
+  description: z.string(),
+  isIndex: z.boolean(),
+  byteSize: z.number().int().nonnegative(),
+  updatedAt: z.string(),
+  revision: z.string(),
+});
+export type SecretaryMemoryFileSummary = z.infer<typeof secretaryMemoryFileSummarySchema>;
+
+export const secretaryMemoryFileSchema = secretaryMemoryFileSummarySchema.extend({ content: z.string() });
+export type SecretaryMemoryFile = z.infer<typeof secretaryMemoryFileSchema>;
+
+export const secretaryMemoryDreamResultSchema = z.object({
+  ok: z.boolean(),
+  status: z.enum(["completed", "started", "skipped", "error"]),
+  summary: z.string(),
+  updatedFiles: z.array(z.string()).optional(),
+});
+export type SecretaryMemoryDreamResult = z.infer<typeof secretaryMemoryDreamResultSchema>;
+
+export interface SecretaryMemoryDreamSchedule {
+  enabled: boolean;
+  hour: number;
+  minute: number;
+  lastAutoRunDate: string | null;
+  lastRunAt: string | null;
+  lastStatus: "completed" | "skipped" | "error" | null;
+  lastSummary: string | null;
+}
+
+const dreamSchedulePreferencesSchema = z.object({
+  enabled: z.boolean(),
+  hour: z.number().int().min(0).max(23),
+  minute: z.number().int().min(0).max(59),
+});
+
+export const secretaryMemoryDreamScheduleSchema = dreamSchedulePreferencesSchema.extend({
+  lastAutoRunDate: z.iso.date().nullable(),
+  lastRunAt: z.iso.datetime({ offset: true }).nullable(),
+  lastStatus: z.enum(["completed", "skipped", "error"]).nullable(),
+  lastSummary: z.string().nullable(),
+});
+
 export const secretaryInboxKindSchema = z.enum([
   "pending_review",
   "needs_input",
@@ -175,6 +222,56 @@ export const leaderRosterEntrySchema = z.object({
 export type LeaderRosterEntry = z.infer<typeof leaderRosterEntrySchema>;
 
 // ─── RPC & Subscription Contracts ────────────────────────────────────────────
+
+const memoryNameInput = z.string().min(1).max(255);
+
+export const secretaryMemoryListRpc = defineRpc({
+  name: "secretary.memory.list",
+  input: z.object({}),
+  output: z.object({ files: z.array(secretaryMemoryFileSummarySchema) }),
+});
+
+export const secretaryMemoryReadRpc = defineRpc({
+  name: "secretary.memory.read",
+  input: z.object({ name: memoryNameInput.optional() }),
+  output: z.object({ file: secretaryMemoryFileSchema }),
+});
+
+export const secretaryMemorySaveRpc = defineRpc({
+  name: "secretary.memory.save",
+  input: z.object({
+    name: memoryNameInput.optional(),
+    title: z.string().optional(),
+    content: z.string().max(MAX_MEMORY_FILE_BYTES),
+    baseRevision: z.string().optional(),
+    createOnly: z.literal(true).optional(),
+  }),
+  output: z.object({ file: secretaryMemoryFileSchema }),
+});
+
+export const secretaryMemoryDeleteRpc = defineRpc({
+  name: "secretary.memory.delete",
+  input: z.object({ name: memoryNameInput }),
+  output: z.object({ ok: z.literal(true) }),
+});
+
+export const secretaryMemoryDreamRpc = defineRpc({
+  name: "secretary.memory.dream",
+  input: z.object({ poll: z.literal(true).optional() }),
+  output: secretaryMemoryDreamResultSchema,
+});
+
+export const secretaryMemoryDreamConfigGetRpc = defineRpc({
+  name: "secretary.memory.dream-config.get",
+  input: z.object({}),
+  output: z.object({ schedule: secretaryMemoryDreamScheduleSchema }),
+});
+
+export const secretaryMemoryDreamConfigSetRpc = defineRpc({
+  name: "secretary.memory.dream-config.set",
+  input: dreamSchedulePreferencesSchema.partial(),
+  output: z.object({ schedule: secretaryMemoryDreamScheduleSchema }),
+});
 
 export const listAgendaRpc = defineRpc({
   name: "secretary.agenda.list",

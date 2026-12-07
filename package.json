@@ -1,6 +1,6 @@
 {
   "name": "paseo-task-view",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "description": "Task-centric sidebar, goal-driven progress map, and a full-screen Secretary hub with optional Jev policy routing for Paseo.",
   "repository": {
     "type": "git",
@@ -22,6 +22,9 @@
   ],
   "scripts": {
     "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@getpaseo/client": "0.18.2"
   },
   "devDependencies": {
     "@getpaseo/plugin": "0.18.2",

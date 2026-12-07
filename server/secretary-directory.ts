@@ -1,0 +1,70 @@
+import type { PaseoAgent, PaseoApi, PaseoWorkspace } from "@getpaseo/client";
+import { SECRETARY_ROLE_LABEL, SECRETARY_ROLE_VALUE } from "../shared/secretary-contracts";
+
+const PAGE_SIZE = 200;
+export const TASK_PARENT_META_KEY = "paseo.taskParentWorkspaceId";
+const TASK_BUCKET_META_KEY = "paseo.taskBucket";
+
+async function listAllEntries<Entry>(
+  loadPage: (cursor?: string) => Promise<{
+    entries: Entry[];
+    pageInfo?: { hasMore: boolean; nextCursor: string | null };
+  }>,
+  getId: (entry: Entry) => string,
+): Promise<Entry[]> {
+  const entries = new Map<string, Entry>();
+  const seen = new Set<string>();
+  let cursor: string | undefined;
+  do {
+    const page = await loadPage(cursor);
+    for (const entry of page.entries) entries.set(getId(entry), entry);
+    const next = page.pageInfo?.hasMore ? page.pageInfo.nextCursor : null;
+    cursor = next && !seen.has(next) ? next : undefined;
+    if (cursor) seen.add(cursor);
+  } while (cursor);
+  return [...entries.values()];
+}
+
+export function listSecretaryWorkspaces(paseo: PaseoApi): Promise<PaseoWorkspace[]> {
+  return listAllEntries(
+    (cursor) => paseo.workspaces.list({ page: { limit: PAGE_SIZE, cursor } }),
+    (workspace) => workspace.id,
+  );
+}
+
+export async function listSecretaryAgents(paseo: PaseoApi): Promise<PaseoAgent[]> {
+  const entries = await listAllEntries(
+    (cursor) => paseo.agents.list({ page: { limit: PAGE_SIZE, cursor } }),
+    ({ agent }) => agent.id,
+  );
+  return entries.map(({ agent }) => agent);
+}
+
+export function selectSecretaryLeaders(agents: readonly PaseoAgent[]): Map<string, PaseoAgent> {
+  const leaders = new Map<string, PaseoAgent>();
+  for (const agent of agents) {
+    if (agent.internal || agent.background || !agent.workspaceId || agent.labels?.["paseo.parent-agent-id"]) continue;
+    if (agent.labels?.[SECRETARY_ROLE_LABEL] === SECRETARY_ROLE_VALUE) continue;
+    const current = leaders.get(agent.workspaceId);
+    if (!current || (agent.updatedAt ?? "") > (current.updatedAt ?? "")) {
+      leaders.set(agent.workspaceId, agent);
+    }
+  }
+  return leaders;
+}
+
+export function readTaskParentWorkspaceId(metadata: unknown): string | null {
+  if (!metadata || typeof metadata !== "object" || Array.isArray(metadata)) return null;
+  const value = (metadata as Record<string, unknown>)[TASK_PARENT_META_KEY];
+  return typeof value === "string" && value.trim() ? value.trim() : null;
+}
+
+export function isSecretaryRootWorkspace(workspace: PaseoWorkspace): boolean {
+  return !workspace.background && !workspace.parentWorkspaceId && !readTaskParentWorkspaceId(workspace.metadata);
+}
+
+export function isActiveSecretaryWorkspace(workspace: PaseoWorkspace): boolean {
+  const bucket = workspace.metadata?.[TASK_BUCKET_META_KEY];
+  const inactive = (value: unknown) => value === "paused" || value === "completed";
+  return isSecretaryRootWorkspace(workspace) && !inactive(bucket) && !inactive(workspace.status);
+}

@@ -79,6 +79,7 @@ import {
 import { ConfettiBurst } from "./confetti-burst";
 import { TaskProgressMapView } from "./task-progress-map-view";
 import { MemoWysiwygEditor, type MemoEditorHandle } from "./memo-wysiwyg-editor";
+import { MemoryDrawer } from "./memory-drawer";
 
 function ChatRichText({ text, agentId }: { text: string; agentId?: string | null }) {
   const scrollRef = useRef<View | null>(null);
@@ -385,34 +386,29 @@ function LiveRadarDot({ color, size = 6 }: { color: string; size?: number }) {
 const RUNNING_COLOR = "#2563eb";
 const REVIEW_COLOR = "#d97706";
 
-const ORBIT_SIZE = 18;
+const ORBIT_SIZE = 16;
 const ORBIT_CENTER = ORBIT_SIZE / 2;
-const WORKER_ORBITS = [
-  { phase: 18, period: 1950, radius: 6.0, diameter: 3.4, direction: 1 },
-  { phase: 70, period: 2850, radius: 7.4, diameter: 2.9, direction: -1 },
-  { phase: 124, period: 3700, radius: 5.4, diameter: 3.1, direction: 1 },
-  { phase: 170, period: 2400, radius: 7.5, diameter: 2.5, direction: -1 },
-  { phase: 233, period: 4250, radius: 6.3, diameter: 2.8, direction: 1 },
-  { phase: 273, period: 3150, radius: 7.3, diameter: 2.6, direction: -1 },
-  { phase: 325, period: 3450, radius: 5.8, diameter: 3.0, direction: 1 },
-] as const;
+const ORBIT_TRACK_RADIUS = 7;
+const ORBIT_TRACK_WIDTH = 1;
+const ORBIT_SATELLITE_RADIUS = ORBIT_TRACK_RADIUS - ORBIT_TRACK_WIDTH / 2;
+const ORBIT_SATELLITE_SIZE = 3;
 
-function WorkerSatellite({ orbit, color }: {
-  orbit: (typeof WORKER_ORBITS)[number];
-  color: string;
-}) {
+function OrbitalAgentRing({ count, color }: { count: number; color: string }) {
+  const satelliteCount = Math.min(Math.max(count, 0), 7);
+  const hasSatellites = satelliteCount > 0;
   const [rotation] = useState(() => new Animated.Value(0));
-  const { phase, period, radius, diameter, direction } = orbit;
   const rotate = useMemo(() => rotation.interpolate({
     inputRange: [0, 1],
-    outputRange: [`${phase}deg`, `${phase + direction * 360}deg`],
-  }), [direction, phase, rotation]);
+    outputRange: ["0deg", "360deg"],
+  }), [rotation]);
 
   useEffect(() => {
+    if (!hasSatellites) return;
+    rotation.setValue(0);
     const loop = Animated.loop(
       Animated.timing(rotation, {
         toValue: 1,
-        duration: period,
+        duration: 3200,
         easing: Easing.linear,
         useNativeDriver: Platform.OS !== "web",
         isInteraction: false,
@@ -420,56 +416,42 @@ function WorkerSatellite({ orbit, color }: {
     );
     loop.start();
     return () => loop.stop();
-  }, [period, rotation]);
+  }, [hasSatellites, rotation]);
 
   return (
-    <Animated.View
-      testID="secretary-leader-rotor"
-      style={[StyleSheet.absoluteFillObject, { transform: [{ rotate }] }]}
+    <View
+      testID="secretary-leader-orbit"
+      style={styles.rosterIndicator}
+      accessibilityRole="image"
+      accessibilityLabel={`${count} 个活跃 Worker`}
+      pointerEvents="none"
     >
-      <View
-        testID="secretary-leader-satellite"
-        style={[
-          styles.orbitSatellite,
-          {
-            backgroundColor: color,
-            width: diameter,
-            height: diameter,
-            borderRadius: diameter / 2,
-            left: ORBIT_CENTER + radius - diameter / 2,
-            top: ORBIT_CENTER - diameter / 2,
-          },
-        ]}
-      />
-    </Animated.View>
-  );
-}
-
-function OrbitalAgentRing({ count, color }: { count: number; color: string }) {
-  const satelliteCount = Math.min(Math.max(count, 0), WORKER_ORBITS.length);
-  return (
-    <View testID="secretary-leader-orbit" style={styles.rosterIndicator} pointerEvents="none">
-      <View style={styles.orbitTrack} />
-      <View style={styles.orbitCore} />
-      {WORKER_ORBITS.slice(0, satelliteCount).map((orbit) => (
-        <WorkerSatellite key={orbit.phase} orbit={orbit} color={color} />
-      ))}
-    </View>
-  );
-}
-
-function LeaderWorkerIndicator({ count, textColor }: { count: number; textColor: string }) {
-  return (
-    <View style={styles.rosterOrbitGroup}>
-      <OrbitalAgentRing count={count} color={RUNNING_COLOR} />
-      {count > 0 ? (
-        <Text
-          testID="secretary-leader-worker-count"
-          accessibilityLabel={`${count} 个活跃 Worker`}
-          style={[styles.rosterWorkerCount, { color: textColor }]}
+      <View testID="secretary-leader-orbit-outer" style={styles.orbitTrack} />
+      <View style={[styles.orbitCore, { backgroundColor: color }]} />
+      {hasSatellites ? (
+        <Animated.View
+          testID="secretary-leader-rotor"
+          style={[StyleSheet.absoluteFillObject, { transform: [{ rotate }] }]}
         >
-          {count}
-        </Text>
+          {Array.from({ length: satelliteCount }, (_, i) => {
+            const angle = (2 * Math.PI * i) / satelliteCount - Math.PI / 2;
+            const offset = ORBIT_CENTER - ORBIT_SATELLITE_SIZE / 2;
+            return (
+              <View
+                key={i}
+                testID="secretary-leader-satellite"
+                style={[
+                  styles.orbitSatellite,
+                  {
+                    backgroundColor: color,
+                    left: offset + ORBIT_SATELLITE_RADIUS * Math.cos(angle),
+                    top: offset + ORBIT_SATELLITE_RADIUS * Math.sin(angle),
+                  },
+                ]}
+              />
+            );
+          })}
+        </Animated.View>
       ) : null}
     </View>
   );
@@ -574,7 +556,6 @@ function RightProgressMapPane({
   runningLeaderCount,
   onSelectWsId,
   onOpenWorkspace,
-  onOpenLightbox,
   onReviewed,
   onClose,
   fullWidth,
@@ -585,7 +566,6 @@ function RightProgressMapPane({
   runningLeaderCount: number;
   onSelectWsId: (wsId: string) => void;
   onOpenWorkspace: (wsId: string) => void;
-  onOpenLightbox: (dataUrl: string, caption: string) => void;
   onReviewed: () => void;
   onClose?: () => void;
   fullWidth: boolean;
@@ -674,12 +654,15 @@ function RightProgressMapPane({
               <View style={styles.rosterRowTop}>
                 <Pressable
                   accessibilityRole="button"
+                  accessibilityLabel={running
+                    ? `${entry.workspaceTitle}，${entry.runningWorkerCount} 个活跃 Worker，${label}`
+                    : undefined}
                   accessibilityState={{ selected: isSel }}
                   onPress={select}
                   style={styles.rosterRowMainBtn}
                 >
                   {running ? (
-                    <LeaderWorkerIndicator count={entry.runningWorkerCount} textColor={theme.colors.foreground} />
+                    <OrbitalAgentRing count={entry.runningWorkerCount} color={RUNNING_COLOR} />
                   ) : (
                     <View style={styles.rosterIndicator}>
                       {state.pulsing ? (
@@ -774,9 +757,7 @@ function RightProgressMapPane({
           key={activeEntry.workspaceId}
           plan={plan}
           theme={theme}
-          showHeaderSummary={false}
           liveActivityLabel={activeRunning ? activeEntry.activityLabel : undefined}
-          onOpenLightbox={onOpenLightbox}
           onReviewed={onReviewed}
         />
       )}
@@ -846,7 +827,6 @@ export function SecretaryScreen({ theme, navigation }: PluginScreenProps) {
   );
   const projectRefs = useProjects(allProjectsQuery);
   const feedScrollRef = useRef<ScrollView | null>(null);
-  const screenRootRef = useRef<View | null>(null);
   const composerInputRef = useRef<TextInput | null>(null);
   const lastFocusSeqRef = useRef<number>(getSecretaryFocusSeq());
 
@@ -862,6 +842,8 @@ export function SecretaryScreen({ theme, navigation }: PluginScreenProps) {
   const initialPagerOffset = useRef({ x: pageWidth, y: 0 });
   const pagerSettleTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [leftAgendaOpen, setLeftAgendaOpen] = useState(true);
+  const [memoryOpen, setMemoryOpen] = useState(false);
+  const [memoryButtonHovered, setMemoryButtonHovered] = useState(false);
   const [rightMapOpen, setRightMapOpen] = useState(true);
   const [selectedAgendaId, setSelectedAgendaId] = useState<string | null>(null);
   const [agendaDraftTitle, setAgendaDraftTitle] = useState("");
@@ -1068,9 +1050,11 @@ export function SecretaryScreen({ theme, navigation }: PluginScreenProps) {
     return subscribeSecretaryNav(syncNavigation);
   }, [focusComposer, scrollToMobilePage, showAgenda, useMobilePager]);
 
-  // Delegated click-to-zoom for any <img> inside the Secretary feed
+  // Rich chat images use delegated zoom. The separate map panel owns its
+  // thumbnails and must receive their pointer events through to its lightbox.
   useEffect(() => {
-    const el = screenRootRef.current as unknown as {
+    if (Platform.OS !== "web") return;
+    const el = feedScrollRef.current?.getScrollableNode() as {
       addEventListener?: (t: string, fn: (e: unknown) => void) => void;
       removeEventListener?: (t: string, fn: (e: unknown) => void) => void;
     } | null;
@@ -1096,7 +1080,7 @@ export function SecretaryScreen({ theme, navigation }: PluginScreenProps) {
     return () => {
       el.removeEventListener?.("click", onClick);
     };
-  }, []);
+  }, [useMobilePager]);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -1354,6 +1338,7 @@ export function SecretaryScreen({ theme, navigation }: PluginScreenProps) {
 
   // Support Cmd+V / Ctrl+V image pasting anywhere on the Secretary screen (capture phase on window)
   useEffect(() => {
+    if (memoryOpen) return;
     const win =
       typeof globalThis !== "undefined"
         ? (globalThis as unknown as {
@@ -1525,7 +1510,7 @@ export function SecretaryScreen({ theme, navigation }: PluginScreenProps) {
     return () => {
       win.removeEventListener?.("paste", onPaste, true);
     };
-  }, [showToast]);
+  }, [memoryOpen, showToast]);
 
   const expandedReadSet = useMemo(() => new Set(expandedReadWsIds), [expandedReadWsIds]);
 
@@ -2685,7 +2670,6 @@ export function SecretaryScreen({ theme, navigation }: PluginScreenProps) {
       runningLeaderCount={runningRosterCount}
       onSelectWsId={setFocusedMapWsId}
       onOpenWorkspace={openWorkspaceById}
-      onOpenLightbox={(dataUrl, caption) => setLightbox({ dataUrl, caption })}
       onReviewed={() => void refreshFeed(true)}
       onClose={useMobilePager ? undefined : useTabletSplit ? () => setTabletView("feed") : () => setRightMapOpen(false)}
       fullWidth={useMobilePager || useTabletSplit}
@@ -2725,9 +2709,49 @@ export function SecretaryScreen({ theme, navigation }: PluginScreenProps) {
     </View>
   );
 
+  const showOuterMemoryBar = useMobilePager || (useTabletSplit && viewMode === "map");
+  const memoryButton = (
+    <Pressable
+      testID="secretary-memory-trigger"
+      accessibilityRole="button"
+      accessibilityLabel="秘书记忆"
+      accessibilityState={{ expanded: memoryOpen }}
+      onPress={() => setMemoryOpen(true)}
+      onHoverIn={() => setMemoryButtonHovered(true)}
+      onHoverOut={() => setMemoryButtonHovered(false)}
+      style={({ pressed }) => [
+        styles.memoryTrigger,
+        { backgroundColor: memoryOpen || pressed || memoryButtonHovered ? theme.colors.surface2 : "transparent" },
+      ]}
+    >
+      <PluginUi.Icon
+        name="Brain"
+        size={16}
+        color={memoryOpen ? theme.colors.foreground : theme.colors.foregroundMuted}
+      />
+    </Pressable>
+  );
+  const unreadButton = unreadCount > 0 ? (
+    <Pressable
+      accessibilityRole="button"
+      onPress={() => {
+        if (useMobilePager && mobilePageIndex !== 1) scrollToMobilePage(1);
+        if (useTabletSplit && viewMode === "map") setTabletView("feed");
+        feedScrollRef.current?.scrollToEnd({ animated: true });
+      }}
+      style={({ pressed }) => [
+        styles.flatToggleBtn,
+        { backgroundColor: pressed ? theme.colors.surface2 : "transparent" },
+      ]}
+    >
+      <Text numberOfLines={1} style={[styles.flatToggleText, { color: theme.colors.accent, fontWeight: "500" }]}>
+        未处理 {unreadCount}
+      </Text>
+    </Pressable>
+  ) : null;
+
   return (
     <View
-      ref={screenRootRef}
       onLayout={({ nativeEvent }) => setScreenWidth(nativeEvent.layout.width)}
       style={[styles.screenRoot, { backgroundColor: theme.colors.surface0 }]}
     >
@@ -2746,15 +2770,19 @@ export function SecretaryScreen({ theme, navigation }: PluginScreenProps) {
         </View>
       ) : null}
 
+      {showOuterMemoryBar ? (
+        <View style={[styles.centerMiniTopBar, styles.outerMemoryBar]}>
+          {unreadButton}
+          {memoryButton}
+        </View>
+      ) : null}
+
       {renderPanes(
         <View
           testID="secretary-chat-pane"
           style={[styles.feedContainer, useTabletSplit && viewMode === "map" && styles.hiddenPane]}
         >
-          {/* Center Top Controls: only rendered when there are unread items or a collapsed side rail */}
-          {!useMobilePager && (unreadCount > 0 ||
-          !showLeftAgenda ||
-          useTabletSplit || (!rightMapOpen && leaderRoster.length > 0)) ? (
+          {!showOuterMemoryBar ? (
             <View style={styles.centerMiniTopBar}>
               <View style={styles.centerMiniLeft}>
                 {!showLeftAgenda ? (
@@ -2774,25 +2802,7 @@ export function SecretaryScreen({ theme, navigation }: PluginScreenProps) {
               </View>
 
               <View style={styles.centerMiniRight}>
-                {unreadCount > 0 ? (
-                  <Pressable
-                    onPress={() => feedScrollRef.current?.scrollToEnd({ animated: true })}
-                    style={({ pressed }) => [
-                      styles.flatToggleBtn,
-                      { backgroundColor: pressed ? theme.colors.surface2 : "transparent" },
-                    ]}
-                  >
-                    <Text
-                      style={[
-                        styles.flatToggleText,
-                        { color: theme.colors.accent, fontWeight: "500" },
-                      ]}
-                    >
-                      未处理 {unreadCount}
-                    </Text>
-                  </Pressable>
-                ) : null}
-
+                {unreadButton}
                 {useTabletSplit || (!rightMapOpen && leaderRoster.length > 0) ? (
                   <Pressable
                     onPress={() => {
@@ -2809,6 +2819,7 @@ export function SecretaryScreen({ theme, navigation }: PluginScreenProps) {
                     </Text>
                   </Pressable>
                 ) : null}
+                {memoryButton}
               </View>
             </View>
           ) : null}
@@ -4366,6 +4377,7 @@ export function SecretaryScreen({ theme, navigation }: PluginScreenProps) {
           </View>
         </Pressable>
       ) : null}
+      <MemoryDrawer open={memoryOpen} theme={theme} onClose={() => setMemoryOpen(false)} />
     </View>
   );
 }
@@ -5721,6 +5733,18 @@ const styles = StyleSheet.create({
     justifyContent: "space-between",
     gap: 8,
   },
+  outerMemoryBar: {
+    justifyContent: "flex-end",
+    gap: 2,
+  },
+  memoryTrigger: {
+    width: 32,
+    height: 32,
+    borderRadius: 7,
+    flexShrink: 0,
+    alignItems: "center",
+    justifyContent: "center",
+  },
   centerMiniLeft: {
     flexDirection: "row",
     alignItems: "center",
@@ -5753,6 +5777,7 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     alignItems: "center",
     gap: 2,
+    flexShrink: 0,
   },
   rosterIndicator: {
     width: ORBIT_SIZE,
@@ -5762,36 +5787,25 @@ const styles = StyleSheet.create({
     flexShrink: 0,
   },
   orbitTrack: {
-    ...StyleSheet.absoluteFillObject,
-    borderWidth: 1,
-    borderRadius: ORBIT_CENTER,
-    borderColor: "rgba(37, 99, 235, 0.24)",
+    position: "absolute",
+    width: ORBIT_TRACK_RADIUS * 2,
+    height: ORBIT_TRACK_RADIUS * 2,
+    left: ORBIT_CENTER - ORBIT_TRACK_RADIUS,
+    top: ORBIT_CENTER - ORBIT_TRACK_RADIUS,
+    borderRadius: ORBIT_TRACK_RADIUS,
+    borderWidth: ORBIT_TRACK_WIDTH,
+    borderColor: "rgba(59, 130, 246, 0.22)",
   },
   orbitCore: {
-    width: 3,
-    height: 3,
-    borderRadius: 1.5,
-    backgroundColor: "rgba(96, 165, 250, 0.55)",
+    width: 4,
+    height: 4,
+    borderRadius: 2,
   },
   orbitSatellite: {
     position: "absolute",
-    boxShadow: "0 0 3px rgba(37, 99, 235, 0.45)",
-  },
-  rosterOrbitGroup: {
-    flexDirection: "row",
-    alignItems: "center",
-    flexShrink: 0,
-    gap: 3,
-  },
-  rosterWorkerCount: {
-    minWidth: 15,
-    paddingHorizontal: 3,
-    backgroundColor: "rgba(37, 99, 235, 0.12)",
-    borderRadius: 999,
-    fontSize: 10,
-    lineHeight: 14,
-    fontWeight: "700",
-    textAlign: "center",
+    width: ORBIT_SATELLITE_SIZE,
+    height: ORBIT_SATELLITE_SIZE,
+    borderRadius: ORBIT_SATELLITE_SIZE / 2,
   },
   rightLiveBadge: {
     flexDirection: "row",

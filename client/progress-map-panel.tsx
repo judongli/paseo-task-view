@@ -128,8 +128,11 @@ function useLiveActivity(plan: TaskPlan, hostId: string): string | null {
 
 function HeaderAction({ title, onPress, theme }: { title: string; onPress: () => void; theme: PluginTheme }) {
   return (
-    <Pressable accessibilityRole="button" onPress={onPress} hitSlop={4} style={styles.headerAction}>
-      <Text style={[styles.smallText, { color: theme.colors.foregroundMuted }]}>{title}</Text>
+    <Pressable accessibilityRole="button" onPress={onPress} hitSlop={4} style={[
+      styles.headerAction,
+      { backgroundColor: theme.colors.surface1, borderColor: theme.colors.border },
+    ]}>
+      <Text style={[styles.headerActionText, { color: theme.colors.foregroundMuted }]}>{title}</Text>
     </Pressable>
   );
 }
@@ -255,13 +258,14 @@ type LoadedMapProps = Pick<React.ComponentProps<typeof TaskProgressMapView>,
 
 function LoadedProgressMap({ hostId, ...props }: LoadedMapProps) {
   const liveActivityLabel = useLiveActivity(props.plan, hostId);
-  return <TaskProgressMapView {...props} showHeaderSummary={true} liveActivityLabel={liveActivityLabel} />;
+  return <TaskProgressMapView {...props} liveActivityLabel={liveActivityLabel} />;
 }
 
 const styles = StyleSheet.create({
   container: { flex: 1 },
-  actions: { flexDirection: "row", alignItems: "center", gap: 4 },
-  headerAction: { paddingHorizontal: 4, paddingVertical: 3 },
+  actions: { flexDirection: "row", alignItems: "center", gap: 5 },
+  headerAction: { paddingHorizontal: 7, paddingVertical: 3, borderRadius: 5, borderWidth: 1 },
+  headerActionText: { fontSize: 11, fontWeight: "500" },
   smallText: { fontSize: 11, lineHeight: 16 },
   errorText: { fontSize: 11, lineHeight: 16, paddingHorizontal: 14, paddingVertical: 6 },
   empty: { flex: 1, alignItems: "center", justifyContent: "center", gap: 6, padding: 14 },

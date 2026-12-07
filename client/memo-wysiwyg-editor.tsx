@@ -3,7 +3,7 @@ import { Image, Linking, Platform, Pressable, ScrollView, StyleSheet, Text, Text
 import type { StyleProp, TextInputKeyPressEvent, TextStyle } from "react-native";
 import type { PluginTheme } from "@getpaseo/plugin";
 import * as PluginUi from "@getpaseo/plugin/client/ui";
-import { memoImageMimeTypeSchema, type MemoDoc, type SaveMemoDocResult } from "../shared/secretary-contracts";
+import { memoImageMimeTypeSchema, type MemoDoc } from "../shared/secretary-contracts";
 import {
   applyBlockShortcut,
   codeBlock,
@@ -23,12 +23,25 @@ import {
 export type MemoEditorHandle = {
   flush(): Promise<void>;
   recover(): void;
+  discard(): void;
 };
 
-type MemoEditorProps = {
-  doc: MemoDoc;
+type EditorDocument = Pick<MemoDoc, "id" | "revision" | "content" | "updatedAt">;
+type EditorSaveResult = { status: "saved"; doc: EditorDocument } | { status: "conflict"; doc: EditorDocument | null };
+export type MemoEditorSaveState = "saved" | "saving" | "error" | "conflict";
+
+type MemoEditorCommonProps = {
+  doc: EditorDocument;
   theme: PluginTheme;
-  onSave: (content: string, baseRevision: string) => Promise<SaveMemoDocResult>;
+  onSave: (content: string, baseRevision: string) => Promise<EditorSaveResult>;
+  onError: (message: string) => void;
+  onSaveStateChange?: (state: MemoEditorSaveState) => void;
+  readOnly?: boolean;
+  autoFocus?: boolean;
+};
+
+type MemoSpecificProps = {
+  variant?: "memo";
   onSaveCopy: (content: string) => Promise<MemoDoc>;
   onOpenCopy: (doc: MemoDoc) => void;
   onSaveImage: (input: { docId: string; data: string; mimeType: typeof memoImageMimeTypeSchema._output; alt?: string }) => Promise<{ relativePath: string; markdown: string }>;
@@ -38,8 +51,15 @@ type MemoEditorProps = {
   onDelete: () => Promise<void>;
   onPromote: (taskText: string) => Promise<void>;
   todayTaskTexts: ReadonlySet<string>;
-  onError: (message: string) => void;
 };
+
+type MemoryEditorProps = {
+  variant: "memory";
+  onSaveCopy?: MemoSpecificProps["onSaveCopy"];
+  onOpenCopy?: MemoSpecificProps["onOpenCopy"];
+};
+
+type MemoEditorProps = MemoEditorCommonProps & (MemoSpecificProps | MemoryEditorProps);
 
 const onWeb = Platform.OS === "web";
 const inputWebStyle = onWeb
@@ -227,12 +247,24 @@ function errorMessage(error: unknown, fallback: string): string {
 
 class MemoEditConflict extends Error {}
 
+function asTextBlock(block: MemoBlock): MemoBlock {
+  if (block.kind !== "image") return block;
+  const text = serializeMemoMarkdown([{ ...block, ending: "" }]);
+  return { ...plainBlock(block.key, text, block.ending), kind: "literal" };
+}
+
 const MemoEditor = forwardRef<MemoEditorHandle, MemoEditorProps>(function MemoEditor(props, ref) {
-  const { doc, theme, onBack, onDelete, onPromote, onError, onOpenCopy, todayTaskTexts } = props;
+  const { doc, theme, onError, onOpenCopy, onSaveStateChange, readOnly, autoFocus } = props;
+  const memo = props.variant === "memory" ? null : props;
   const colors = theme.colors;
   const sequence = useRef(0);
   const nextKey = useCallback(() => ++sequence.current, []);
-  const [blocks, setBlocks] = useState(() => parseMemoMarkdown(doc.content, nextKey));
+  const memoryMode = !memo;
+  const parseDocument = useCallback((value: string) => {
+    const parsed = parseMemoMarkdown(value, nextKey);
+    return memoryMode ? parsed.map(asTextBlock) : parsed;
+  }, [memoryMode, nextKey]);
+  const [blocks, setBlocks] = useState(() => parseDocument(doc.content));
   const currentBlocks = useRef(blocks);
   const [content, setContent] = useState(doc.content);
   const [source, setSource] = useState(false);
@@ -241,13 +273,14 @@ const MemoEditor = forwardRef<MemoEditorHandle, MemoEditorProps>(function MemoEd
   const activeBlock = useRef<number | null>(null);
   const [editingBlockId, setEditingBlockId] = useState<number | null>(null);
   const editingBlock = useRef<number | null>(null);
-  const [saveState, setSaveState] = useState<"saved" | "saving" | "error" | "conflict">("saved");
+  const [saveState, setSaveState] = useState<MemoEditorSaveState>("saved");
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [deleting, setDeleting] = useState(false);
+  const disabled = deleting || Boolean(readOnly);
   const [promoting, setPromoting] = useState<ReadonlySet<number>>(new Set());
   const draft = useRef(doc.content);
   const server = useRef(doc);
-  const deferredDoc = useRef<MemoDoc | null>(null);
+  const deferredDoc = useRef<EditorDocument | null>(null);
   const pendingSave = useRef<Promise<void> | null>(null);
   const pendingCopy = useRef<Promise<MemoDoc> | null>(null);
   const pendingImages = useRef<Promise<void>>(Promise.resolve());
@@ -259,12 +292,18 @@ const MemoEditor = forwardRef<MemoEditorHandle, MemoEditorProps>(function MemoEd
   const inputs = useRef(new Map<number, TextInput>());
   const selections = useRef(new Map<number, Selection>());
   const focusRequest = useRef<{ key: number; selection?: Selection } | null>(null);
-  const callbacks = useRef({ onSave: props.onSave, onSaveCopy: props.onSaveCopy, onSaveImage: props.onSaveImage, onError });
-  const today = new Set(Array.from(todayTaskTexts, normalizeMemoTask));
+  const requestedInitialFocus = useRef(false);
+  const onSaveImage = memo?.onSaveImage;
+  const callbacks = useRef({ onSave: props.onSave, onSaveCopy: props.onSaveCopy, onSaveImage, onError });
+  const today = new Set(Array.from(memo?.todayTaskTexts ?? [], normalizeMemoTask));
 
   useLayoutEffect(() => {
-    callbacks.current = { onSave: props.onSave, onSaveCopy: props.onSaveCopy, onSaveImage: props.onSaveImage, onError };
-  }, [props.onSave, props.onSaveCopy, props.onSaveImage, onError]);
+    callbacks.current = { onSave: props.onSave, onSaveCopy: props.onSaveCopy, onSaveImage, onError };
+  }, [props.onSave, props.onSaveCopy, onSaveImage, onError]);
+
+  useEffect(() => {
+    onSaveStateChange?.(saveState);
+  }, [onSaveStateChange, saveState]);
 
   const activate = useCallback((key: number | null) => {
     activeBlock.current = key;
@@ -276,11 +315,11 @@ const MemoEditor = forwardRef<MemoEditorHandle, MemoEditorProps>(function MemoEd
     if (mounted.current) setEditingBlockId(key);
   }, []);
 
-  const acceptDoc = useCallback((snapshot: MemoDoc) => {
+  const acceptDoc = useCallback((snapshot: EditorDocument) => {
     server.current = snapshot;
     if (draft.current === snapshot.content) return;
     draft.current = snapshot.content;
-    currentBlocks.current = parseMemoMarkdown(snapshot.content, nextKey);
+    currentBlocks.current = parseDocument(snapshot.content);
     activate(null);
     setEditing(null);
     selections.current.clear();
@@ -289,7 +328,7 @@ const MemoEditor = forwardRef<MemoEditorHandle, MemoEditorProps>(function MemoEd
       setContent(snapshot.content);
       setBlocks(currentBlocks.current);
     }
-  }, [activate, nextKey, setEditing]);
+  }, [activate, parseDocument, setEditing]);
 
   useEffect(() => {
     if (doc.updatedAt < server.current.updatedAt) return;
@@ -316,6 +355,10 @@ const MemoEditor = forwardRef<MemoEditorHandle, MemoEditorProps>(function MemoEd
         const written = draft.current;
         const result = await callbacks.current.onSave(written, server.current.revision);
         if (result.status === "conflict") {
+          if (memoryMode) {
+            const reason = result.doc ? "记忆文件已被更新，未覆盖原文。" : "记忆文件已被删除。";
+            throw new MemoEditConflict(reason + "当前草稿已保留。");
+          }
           throw new MemoEditConflict(result.doc
             ? "备忘已被其他操作更新。原文已保留，请将草稿另存为新备忘。"
             : "备忘已删除，请将草稿另存为新备忘。");
@@ -331,7 +374,7 @@ const MemoEditor = forwardRef<MemoEditorHandle, MemoEditorProps>(function MemoEd
     }).catch((error: unknown) => {
       if (mounted.current) {
         setSaveState(error instanceof MemoEditConflict ? "conflict" : "error");
-        callbacks.current.onError(errorMessage(error, "备忘保存失败"));
+        callbacks.current.onError(errorMessage(error, memoryMode ? "记忆保存失败" : "备忘保存失败"));
       }
       throw error;
     }).finally(() => {
@@ -339,15 +382,17 @@ const MemoEditor = forwardRef<MemoEditorHandle, MemoEditorProps>(function MemoEd
     });
     pendingSave.current = job;
     return job;
-  }, [acceptDoc]);
+  }, [acceptDoc, memoryMode]);
   const flushPending = useCallback(async () => {
     await pendingImages.current;
     await flush();
   }, [flush]);
   const saveRecoveryCopy = useCallback(() => {
+    const save = callbacks.current.onSaveCopy;
+    if (!save) return Promise.reject(new Error("当前草稿无法自动另存。"));
     if (!pendingCopy.current) {
       pendingCopy.current = pendingImages.current
-        .then(() => callbacks.current.onSaveCopy(draft.current))
+        .then(() => save(draft.current))
         .catch((error: unknown) => {
           pendingCopy.current = null;
           throw error;
@@ -356,7 +401,7 @@ const MemoEditor = forwardRef<MemoEditorHandle, MemoEditorProps>(function MemoEd
     return pendingCopy.current;
   }, []);
   const recover = useCallback(() => {
-    if (pendingCopy.current) return;
+    if (pendingCopy.current || !onOpenCopy || !callbacks.current.onSaveCopy) return;
     setDeleting(true);
     void saveRecoveryCopy().then(onOpenCopy).catch((error: unknown) => {
       if (mounted.current) onError(errorMessage(error, "草稿另存失败"));
@@ -364,7 +409,15 @@ const MemoEditor = forwardRef<MemoEditorHandle, MemoEditorProps>(function MemoEd
       if (mounted.current) setDeleting(false);
     });
   }, [onError, onOpenCopy, saveRecoveryCopy]);
-  useImperativeHandle(ref, () => ({ flush: flushPending, recover }), [flushPending, recover]);
+  const discard = useCallback(() => {
+    clearTimeout(timer.current);
+    timer.current = undefined;
+    const snapshot = deferredDoc.current ?? server.current;
+    deferredDoc.current = null;
+    acceptDoc(snapshot);
+    if (mounted.current) setSaveState("saved");
+  }, [acceptDoc]);
+  useImperativeHandle(ref, () => ({ flush: flushPending, recover, discard }), [discard, flushPending, recover]);
 
   useEffect(() => {
     mounted.current = true;
@@ -373,17 +426,27 @@ const MemoEditor = forwardRef<MemoEditorHandle, MemoEditorProps>(function MemoEd
       void flushPending().catch((error: unknown) => {
         // The screen can unmount without using its guarded Back action. Keep a
         // conflicting draft as a separate note rather than overwrite or drop it.
-        if (error instanceof MemoEditConflict) return saveRecoveryCopy().catch(() => {});
+        if (error instanceof MemoEditConflict && callbacks.current.onSaveCopy) return saveRecoveryCopy().catch(() => {});
       });
     };
   }, [flushPending, saveRecoveryCopy]);
 
   useLayoutEffect(() => {
+    if (!autoFocus || disabled || requestedInitialFocus.current) return;
+    const first = currentBlocks.current[0];
+    if (!first) return;
+    requestedInitialFocus.current = true;
+    focusRequest.current = { key: first.key };
+    activate(first.key);
+    setEditing(first.key);
+  }, [activate, autoFocus, disabled, setEditing]);
+
+  useLayoutEffect(() => {
     const request = focusRequest.current;
     if (!request) return;
-    focusRequest.current = null;
     const input = inputs.current.get(request.key);
     if (!input) return;
+    focusRequest.current = null;
     input.focus();
     if (request.selection) {
       const { start, end } = request.selection;
@@ -405,6 +468,7 @@ const MemoEditor = forwardRef<MemoEditorHandle, MemoEditorProps>(function MemoEd
   }
 
   function changeBlocks(next: MemoBlock[]) {
+    if (memoryMode) next = next.map(asTextBlock);
     currentBlocks.current = next;
     if (mounted.current) setBlocks(next);
     changeContent(serializeMemoMarkdown(next));
@@ -596,14 +660,15 @@ const MemoEditor = forwardRef<MemoEditorHandle, MemoEditorProps>(function MemoEd
   }
 
   function addImages(images: { file: File; mimeType: string }[], anchor: number | null) {
-    if (deleting || !images.length) return;
+    const saveImage = callbacks.current.onSaveImage;
+    if (!saveImage || disabled || !images.length) return;
     pendingImages.current = pendingImages.current.then(async () => {
       let key = anchor;
       for (const { file, mimeType } of images) {
         try {
           const { data, dataUrl, mimeType: preparedMime } = await prepareImage(file, mimeType);
           const alt = file.name.replace(/\.[^.]+$/, "").replace(/[\r\n]/g, " ").trim() || "图片";
-          const { relativePath } = await callbacks.current.onSaveImage({ docId: doc.id, data, mimeType: preparedMime, alt });
+          const { relativePath } = await saveImage({ docId: doc.id, data, mimeType: preparedMime, alt });
           cacheImage(relativePath, dataUrl);
           const blocks = inSource.current ? parseMemoMarkdown(draft.current, nextKey) : currentBlocks.current;
           const index = blocks.findIndex((block) => block.key === key);
@@ -625,7 +690,7 @@ const MemoEditor = forwardRef<MemoEditorHandle, MemoEditorProps>(function MemoEd
   });
 
   useEffect(() => {
-    if (!onWeb || source) return;
+    if (!onWeb || source || disabled) return;
     const view = editorView.current as unknown as WebView | null;
     if (!view?.addEventListener) return;
     const onKeyDown = (value: unknown) => {
@@ -653,12 +718,12 @@ const MemoEditor = forwardRef<MemoEditorHandle, MemoEditorProps>(function MemoEd
     // RNW overwrites TextInput's onKeyDown with its own onKeyPress adapter.
     // Intercept block-boundary navigation before the browser handles the key.
     view.addEventListener("keydown", onKeyDown, true);
-    view.addEventListener("paste", onPaste, true);
+    if (!memoryMode) view.addEventListener("paste", onPaste, true);
     return () => {
       view.removeEventListener("keydown", onKeyDown, true);
-      view.removeEventListener("paste", onPaste, true);
+      if (!memoryMode) view.removeEventListener("paste", onPaste, true);
     };
-  }, [source]);
+  }, [disabled, memoryMode, source]);
 
   function addTask() {
     const blocks = currentBlocks.current;
@@ -674,11 +739,11 @@ const MemoEditor = forwardRef<MemoEditorHandle, MemoEditorProps>(function MemoEd
   }
 
   async function promote(block: MemoBlock) {
-    if (promoting.has(block.key)) return;
+    if (!memo || promoting.has(block.key)) return;
     setPromoting((previous) => new Set([...previous, block.key]));
     try {
       if (!(await flush().then(() => true, () => false)) || !mounted.current) return;
-      await onPromote(block.text.trim());
+      await memo.onPromote(block.text.trim());
     } catch (error) {
       if (mounted.current) onError(errorMessage(error, "无法迁入今日待办"));
     } finally {
@@ -693,9 +758,10 @@ const MemoEditor = forwardRef<MemoEditorHandle, MemoEditorProps>(function MemoEd
   }
 
   async function deleteDoc() {
+    if (!memo) return;
     setDeleting(true);
     try {
-      if (await flushPending().then(() => true, () => false)) await onDelete();
+      if (await flushPending().then(() => true, () => false)) await memo.onDelete();
     } catch (error) {
       if (mounted.current) onError(errorMessage(error, "备忘删除失败"));
     } finally {
@@ -712,7 +778,7 @@ const MemoEditor = forwardRef<MemoEditorHandle, MemoEditorProps>(function MemoEd
 
   function nativeBlockKey(event: TextInputKeyPressEvent, key: number) {
     const keyboard = event.nativeEvent as typeof event.nativeEvent & { isComposing?: boolean; keyCode?: number };
-    if (onWeb || event.isDefaultPrevented?.() || keyboard.isComposing || keyboard.keyCode === 229) return;
+    if (disabled || onWeb || event.isDefaultPrevented?.() || keyboard.isComposing || keyboard.keyCode === 229) return;
     const handled = keyboard.key === "Backspace" ? backspace(key)
       : keyboard.key === "ArrowUp" || keyboard.key === "ArrowDown"
         ? moveFocus(key, keyboard.key === "ArrowUp" ? -1 : 1)
@@ -723,8 +789,10 @@ const MemoEditor = forwardRef<MemoEditorHandle, MemoEditorProps>(function MemoEd
   return (
     <View ref={editorView} testID="memo-wysiwyg-editor" {...(onWeb && !source ? { dataSet: { memoRichEditor: "true" } } : {})} style={[styles.editor, { backgroundColor: colors.surface0 }]}>
       <View testID="memo-editor-toolbar" style={[styles.toolbar, { borderBottomColor: colors.border }]}>
-        <ToolbarButton icon="ArrowLeft" fallback="←" label="返回列表" colors={colors} onPress={onBack} disabled={deleting} />
-        <View style={[styles.toolbarDivider, { backgroundColor: colors.border }]} />
+        {memo && <>
+          <ToolbarButton icon="ArrowLeft" fallback="←" label="返回列表" colors={colors} onPress={memo.onBack} disabled={disabled} />
+          <View style={[styles.toolbarDivider, { backgroundColor: colors.border }]} />
+        </>}
         {source ? <View style={styles.status} /> : (
           <ScrollView
             testID="memo-format-toolbar"
@@ -743,24 +811,24 @@ const MemoEditor = forwardRef<MemoEditorHandle, MemoEditorProps>(function MemoEd
                 colors={colors}
                 active={activeKind === format.kind}
                 preserveFocus
-                disabled={deleting}
+                disabled={disabled}
                 onPress={() => chooseFormat(format)}
               />
             ))}
-            <ToolbarButton
+            {memo && <ToolbarButton
               icon="Image"
               fallback="▧"
               label="插入图片（支持 ⌘V 粘贴）"
               colors={colors}
               active={activeKind === "image"}
               preserveFocus
-              disabled={deleting || !onWeb}
+              disabled={disabled || !onWeb}
               onPress={() => {
                 fileAnchor.current = activeBlock.current;
                 fileInput.current?.click();
               }}
-            />
-            {onWeb && React.createElement("input", {
+            />}
+            {memo && onWeb && React.createElement("input", {
               ref: (node: FileInput | null) => { fileInput.current = node; },
               type: "file",
               accept: "image/*",
@@ -776,7 +844,7 @@ const MemoEditor = forwardRef<MemoEditorHandle, MemoEditorProps>(function MemoEd
           </ScrollView>
         )}
         <View style={styles.toolbarActions}>
-          {saveState === "saving" && (
+          {memo && saveState === "saving" && (
             <Text accessibilityLiveRegion="polite" numberOfLines={1} style={[styles.saveStatus, { color: colors.foregroundMuted }]}>保存中…</Text>
           )}
           <ToolbarButton
@@ -785,10 +853,10 @@ const MemoEditor = forwardRef<MemoEditorHandle, MemoEditorProps>(function MemoEd
             label={source ? "所见即所得" : "源码"}
             colors={colors}
             active={source}
-            disabled={deleting}
+            disabled={disabled}
             onPress={() => {
               if (source) {
-                currentBlocks.current = parseMemoMarkdown(draft.current, nextKey);
+                currentBlocks.current = parseDocument(draft.current);
                 setBlocks(currentBlocks.current);
               }
               focusRequest.current = null;
@@ -799,14 +867,14 @@ const MemoEditor = forwardRef<MemoEditorHandle, MemoEditorProps>(function MemoEd
               setSource(!source);
             }}
           />
-          <ToolbarButton
+          {memo && <ToolbarButton
             icon="Trash2"
             fallback="×"
             label="删除"
             colors={colors}
-            disabled={deleting}
+            disabled={disabled}
             onPress={() => setConfirmDelete(!confirmDelete)}
-          />
+          />}
         </View>
       </View>
       {confirmDelete && (
@@ -822,7 +890,7 @@ const MemoEditor = forwardRef<MemoEditorHandle, MemoEditorProps>(function MemoEd
           testID="memo-markdown-source"
           {...monoWebProps}
           multiline
-          editable={!deleting}
+          editable={!disabled}
           value={content}
           onChangeText={changeContent}
           autoCapitalize="none"
@@ -832,12 +900,12 @@ const MemoEditor = forwardRef<MemoEditorHandle, MemoEditorProps>(function MemoEd
         />
       ) : (
         <ScrollView style={styles.body} contentContainerStyle={styles.document} keyboardShouldPersistTaps="handled">
-          {blocks.map((block) => block.kind === "image" ? (
+          {blocks.map((block) => block.kind === "image" ? memo && (
             <MemoImage
               key={block.key}
               block={block}
               colors={colors}
-              disabled={deleting}
+              disabled={disabled}
               editing={editingBlockId === block.key}
               inputRef={(node) => bindInput(block.key, node)}
               onActivate={() => activate(block.key)}
@@ -845,8 +913,8 @@ const MemoEditor = forwardRef<MemoEditorHandle, MemoEditorProps>(function MemoEd
               onBlur={() => finishEditing(block.key)}
               onSelection={(selection) => selections.current.set(block.key, selection)}
               onCaption={(value) => changeBlock(block.key, value)}
-              onReadImage={props.onReadImage}
-              onPreviewImage={props.onPreviewImage}
+              onReadImage={memo.onReadImage}
+              onPreviewImage={memo.onPreviewImage}
               onRemove={() => removeImage(block.key)}
             />
           ) : (
@@ -854,7 +922,7 @@ const MemoEditor = forwardRef<MemoEditorHandle, MemoEditorProps>(function MemoEd
               key={block.key}
               block={block}
               colors={colors}
-              disabled={deleting}
+              disabled={disabled}
               editing={editingBlockId === block.key}
               inToday={today.has(normalizeMemoTask(block.text))}
               promoting={promoting.has(block.key)}
@@ -869,17 +937,17 @@ const MemoEditor = forwardRef<MemoEditorHandle, MemoEditorProps>(function MemoEd
                 activate(block.key);
                 replaceBlock(block.key, setChecked(block, !isChecked(block)));
               }}
-              onPromote={() => void promote(block)}
+              onPromote={memo ? () => void promote(block) : undefined}
             />
           ))}
-          <View style={styles.addTask}>
-            <EditorButton label="+ 添加任务" color={colors.foregroundMuted} disabled={deleting} onPress={addTask} />
-          </View>
+          {memo && <View style={styles.addTask}>
+            <EditorButton label="+ 添加任务" color={colors.foregroundMuted} disabled={disabled} onPress={addTask} />
+          </View>}
         </ScrollView>
       )}
       {saveState === "error" && (
         <View style={styles.saveError}>
-          <EditorButton label="保存失败 · 重试" color={colors.statusDanger} disabled={deleting} onPress={() => {
+          <EditorButton label="保存失败 · 重试" color={colors.statusDanger} disabled={disabled} onPress={() => {
             setSaveState("saving");
             void flush().catch(() => {});
           }} />
@@ -887,7 +955,9 @@ const MemoEditor = forwardRef<MemoEditorHandle, MemoEditorProps>(function MemoEd
       )}
       {saveState === "conflict" && (
         <View style={styles.saveError}>
-          <EditorButton label="原备忘已变更 · 另存草稿" color={colors.statusDanger} disabled={deleting} onPress={recover} />
+          {onOpenCopy && props.onSaveCopy
+            ? <EditorButton label={memoryMode ? "记忆已变更 · 另存草稿" : "原备忘已变更 · 另存草稿"} color={colors.statusDanger} disabled={disabled} onPress={recover} />
+            : <Text style={[styles.label, { color: colors.statusDanger }]}>原文件已变更，当前草稿未覆盖原文。</Text>}
         </View>
       )}
     </View>
@@ -913,7 +983,7 @@ type MemoLineProps = {
   onSelection: (selection: Selection) => void;
   onKeyPress: (event: TextInputKeyPressEvent) => void;
   onToggle: () => void;
-  onPromote: () => void;
+  onPromote?: () => void;
 };
 
 function InlineMarkdownText({ text, literal, checked, colors, style }: {
@@ -1005,7 +1075,7 @@ function MemoLine({ block, colors, disabled, editing, inToday, promoting, inputR
             backgroundColor: checked ? colors.statusSuccess : "transparent",
           }]}
         >
-          {checked && <Text style={styles.tick}>✓</Text>}
+          {checked && <Text style={[styles.tick, { color: colors.surface0 }]}>✓</Text>}
         </Pressable>
       )}
       {block.kind === "list" && <Text onPress={disabled ? undefined : onEdit} style={[styles.bullet, { color: colors.foregroundMuted }]}>•</Text>}
@@ -1052,7 +1122,7 @@ function MemoLine({ block, colors, disabled, editing, inToday, promoting, inputR
         )}
         {divider && !editing && <View pointerEvents="none" style={[styles.dividerRule, { backgroundColor: colors.border }]} />}
       </View>
-      {task && !checked && (inToday ? (
+      {onPromote && task && !checked && (inToday ? (
         <Text style={[styles.action, styles.label, { color: colors.foregroundMuted }]}>已在今日</Text>
       ) : block.text.trim() ? (
         <View pointerEvents={actionVisible ? "auto" : "none"} style={[styles.action, !actionVisible && styles.invisible]}>
@@ -1085,8 +1155,8 @@ function MemoImage({ block, colors, disabled, editing, inputRef, onActivate, onE
   onBlur: () => void;
   onSelection: (selection: Selection) => void;
   onCaption: (value: string) => void;
-  onReadImage: MemoEditorProps["onReadImage"];
-  onPreviewImage: MemoEditorProps["onPreviewImage"];
+  onReadImage: MemoSpecificProps["onReadImage"];
+  onPreviewImage: MemoSpecificProps["onPreviewImage"];
   onRemove: () => void;
 }) {
   const [hovered, setHovered] = useState(false);
@@ -1267,7 +1337,7 @@ const styles = StyleSheet.create({
   ordered: { minWidth: 18, lineHeight: 22, textAlign: "right", fontVariant: ["tabular-nums"] },
   dividerRule: { position: "absolute", top: 11, left: 0, right: 0, height: StyleSheet.hairlineWidth },
   checkbox: { width: 14, height: 14, marginTop: 4, borderRadius: 4, borderWidth: 1, alignItems: "center", justifyContent: "center" },
-  tick: { color: "#ffffff", fontSize: 10, lineHeight: 12, fontWeight: "700" },
+  tick: { fontSize: 10, lineHeight: 12, fontWeight: "700" },
   checkedText: { textDecorationLine: "line-through", opacity: 0.7 },
   action: { minWidth: 58, alignItems: "flex-end", textAlign: "right", alignSelf: "center" },
   invisible: { opacity: 0 },
