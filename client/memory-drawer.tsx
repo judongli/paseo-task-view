@@ -612,7 +612,7 @@ export function MemoryDrawer({ open = true, theme, onClose }: DrawerProps) {
                   {lastDreamLabel}
                 </Text>
               </View>
-              <Text style={[styles.footerNote, { color: colors.foregroundMuted }]} numberOfLines={1}>MEMORY.md 会自动注入秘书上下文；随时手改、删掉即忘。</Text>
+              <Text style={[styles.footerNote, { color: colors.foregroundMuted }]}>持久化记忆（含 tasks.md 任务脉络），秘书按需读取。随时手改或删除。</Text>
             </View>
           </SafeAreaView>
         </Animated.View>

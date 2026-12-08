@@ -23,6 +23,11 @@ type CodeBlock = BlockFields & {
 
 export type MemoBlock = TextBlock | OrderedBlock | ImageBlock | CodeBlock;
 
+/** Task memory stores stable IDs as standalone comments, not visible prose. */
+export function isTaskMemoryAnchor(block: MemoBlock): boolean {
+  return block.kind === "plain" && /^ {0,3}<!--[ \t]+task:[a-zA-Z0-9_-]+[ \t]+-->[ \t]*$/.test(block.text);
+}
+
 export type InlineToken =
   | { type: "text" | "code"; text: string }
   | { type: "bold" | "italic" | "strike"; text: string; children?: InlineToken[] }

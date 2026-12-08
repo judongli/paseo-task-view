@@ -1,11 +1,33 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { applyBlockShortcut, codeBlock, imageBlock, parseInlineMarkdown, parseMemoMarkdown, plainBlock, serializeMemoMarkdown } from "../client/memo-markdown.ts";
+import { applyBlockShortcut, codeBlock, imageBlock, isTaskMemoryAnchor, parseInlineMarkdown, parseMemoMarkdown, plainBlock, serializeMemoMarkdown } from "../client/memo-markdown.ts";
 
 function parse(content) {
   let key = 0;
   return parseMemoMarkdown(content, () => ++key);
 }
+
+test("task memory anchors can be hidden in preview without changing Markdown bytes", () => {
+  const lines = [
+    "# Tasks",
+    "<!-- task:wks_example-01 -->",
+    "- Current task",
+    "<!-- ordinary comment -->",
+    "Example <!-- task:wks_inline -->",
+    "    <!-- task:wks_indented -->",
+    "```md",
+    "<!-- task:wks_example_in_code -->",
+    "```",
+    "",
+  ];
+  const content = lines.join("\r\n");
+  const blocks = parse(content);
+  assert.deepEqual(blocks.filter(isTaskMemoryAnchor).map((block) => block.text), [lines[1]]);
+  assert.equal(serializeMemoMarkdown(blocks), content);
+  assert.equal(serializeMemoMarkdown(blocks.map((block) =>
+    block.text === "Current task" ? { ...block, text: "Edited task" } : block,
+  )), content.replace("Current task", "Edited task"));
+});
 
 test("parses standalone images without changing surrounding Markdown", () => {
   const content = '## Memo\r\n\t![Diagram\\]](assets/item.png)  \r\nSee ![inline](https://example.com/photo.png)\n\n';

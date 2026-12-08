@@ -20,10 +20,6 @@ async function fixture(t) {
   return { root, dir, store: new MemoryStore({ dir }) };
 }
 
-function hasLoneSurrogate(text) {
-  return Array.from(text).some((character) => character.length === 1 && /[\uD800-\uDFFF]/u.test(character));
-}
-
 test("memory initializes the standing index once and reflects later manual Markdown edits", async (t) => {
   const { dir, store } = await fixture(t);
   const [index, summaries] = await Promise.all([store.readFile(), store.listFiles()]);
@@ -44,7 +40,6 @@ test("memory initializes the standing index once and reflects later manual Markd
   const edited = await store.readFile();
   assert.equal(edited.content, manualEdit);
   assert.notEqual(edited.revision, index.revision);
-  assert.equal(await store.getStandingIndexForPrompt(), manualEdit);
 });
 
 test("memory normalizes topic names, persists summaries, sorts by modification time and protects the index", async (t) => {
@@ -147,27 +142,16 @@ test("memory does not expose files outside the memory folder through a topic sym
   assert.equal(await readFile(outside, "utf8"), "Untouched");
 });
 
-test("the Secretary prompt injects the standing index on creation and truncates without splitting Unicode", async (t) => {
+test("the Secretary prompt stays static and reads memory on demand", async (t) => {
   const { store } = await fixture(t);
-  const prefix = "先给结论。\n";
-  const content = prefix + "a".repeat(3499 - prefix.length) + "🧭" + "不应注入的末尾";
+  const content = "# 记忆测试\n\n这条偏好仅能通过工具读取。";
+  const prompt = buildSecretarySystemPrompt();
   await store.saveFile({ content });
-  assert.match(buildSecretarySystemPrompt(), /secretary_tasks_overview/);
-  assert.match(buildSecretarySystemPrompt(), /secretary_memory_write/);
-  assert.doesNotMatch(buildSecretarySystemPrompt(""), /## 当前用户长期记忆（MEMORY\.md）/);
-
-  const customLimit = await store.getStandingIndexForPrompt(prefix.length + 2);
-  assert.ok(customLimit.startsWith(prefix));
-  assert.ok(customLimit.length <= prefix.length + 2);
-  for (const prompt of [buildSecretarySystemPrompt(content), buildSecretarySystemPrompt(await store.getStandingIndexForPrompt())]) {
-    const marker = "## 当前用户长期记忆（MEMORY.md）\n";
-    assert.ok(prompt.includes(marker));
-    const injected = prompt.split(marker)[1];
-    assert.ok(injected.startsWith(prefix));
-    assert.ok(injected.length <= 3500);
-    assert.equal(hasLoneSurrogate(injected), false);
-    assert.doesNotMatch(injected, /不应注入的末尾/);
+  for (const name of ["secretary_tasks_overview", "secretary_read_task_plan", "secretary_read_leader_messages", "secretary_memory_read", "secretary_memory_write", "MEMORY.md", "tasks.md"]) {
+    assert.ok(prompt.includes(name), name);
   }
+  assert.doesNotMatch(prompt, /当前用户长期记忆|这条偏好仅能通过工具读取/);
+  assert.equal(buildSecretarySystemPrompt(content), prompt, "a legacy caller cannot inject memory");
 
   let created;
   const paseo = {
@@ -177,8 +161,23 @@ test("the Secretary prompt injects the standing index on creation and truncates 
       create: async (request) => { created = request; return { id: "secretary" }; },
     },
   };
-  assert.equal(await ensureSecretaryAgent(paseo, store), "secretary");
-  assert.equal(created.config.systemPrompt, buildSecretarySystemPrompt(await store.getStandingIndexForPrompt()));
+  assert.equal(await ensureSecretaryAgent(paseo), "secretary");
+  assert.equal(created.config.systemPrompt, prompt);
+  assert.equal((await store.readFile()).content, content);
+});
+
+test("task sync snapshots stay hidden and cannot advance past a drawer edit", async (t) => {
+  const { dir, store } = await fixture(t);
+  const index = await store.readFile();
+  const tasks = await store.saveFile({ name: "tasks.md", content: "# Tasks" });
+  assert.equal(await store.readTaskSyncSnapshot(), null);
+  const expected = { taskRevision: tasks.revision, indexRevision: index.revision };
+  await store.saveTaskSyncSnapshot('{"version":1}', expected);
+  assert.equal(await readFile(path.join(dir, ".task-sync-snapshot.json"), "utf8"), '{"version":1}');
+  assert.deepEqual((await store.listFiles()).map(({ name }) => name), ["MEMORY.md", "tasks.md"]);
+  await store.saveFile({ name: "tasks.md", content: "# Manually updated", baseRevision: tasks.revision });
+  await assert.rejects(store.saveTaskSyncSnapshot('{"version":2}', expected), /MEMORY_CONFLICT/);
+  assert.equal(await store.readTaskSyncSnapshot(), '{"version":1}');
 });
 
 test("Secretary tools list, read, replace, append and delete real memory files", async (t) => {

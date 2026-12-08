@@ -77,6 +77,7 @@ import {
   subscribeSecretaryNav,
 } from "./secretary-nav-bridge";
 import { ConfettiBurst } from "./confetti-burst";
+import { filterLeaderMentions } from "./secretary-mentions";
 import { TaskProgressMapView } from "./task-progress-map-view";
 import { MemoWysiwygEditor, type MemoEditorHandle } from "./memo-wysiwyg-editor";
 import { MemoryDrawer } from "./memory-drawer";
@@ -578,6 +579,7 @@ function RightProgressMapPane({
   return (
     <View
       testID="secretary-map-pane"
+      {...(Platform.OS === "web" ? { dataSet: { selectedWorkspaceId: activeEntry?.workspaceId ?? "" } } : {})}
       style={[
         styles.rightPane,
         fullWidth && styles.fullWidthPane,
@@ -654,6 +656,7 @@ function RightProgressMapPane({
               <View style={styles.rosterRowTop}>
                 <Pressable
                   accessibilityRole="button"
+                  {...(Platform.OS === "web" ? { dataSet: { leaderRosterWs: entry.workspaceId } } : {})}
                   accessibilityLabel={running
                     ? `${entry.workspaceTitle}，${entry.runningWorkerCount} 个活跃 Worker，${label}`
                     : undefined}
@@ -788,6 +791,281 @@ type MergedFeedEntry =
 const secretaryPageModes = ["agenda", "feed", "map"] as const;
 type SecretaryPageIndex = 0 | 1 | 2;
 let handledAgendaFocusSeq = 0;
+
+const clampMentionIndex = (index: number, count: number) => Math.max(0, Math.min(index, count - 1));
+
+type FeedBounds = { top: number; bottom: number };
+type FeedCard = FeedBounds & { workspaceId: string };
+type FeedWebNode = {
+  scrollTop: number;
+  getBoundingClientRect: () => FeedBounds;
+  querySelectorAll: (selector: string) => ArrayLike<{
+    getAttribute: (name: string) => string | null;
+    getBoundingClientRect: () => FeedBounds;
+  }>;
+  addEventListener: (type: string, handler: (event: unknown) => void, options?: { passive: boolean }) => void;
+  removeEventListener: (type: string, handler: (event: unknown) => void) => void;
+};
+type FeedKeyboardEvent = {
+  key: string;
+  code: string;
+  altKey: boolean;
+  ctrlKey: boolean;
+  metaKey: boolean;
+  shiftKey: boolean;
+  defaultPrevented?: boolean;
+  isComposing?: boolean;
+  repeat?: boolean;
+  target?: { isContentEditable?: boolean; closest?: (selector: string) => unknown };
+  preventDefault: () => void;
+  stopPropagation: () => void;
+};
+
+const LEADER_SCROLL_DEBOUNCE_MS = 120;
+const FEED_SETTLE_MS = 180;
+
+function closestFeedCard(cards: FeedCard[], { top, bottom }: FeedBounds) {
+  const focus = top + (bottom - top) * 0.35;
+  const visible = cards.filter((card) =>
+    Math.min(card.bottom, bottom) - Math.max(card.top, top) >= Math.min(16, card.bottom - card.top),
+  );
+  const fullyVisible = visible.filter((card) => card.top >= top - 1 && card.bottom <= bottom + 1);
+  // Long Leader reports can exceed the viewport, so use visible portions if none fits.
+  const candidates = fullyVisible.length ? fullyVisible : visible;
+  const distance = (card: FeedCard) => Math.max(card.top - focus, focus - card.bottom, 0);
+  const centerDistance = (card: FeedCard) => Math.abs((card.top + card.bottom) / 2 - focus);
+  return candidates.reduce<FeedCard | undefined>((best, card) =>
+    !best || distance(card) < distance(best) ||
+    (distance(card) === distance(best) && centerDistance(card) < centerDistance(best)) ? card : best,
+  undefined);
+}
+
+function leaderShortcutDirection(event: FeedKeyboardEvent) {
+  if (event.defaultPrevented || event.isComposing || event.repeat) return 0;
+  if (event.altKey && !event.metaKey && !event.ctrlKey) {
+    if (event.code === "BracketLeft") return -1;
+    if (event.code === "BracketRight") return 1;
+  }
+  if (event.altKey && (event.metaKey || event.ctrlKey)) {
+    if (event.key === "ArrowUp") return -1;
+    if (event.key === "ArrowDown") return 1;
+  }
+  if (event.altKey || event.metaKey || event.ctrlKey || event.shiftKey ||
+      event.target?.isContentEditable || event.target?.closest?.("input,textarea,select,[role='textbox']")) return 0;
+  return event.key === "k" ? -1 : event.key === "j" ? 1 : 0;
+}
+
+function useLeaderFeedNavigation({
+  scrollRef, orderedIds, chatVisible, paged, drawerOpen, shortcutsBlocked, selectWorkspace,
+}: {
+  scrollRef: React.RefObject<ScrollView | null>;
+  orderedIds: readonly string[];
+  chatVisible: boolean;
+  paged: boolean;
+  drawerOpen: boolean;
+  shortcutsBlocked: boolean;
+  selectWorkspace: (workspaceId: string) => void;
+}) {
+  const nativeCards = useRef(new Map<string, FeedBounds>());
+  const nativeViewport = useRef({ scrollTop: 0, height: 0, columnTop: 0 });
+  const pinned = useRef(false);
+  const suppressedUntil = useRef(0);
+  const pendingSpy = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const spyBlocked = useRef(false);
+  const keyBlocked = useRef(false);
+  const activeCard = useRef<string | null>(null);
+  const [cardId, setCardId] = useState<string | null>(null);
+  const [highlightId, setHighlightId] = useState<string | null>(null);
+  const highlightOpacity = useRef(new Animated.Value(0)).current;
+  const highlightAnimation = useRef<ReturnType<typeof Animated.sequence> | null>(null);
+  spyBlocked.current = !chatVisible || drawerOpen;
+  keyBlocked.current = spyBlocked.current || shortcutsBlocked;
+
+  const cancelSpy = useCallback(() => {
+    if (pendingSpy.current !== null) clearTimeout(pendingSpy.current);
+    pendingSpy.current = null;
+  }, []);
+
+  const lockProgrammaticScroll = useCallback((animated: boolean) => {
+    cancelSpy();
+    suppressedUntil.current = Date.now() + (animated ? 500 : FEED_SETTLE_MS);
+  }, [cancelSpy]);
+
+  const scrollToEnd = useCallback((animated: boolean) => {
+    lockProgrammaticScroll(animated);
+    scrollRef.current?.scrollToEnd({ animated });
+  }, [lockProgrammaticScroll, scrollRef]);
+
+  const interruptScroll = useCallback(() => {
+    pinned.current = false;
+    suppressedUntil.current = 0;
+    activeCard.current = null;
+  }, []);
+
+  const selectFromMap = useCallback((workspaceId: string) => {
+    pinned.current = true;
+    activeCard.current = null;
+    cancelSpy();
+    selectWorkspace(workspaceId);
+  }, [cancelSpy, selectWorkspace]);
+
+  const getWebFeed = useCallback(() => Platform.OS === "web"
+    ? scrollRef.current?.getScrollableNode() as unknown as FeedWebNode | undefined : undefined, [scrollRef]);
+
+  const measureFeed = useCallback(() => {
+    const web = getWebFeed();
+    if (web?.querySelectorAll) {
+      return {
+        viewport: web.getBoundingClientRect(),
+        scrollTop: web.scrollTop,
+        cards: Array.from(web.querySelectorAll("[data-leader-card-ws]")).flatMap((node): FeedCard[] => {
+          const workspaceId = node.getAttribute("data-leader-card-ws");
+          const { top, bottom } = node.getBoundingClientRect();
+          return workspaceId && bottom > top ? [{ workspaceId, top, bottom }] : [];
+        }),
+      };
+    }
+    const { scrollTop, height, columnTop } = nativeViewport.current;
+    return {
+      viewport: { top: 0, bottom: height },
+      scrollTop,
+      cards: orderedIds.flatMap((workspaceId): FeedCard[] => {
+        const frame = nativeCards.current.get(workspaceId);
+        return frame ? [{ workspaceId, top: frame.top + columnTop - scrollTop, bottom: frame.bottom + columnTop - scrollTop }] : [];
+      }),
+    };
+  }, [getWebFeed, orderedIds]);
+
+  const selectCard = useCallback((workspaceId: string) => {
+    activeCard.current = workspaceId;
+    setCardId(workspaceId);
+    selectWorkspace(workspaceId);
+  }, [selectWorkspace]);
+
+  const onScroll = useCallback(({ nativeEvent }: NativeSyntheticEvent<NativeScrollEvent>) => {
+    nativeViewport.current.scrollTop = nativeEvent.contentOffset.y;
+    nativeViewport.current.height = nativeEvent.layoutMeasurement.height;
+    if (Date.now() < suppressedUntil.current) {
+      // Keep the lock alive through the end of smooth scrolling and wheel momentum.
+      suppressedUntil.current = Math.max(suppressedUntil.current, Date.now() + FEED_SETTLE_MS);
+      return;
+    }
+    if (pinned.current || spyBlocked.current) return;
+    cancelSpy();
+    pendingSpy.current = setTimeout(() => {
+      pendingSpy.current = null;
+      if (pinned.current || spyBlocked.current || Date.now() < suppressedUntil.current) return;
+      const { cards, viewport } = measureFeed();
+      if (viewport.bottom <= viewport.top) return;
+      const card = closestFeedCard(cards, viewport);
+      if (card) selectCard(card.workspaceId);
+    }, LEADER_SCROLL_DEBOUNCE_MS);
+  }, [cancelSpy, measureFeed, selectCard]);
+
+  useEffect(() => {
+    if (!chatVisible || drawerOpen) cancelSpy();
+  }, [cancelSpy, chatVisible, drawerOpen]);
+
+  useEffect(() => {
+    if (Platform.OS === "web") return;
+    const ids = new Set(orderedIds);
+    for (const id of nativeCards.current.keys()) if (!ids.has(id)) nativeCards.current.delete(id);
+  }, [orderedIds]);
+
+  useEffect(() => {
+    if (!chatVisible) return;
+    const web = getWebFeed();
+    if (!web?.addEventListener) return;
+    type TouchPoint = { clientX: number; clientY: number };
+    type TouchEvent = { touches?: ArrayLike<TouchPoint>; isTrusted?: boolean };
+    let touchStart: TouchPoint | undefined;
+    const onWheel = (raw: unknown) => {
+      const event = raw as { deltaY: number; deltaX: number; ctrlKey?: boolean; isTrusted?: boolean };
+      if (!spyBlocked.current && event.isTrusted !== false && !event.ctrlKey &&
+          event.deltaY && Math.abs(event.deltaY) >= Math.abs(event.deltaX)) interruptScroll();
+    };
+    const onTouchStart = (raw: unknown) => {
+      const event = raw as TouchEvent;
+      touchStart = event.isTrusted !== false && event.touches?.length === 1 ? event.touches[0] : undefined;
+    };
+    const onTouchMove = (raw: unknown) => {
+      const event = raw as TouchEvent;
+      const touch = event.touches?.length === 1 ? event.touches[0] : undefined;
+      if (spyBlocked.current || event.isTrusted === false || !touchStart || !touch) return;
+      const dx = Math.abs(touch.clientX - touchStart.clientX);
+      const dy = Math.abs(touch.clientY - touchStart.clientY);
+      if (dy > 6 && dy > dx) {
+        touchStart = undefined;
+        interruptScroll();
+      }
+    };
+    web.addEventListener("wheel", onWheel, { passive: true });
+    web.addEventListener("touchstart", onTouchStart, { passive: true });
+    web.addEventListener("touchmove", onTouchMove, { passive: true });
+    return () => {
+      web.removeEventListener("wheel", onWheel);
+      web.removeEventListener("touchstart", onTouchStart);
+      web.removeEventListener("touchmove", onTouchMove);
+    };
+  }, [chatVisible, getWebFeed, interruptScroll, paged]);
+
+  useEffect(() => {
+    if (Platform.OS !== "web" || shortcutsBlocked || !chatVisible || drawerOpen || orderedIds.length < 2) return;
+    const browser = globalThis as unknown as {
+      addEventListener?: (type: string, handler: (event: FeedKeyboardEvent) => void, capture: boolean) => void;
+      removeEventListener?: (type: string, handler: (event: FeedKeyboardEvent) => void, capture: boolean) => void;
+    };
+    const onKeyDown = (event: FeedKeyboardEvent) => {
+      if (keyBlocked.current) return;
+      const direction = leaderShortcutDirection(event);
+      if (!direction) return;
+      const { cards, viewport, scrollTop } = measureFeed();
+      if (cards.length < 2 || viewport.bottom <= viewport.top) return;
+      const current = cards.findIndex((card) => card.workspaceId === activeCard.current);
+      const visible = current < 0 ? closestFeedCard(cards, viewport) : undefined;
+      const anchor = current >= 0 ? current : visible ? cards.indexOf(visible) : -1;
+      const target = anchor >= 0 ? cards[(anchor + direction + cards.length) % cards.length]
+        : direction > 0
+          ? cards.find((card) => card.top >= viewport.bottom) ?? cards[0]
+          : [...cards].reverse().find((card) => card.bottom <= viewport.top) ?? cards[cards.length - 1];
+      event.preventDefault();
+      event.stopPropagation();
+      lockProgrammaticScroll(true);
+      selectCard(target.workspaceId);
+      scrollRef.current?.scrollTo({
+        y: Math.max(0, scrollTop + (target.top + target.bottom - viewport.top - viewport.bottom) / 2),
+        animated: true,
+      });
+      highlightAnimation.current?.stop();
+      highlightOpacity.setValue(1);
+      setHighlightId(target.workspaceId);
+      const animation = Animated.sequence([
+        Animated.delay(220),
+        Animated.timing(highlightOpacity, { toValue: 0, duration: 980, useNativeDriver: true }),
+      ]);
+      highlightAnimation.current = animation;
+      animation.start(({ finished }) => {
+        if (finished && highlightAnimation.current === animation) setHighlightId(null);
+      });
+    };
+    browser.addEventListener?.("keydown", onKeyDown, true);
+    return () => browser.removeEventListener?.("keydown", onKeyDown, true);
+  }, [chatVisible, drawerOpen, highlightOpacity, lockProgrammaticScroll, measureFeed, orderedIds.length, scrollRef, selectCard, shortcutsBlocked]);
+
+  useEffect(() => () => {
+    cancelSpy();
+    highlightAnimation.current?.stop();
+  }, [cancelSpy]);
+
+  return {
+    cardId, highlightId, highlightOpacity, onScroll, scrollToEnd, selectFromMap,
+    onScrollBeginDrag: Platform.OS === "web" ? undefined : interruptScroll,
+    setCardLayout: (workspaceId: string, y: number, height: number) => {
+      if (Platform.OS !== "web") nativeCards.current.set(workspaceId, { top: y, bottom: y + height });
+    },
+    setColumnLayout: (y: number) => { nativeViewport.current.columnTop = y; },
+  };
+}
 
 export function SecretaryScreen({ theme, navigation }: PluginScreenProps) {
   const { width: viewportWidth } = useWindowDimensions();
@@ -1232,15 +1510,6 @@ export function SecretaryScreen({ theme, navigation }: PluginScreenProps) {
     [fetchAgenda, fetchFeed, updateAgenda],
   );
 
-  // Initial load + gentle background refresh every 5s so new Leader notifications arrive live while staying on this screen
-  useEffect(() => {
-    void refreshFeed(false).then(() => {
-      setTimeout(() => {
-        feedScrollRef.current?.scrollToEnd({ animated: false });
-      }, 120);
-    });
-  }, [refreshFeed]);
-
   const runningRosterCount = useMemo(
     () => leaderRoster.filter((entry) => entry.liveState === "running").length,
     [leaderRoster],
@@ -1274,23 +1543,45 @@ export function SecretaryScreen({ theme, navigation }: PluginScreenProps) {
     [inboxItems],
   );
 
-  const activeMapEntry = useMemo(
-    () =>
-      leaderRoster.find((entry) => entry.workspaceId === focusedMapWsId) ??
-      leaderRoster.find((entry) => entry.liveState === "running" && entry.plan) ??
-      leaderRoster.find((entry) => entry.plan) ??
-      leaderRoster[0] ??
-      null,
-    [focusedMapWsId, leaderRoster],
-  );
+  const inboxMapEntry = useMemo<LeaderRosterEntry | null>(() => {
+    if (!focusedMapWsId || leaderRoster.some((entry) => entry.workspaceId === focusedMapWsId)) return null;
+    const item = inboxItems.find((entry) => entry.workspaceId === focusedMapWsId);
+    if (!item) return null;
+    const nodes = item.plan?.nodes ?? [];
+    return {
+      workspaceId: item.workspaceId,
+      workspaceTitle: item.workspaceTitle,
+      liveState: item.kind,
+      runningAgentCount: 0,
+      runningWorkerCount: 0,
+      activityLabel: null,
+      startedAt: null,
+      plan: item.plan,
+      done: nodes.filter((node) => node.status === "done").length,
+      total: nodes.length,
+      updatedAt: item.updatedAt,
+    };
+  }, [focusedMapWsId, inboxItems, leaderRoster]);
+  const activeMapEntry =
+    leaderRoster.find((entry) => entry.workspaceId === focusedMapWsId) ??
+    inboxMapEntry ??
+    leaderRoster.find((entry) => entry.liveState === "running" && entry.plan) ??
+    leaderRoster.find((entry) => entry.plan) ??
+    leaderRoster[0] ?? null;
+  const mapRoster = inboxMapEntry ? [...leaderRoster, inboxMapEntry] : leaderRoster;
   const rosterPlanIds = useMemo(
     () => new Set(leaderRoster.filter((entry) => entry.plan).map((entry) => entry.workspaceId)),
     [leaderRoster],
   );
 
   const showLeftAgenda = !useMobilePager && leftAgendaOpen;
-  const showSplitMap = !useMobilePager && !useTabletSplit && rightMapOpen && leaderRoster.length > 0 &&
+  const showSplitMap = !useMobilePager && !useTabletSplit && rightMapOpen && mapRoster.length > 0 &&
     (!showLeftAgenda || !memoDocId || screenWidth >= 1240);
+  // Scroll, shortcuts and map clicks share focusedMapWsId. A visible map also
+  // has a rendered default selection before any of those interactions.
+  const currentMentionWorkspaceId = showSplitMap || viewMode === "map"
+    ? activeMapEntry?.workspaceId ?? null
+    : focusedMapWsId;
 
   const quoteTarget = useMemo(() => {
     if (!quoteTargetWsId) return null;
@@ -1314,17 +1605,16 @@ export function SecretaryScreen({ theme, navigation }: PluginScreenProps) {
     return m ? { full: m[0], query: m[1] ?? "" } : null;
   }, [composerText]);
 
-  const filteredMentions = useMemo(() => {
-    if (!activeMentionMatch) return [];
-    const q = activeMentionMatch.query.trim().toLowerCase();
-    return mentionableLeaders.filter(
-      (l) => !q || l.workspaceTitle.toLowerCase().includes(q),
-    );
-  }, [activeMentionMatch, mentionableLeaders]);
+  const mentionQuery = activeMentionMatch?.query;
+  const filteredMentions = useMemo(
+    () => mentionQuery === undefined ? [] : filterLeaderMentions(mentionableLeaders, mentionQuery, currentMentionWorkspaceId),
+    [currentMentionWorkspaceId, mentionQuery, mentionableLeaders],
+  );
+  const mentionIndex = clampMentionIndex(mentionIdx, filteredMentions.length);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     setMentionIdx(0);
-  }, [activeMentionMatch?.query]);
+  }, [currentMentionWorkspaceId, mentionQuery]);
 
   const handlePickMention = useCallback(
     (leader: MentionableLeader) => {
@@ -1335,6 +1625,67 @@ export function SecretaryScreen({ theme, navigation }: PluginScreenProps) {
     },
     [focusComposer],
   );
+
+  const mergedFeed = useMemo<MergedFeedEntry[]>(() => {
+    const entries: MergedFeedEntry[] = [];
+    for (const item of inboxItems) {
+      if (!item.unread && !showProcessed) continue;
+      entries.push({
+        type: "leader",
+        key: `leader:${item.workspaceId}`,
+        sortTime: item.updatedAt ?? "1970-01-01T00:00:00.000Z",
+        item,
+      });
+    }
+    for (const msg of secretaryMessages) {
+      entries.push({
+        type: "secretary",
+        key: `sec:${msg.id}`,
+        sortTime: msg.timestamp ?? "1970-01-01T00:00:00.001Z",
+        message: msg,
+      });
+    }
+    if (showProcessed) {
+      for (const rcpt of receipts) {
+        entries.push({
+          type: "receipt",
+          key: `rcpt:${rcpt.id}`,
+          sortTime: rcpt.createdAt,
+          receipt: rcpt,
+        });
+      }
+    }
+    entries.sort((a, b) => a.sortTime.localeCompare(b.sortTime));
+    return entries;
+  }, [inboxItems, receipts, secretaryMessages, showProcessed]);
+
+  const leaderCardIds = useMemo(() => mergedFeed.flatMap((entry) =>
+    entry.type === "leader" ? [entry.item.workspaceId] : []), [mergedFeed]);
+  const {
+    cardId: focusedFeedCardId, highlightId: highlightedLeaderId, highlightOpacity,
+    onScroll: handleFeedScroll, onScrollBeginDrag: handleFeedScrollBeginDrag, scrollToEnd: scrollFeedToEnd,
+    selectFromMap: selectMapLeader, setCardLayout, setColumnLayout,
+  } = useLeaderFeedNavigation({
+    scrollRef: feedScrollRef,
+    orderedIds: leaderCardIds,
+    chatVisible: viewMode === "feed",
+    paged: useMobilePager,
+    drawerOpen: memoryOpen,
+    shortcutsBlocked: Boolean(openComposerPopover || jevEditorOpen || lightbox || (activeMentionMatch && filteredMentions.length)),
+    selectWorkspace: setFocusedMapWsId,
+  });
+
+  useEffect(() => {
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    void refreshFeed(false).then(() => {
+      if (!cancelled) timer = setTimeout(() => scrollFeedToEnd(false), 120);
+    });
+    return () => {
+      cancelled = true;
+      if (timer !== undefined) clearTimeout(timer);
+    };
+  }, [refreshFeed, scrollFeedToEnd]);
 
   // Support Cmd+V / Ctrl+V image pasting anywhere on the Secretary screen (capture phase on window)
   useEffect(() => {
@@ -1523,39 +1874,6 @@ export function SecretaryScreen({ theme, navigation }: PluginScreenProps) {
     return sorted[0] ?? null;
   }, [inboxItems]);
 
-  const mergedFeed = useMemo<MergedFeedEntry[]>(() => {
-    const entries: MergedFeedEntry[] = [];
-    for (const item of inboxItems) {
-      if (!item.unread && !showProcessed) continue;
-      entries.push({
-        type: "leader",
-        key: `leader:${item.workspaceId}`,
-        sortTime: item.updatedAt ?? "1970-01-01T00:00:00.000Z",
-        item,
-      });
-    }
-    for (const msg of secretaryMessages) {
-      entries.push({
-        type: "secretary",
-        key: `sec:${msg.id}`,
-        sortTime: msg.timestamp ?? "1970-01-01T00:00:00.001Z",
-        message: msg,
-      });
-    }
-    if (showProcessed) {
-      for (const rcpt of receipts) {
-        entries.push({
-          type: "receipt",
-          key: `rcpt:${rcpt.id}`,
-          sortTime: rcpt.createdAt,
-          receipt: rcpt,
-        });
-      }
-    }
-    entries.sort((a, b) => a.sortTime.localeCompare(b.sortTime));
-    return entries;
-  }, [inboxItems, receipts, secretaryMessages, showProcessed]);
-
   const handleToggleRead = useCallback(
     async (item: SecretaryInboxItem) => {
       const nextRead = item.unread;
@@ -1622,14 +1940,14 @@ export function SecretaryScreen({ theme, navigation }: PluginScreenProps) {
         await sendMessageRpc({ message: text, forceSecretary: true });
         showToast("已改发给 ✦ 秘书");
         await refreshFeed(true);
-        setTimeout(() => feedScrollRef.current?.scrollToEnd({ animated: true }), 80);
+        setTimeout(() => scrollFeedToEnd(true), 80);
       } catch (e) {
         showToast(e instanceof Error ? e.message : String(e));
       } finally {
         setSending(false);
       }
     },
-    [refreshFeed, sendMessageRpc, sending, showToast],
+    [refreshFeed, scrollFeedToEnd, sendMessageRpc, sending, showToast],
   );
 
   const handleRedirectToLeader = useCallback(
@@ -1648,14 +1966,14 @@ export function SecretaryScreen({ theme, navigation }: PluginScreenProps) {
         setExpandedReadWsIds((prev) => prev.filter((id) => id !== target.workspaceId));
         showToast(`已改发给「${target.workspaceTitle}」Leader`);
         await refreshFeed(true);
-        setTimeout(() => feedScrollRef.current?.scrollToEnd({ animated: true }), 80);
+        setTimeout(() => scrollFeedToEnd(true), 80);
       } catch (e) {
         showToast(e instanceof Error ? e.message : String(e));
       } finally {
         setSending(false);
       }
     },
-    [refreshFeed, sendMessageRpc, sending, showToast],
+    [refreshFeed, scrollFeedToEnd, sendMessageRpc, sending, showToast],
   );
 
   const handleSend = useCallback(async () => {
@@ -1703,15 +2021,13 @@ export function SecretaryScreen({ theme, navigation }: PluginScreenProps) {
       }
 
       await refreshFeed(true);
-      setTimeout(() => {
-        feedScrollRef.current?.scrollToEnd({ animated: true });
-      }, 80);
+      setTimeout(() => scrollFeedToEnd(true), 80);
     } catch (e) {
       showToast(e instanceof Error ? e.message : String(e));
     } finally {
       setSending(false);
     }
-  }, [composerText, pastedImages, quoteTarget, refreshFeed, sendMessageRpc, sending, showToast]);
+  }, [composerText, pastedImages, quoteTarget, refreshFeed, scrollFeedToEnd, sendMessageRpc, sending, showToast]);
 
   const handleSelectSecretaryModel = useCallback(
     async (selection: {
@@ -2665,10 +2981,10 @@ export function SecretaryScreen({ theme, navigation }: PluginScreenProps) {
 
   const mapPanel = (
     <RightProgressMapPane
-      leaderRoster={leaderRoster}
+      leaderRoster={mapRoster}
       activeEntry={activeMapEntry}
       runningLeaderCount={runningRosterCount}
-      onSelectWsId={setFocusedMapWsId}
+      onSelectWsId={selectMapLeader}
       onOpenWorkspace={openWorkspaceById}
       onReviewed={() => void refreshFeed(true)}
       onClose={useMobilePager ? undefined : useTabletSplit ? () => setTabletView("feed") : () => setRightMapOpen(false)}
@@ -2737,7 +3053,7 @@ export function SecretaryScreen({ theme, navigation }: PluginScreenProps) {
       onPress={() => {
         if (useMobilePager && mobilePageIndex !== 1) scrollToMobilePage(1);
         if (useTabletSplit && viewMode === "map") setTabletView("feed");
-        feedScrollRef.current?.scrollToEnd({ animated: true });
+        scrollFeedToEnd(true);
       }}
       style={({ pressed }) => [
         styles.flatToggleBtn,
@@ -2748,6 +3064,20 @@ export function SecretaryScreen({ theme, navigation }: PluginScreenProps) {
         未处理 {unreadCount}
       </Text>
     </Pressable>
+  ) : null;
+  const currentLeaderCardIndex = focusedFeedCardId ? leaderCardIds.indexOf(focusedFeedCardId) : -1;
+  const showLeaderShortcutHint = Platform.OS === "web" && !useMobilePager && !useTabletSplit && leaderCardIds.length > 1;
+  const leaderCardData = (workspaceId: string) => Platform.OS === "web" ? {
+    dataSet: {
+      leaderCardWs: workspaceId,
+      leaderCardHighlighted: highlightedLeaderId === workspaceId ? "true" : "false",
+    },
+  } : {};
+  const leaderCardHighlight = (workspaceId: string) => highlightedLeaderId === workspaceId ? (
+    <Animated.View
+      pointerEvents="none"
+      style={[styles.leaderCardHighlight, { borderColor: theme.colors.accent, opacity: highlightOpacity }]}
+    />
   ) : null;
 
   return (
@@ -2802,8 +3132,18 @@ export function SecretaryScreen({ theme, navigation }: PluginScreenProps) {
               </View>
 
               <View style={styles.centerMiniRight}>
+                {showLeaderShortcutHint ? (
+                  <Text
+                    testID="secretary-leader-shortcut-hint"
+                    accessibilityLabel="上一条或下一条 Leader 消息：Command 或 Control 加 Option 和上、下方向键"
+                    numberOfLines={1}
+                    style={[styles.leaderShortcutHint, { color: theme.colors.foregroundMuted }]}
+                  >
+                    {currentLeaderCardIndex >= 0 ? `${currentLeaderCardIndex + 1}/${leaderCardIds.length} · ` : ""}⌘⌥↑ ↓
+                  </Text>
+                ) : null}
                 {unreadButton}
-                {useTabletSplit || (!rightMapOpen && leaderRoster.length > 0) ? (
+                {useTabletSplit || (!rightMapOpen && mapRoster.length > 0) ? (
                   <Pressable
                     onPress={() => {
                       if (useTabletSplit) setTabletView("map");
@@ -2826,6 +3166,10 @@ export function SecretaryScreen({ theme, navigation }: PluginScreenProps) {
 
           <ScrollView
             ref={feedScrollRef}
+            testID="secretary-chat-scroll"
+            onScroll={handleFeedScroll}
+            onScrollBeginDrag={handleFeedScrollBeginDrag}
+            scrollEventThrottle={16}
             style={[
               styles.fullScroll,
               {
@@ -2840,7 +3184,7 @@ export function SecretaryScreen({ theme, navigation }: PluginScreenProps) {
             contentContainerStyle={styles.scrollContentCenter}
             keyboardShouldPersistTaps="handled"
           >
-            <View style={styles.centeredColumn}>
+            <View style={styles.centeredColumn} onLayout={({ nativeEvent }) => setColumnLayout(nativeEvent.layout.y)}>
               {loadingFeed && mergedFeed.length === 0 ? (
                 <View style={styles.emptyCenter}>
                   <ActivityIndicator color={theme.colors.accent} />
@@ -3005,6 +3349,8 @@ export function SecretaryScreen({ theme, navigation }: PluginScreenProps) {
                     return (
                       <View
                         key={entry.key}
+                        {...leaderCardData(item.workspaceId)}
+                        onLayout={({ nativeEvent: { layout } }) => setCardLayout(item.workspaceId, layout.y, layout.height)}
                         style={[
                           styles.collapsedReadRow,
                           {
@@ -3066,6 +3412,7 @@ export function SecretaryScreen({ theme, navigation }: PluginScreenProps) {
                             </Text>
                           </Pressable>
                         </View>
+                        {leaderCardHighlight(item.workspaceId)}
                       </View>
                     );
                   }
@@ -3073,6 +3420,8 @@ export function SecretaryScreen({ theme, navigation }: PluginScreenProps) {
                   return (
                     <View
                       key={entry.key}
+                      {...leaderCardData(item.workspaceId)}
+                      onLayout={({ nativeEvent: { layout } }) => setCardLayout(item.workspaceId, layout.y, layout.height)}
                       style={[
                         styles.feedMessageBlock,
                         !item.unread ? styles.feedMessageRead : null,
@@ -3215,10 +3564,10 @@ export function SecretaryScreen({ theme, navigation }: PluginScreenProps) {
                       </View>
 
                       <View style={styles.bubbleFooter}>
-                        {rosterPlanIds.has(item.workspaceId) ? (
+                        {item.plan || rosterPlanIds.has(item.workspaceId) ? (
                           <Pressable
                             onPress={() => {
-                              setFocusedMapWsId(item.workspaceId);
+                              selectMapLeader(item.workspaceId);
                               if (useMobilePager) scrollToMobilePage(2);
                               else if (useTabletSplit) setTabletView("map");
                               else setRightMapOpen(true);
@@ -3293,6 +3642,7 @@ export function SecretaryScreen({ theme, navigation }: PluginScreenProps) {
                           </Text>
                         </Pressable>
                       </View>
+                      {leaderCardHighlight(item.workspaceId)}
                     </View>
                   );
                 })
@@ -3906,10 +4256,13 @@ export function SecretaryScreen({ theme, navigation }: PluginScreenProps) {
                         </Text>
                         <ScrollView style={styles.mentionScroll} nestedScrollEnabled>
                           {filteredMentions.map((leader, idx) => {
-                            const isActive = idx === Math.min(mentionIdx, filteredMentions.length - 1);
+                            const isActive = idx === mentionIndex;
                             return (
                               <Pressable
                                 key={leader.workspaceId}
+                                testID={`secretary-mention-option-${leader.workspaceId}`}
+                                accessibilityRole="button"
+                                accessibilityState={{ selected: isActive }}
                                 onPress={() => handlePickMention(leader)}
                                 style={({ pressed }) => [
                                   styles.popoverRow,
@@ -3938,6 +4291,11 @@ export function SecretaryScreen({ theme, navigation }: PluginScreenProps) {
                                 >
                                   @{leader.workspaceTitle}
                                 </Text>
+                                {idx === 0 && leader.workspaceId === currentMentionWorkspaceId ? (
+                                  <Text style={[styles.popoverRowSub, { color: theme.colors.foregroundMuted }]}>
+                                    当前
+                                  </Text>
+                                ) : null}
                                 {leader.running ? (
                                   <Text style={[styles.popoverRowSub, { color: "#2563eb" }]}>
                                     运行中
@@ -4086,25 +4444,23 @@ export function SecretaryScreen({ theme, navigation }: PluginScreenProps) {
                             if (ne.key === "ArrowDown") {
                               (e as unknown as { preventDefault?: () => void }).preventDefault?.();
                               ne.preventDefault?.();
-                              setMentionIdx((i) => (i + 1) % filteredMentions.length);
+                              setMentionIdx((index) =>
+                                (clampMentionIndex(index, filteredMentions.length) + 1) % filteredMentions.length,
+                              );
                               return;
                             }
                             if (ne.key === "ArrowUp") {
                               (e as unknown as { preventDefault?: () => void }).preventDefault?.();
                               ne.preventDefault?.();
-                              setMentionIdx(
-                                (i) =>
-                                  (i - 1 + filteredMentions.length) % filteredMentions.length,
+                              setMentionIdx((index) =>
+                                (clampMentionIndex(index, filteredMentions.length) - 1 + filteredMentions.length) % filteredMentions.length,
                               );
                               return;
                             }
                             if ((ne.key === "Enter" || ne.key === "Tab") && !ne.isComposing) {
                               (e as unknown as { preventDefault?: () => void }).preventDefault?.();
                               ne.preventDefault?.();
-                              const picked =
-                                filteredMentions[
-                                  Math.min(mentionIdx, filteredMentions.length - 1)
-                                ];
+                              const picked = filteredMentions[mentionIndex];
                               if (picked) handlePickMention(picked);
                               return;
                             }
@@ -4522,6 +4878,11 @@ const styles = StyleSheet.create({
   },
   feedMessageRead: {
     opacity: 0.85,
+  },
+  leaderCardHighlight: {
+    ...StyleSheet.absoluteFillObject,
+    borderRadius: 10,
+    borderWidth: 1.5,
   },
   messageCard: {
     borderRadius: 12,
@@ -5778,6 +6139,10 @@ const styles = StyleSheet.create({
     alignItems: "center",
     gap: 2,
     flexShrink: 0,
+  },
+  leaderShortcutHint: {
+    fontSize: 11,
+    paddingHorizontal: 6,
   },
   rosterIndicator: {
     width: ORBIT_SIZE,

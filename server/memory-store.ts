@@ -13,11 +13,13 @@ import {
 
 export { MAX_MEMORY_FILE_BYTES };
 export const MEMORY_INDEX_NAME = "MEMORY.md";
-export const STANDING_MEMORY_PROMPT_CHARS = 3500;
+export const TASK_MEMORY_NAME = "tasks.md";
+const TASK_MEMORY_INDEX_LINK = "- [tasks.md](tasks.md) — 近期推进中的需求与已完成任务成果脉络";
+const DEFAULT_TASK_MEMORY = "# 任务与需求脉络（tasks.md）\n\n## 近期完成与主线记录\n";
 export const DEFAULT_MEMORY_INDEX = [
   "# ✦ 秘书记忆（个人画像与长期习惯）",
   "",
-  "> 本文件会自动注入秘书上下文；你随时可以直接编辑，删掉即忘。",
+  "> 持久化秘书记忆。秘书按需读取本索引和 tasks.md 等主题文件，你可以随时手动修改或删除内容。",
   "",
   "## 沟通与汇报风格",
   "",
@@ -31,11 +33,15 @@ export const DEFAULT_MEMORY_INDEX = [
   "",
   "## 主题记忆索引",
   "",
+  TASK_MEMORY_INDEX_LINK,
+  "",
 ].join("\n");
 
 const DREAM_CHECKPOINT_NAME = ".dream-checkpoint";
 const DREAM_SCHEDULE_NAME = ".dream-schedule.json";
+const TASK_SYNC_SNAPSHOT_NAME = ".task-sync-snapshot.json";
 const MAX_DREAM_CHECKPOINT_BYTES = 4096;
+const MAX_TASK_SYNC_SNAPSHOT_BYTES = 16 * 1024 * 1024;
 const DEFAULT_DREAM_SCHEDULE: Readonly<SecretaryMemoryDreamSchedule> = {
   enabled: true,
   hour: 3,
@@ -47,7 +53,7 @@ const DEFAULT_DREAM_SCHEDULE: Readonly<SecretaryMemoryDreamSchedule> = {
 };
 const writeQueues = new Map<string, Promise<unknown>>();
 
-function dreamScheduleDate(date: Date): string {
+function localDate(date: Date): string {
   return [
     String(date.getFullYear()).padStart(4, "0"),
     String(date.getMonth() + 1).padStart(2, "0"),
@@ -58,7 +64,7 @@ function dreamScheduleDate(date: Date): string {
 export function isDreamScheduleDue(schedule: SecretaryMemoryDreamSchedule, now: Date): boolean {
   const minutes = now.getHours() * 60 + now.getMinutes();
   return schedule.enabled && minutes >= schedule.hour * 60 + schedule.minute &&
-    schedule.lastAutoRunDate !== dreamScheduleDate(now);
+    schedule.lastAutoRunDate !== localDate(now);
 }
 
 function hasCode(error: unknown, code: string): boolean {
@@ -117,6 +123,96 @@ function withTitle(content: string, title?: string): string {
   if (index === undefined) return "# " + cleanTitle + "\n" + (content ? "\n" + content : "");
   lines[index] = "# " + cleanTitle;
   return lines.join(content.includes("\r\n") ? "\r\n" : "\n");
+}
+
+type TaskOutcome = {
+  workspaceId: string;
+  title: string;
+  project?: string | null;
+  branch?: string | null;
+  goalTitle?: string | null;
+  summary?: string | null;
+  completedAt?: string | null;
+};
+
+function compactOutcomeText(value: string | null | undefined, max: number): string {
+  const text = (value ?? "").replace(/[\s\u0000-\u001f\u007f]+/g, " ").trim();
+  return text.length > max ? truncate(text, max - 1) + "…" : text;
+}
+
+function markdownText(text: string): string {
+  return text.replace(/[\\`*_\[\]<>]/g, "\\$&");
+}
+
+function inlineCode(text: string): string {
+  const delimiter = "`".repeat(Math.max(0, ...(text.match(/`+/g) ?? []).map((run) => run.length)) + 1);
+  const padding = delimiter.length > 1 ? " " : "";
+  return delimiter + padding + text + padding + delimiter;
+}
+
+function outcomeBlock(entry: TaskOutcome): { anchor: string; lines: string[] } {
+  // Paseo workspace IDs are opaque tokens, never Markdown or multi-line comments.
+  if (!/^[a-zA-Z0-9_-]{1,256}$/.test(entry.workspaceId)) {
+    throw new Error("MEMORY_INVALID_TASK: 无法记录无效的任务工作区 ID。");
+  }
+  const anchor = `<!-- task:${entry.workspaceId} -->`;
+  const timestamp = entry.completedAt ? new Date(entry.completedAt) : new Date();
+  const date = !Number.isFinite(timestamp.valueOf()) ? localDate(new Date())
+    : entry.completedAt && /^\d{4}-\d{2}-\d{2}$/.test(entry.completedAt) ? entry.completedAt
+      : localDate(timestamp);
+  const title = markdownText(compactOutcomeText(entry.title, 160)) || entry.workspaceId;
+  const project = markdownText(compactOutcomeText(entry.project, 100));
+  const branch = compactOutcomeText(entry.branch, 140);
+  const details = [project, branch ? inlineCode(branch) : ""].filter(Boolean).join(" · ");
+  const lines = [`- **${date} · ${title}**${details ? `（${details}）` : ""}`];
+  const goal = markdownText(compactOutcomeText(entry.goalTitle, 180));
+  const summary = markdownText(compactOutcomeText(entry.summary, 600));
+  if (goal) lines.push(`  - 目标：${goal}`);
+  if (summary) lines.push(`  - 结论：${summary}`);
+  return { anchor, lines };
+}
+
+function appendMarkdownBlock(content: string, block: string[], newline: string): string {
+  const separator = !content || /\r?\n\r?\n$/.test(content) ? "" : /\r?\n$/.test(content) ? newline : newline.repeat(2);
+  return content + separator + block.join(newline) + newline;
+}
+
+function updateOutcome(content: string, block: ReturnType<typeof outcomeBlock>): string {
+  const newline = content.includes("\r\n") ? "\r\n" : "\n";
+  const lines = content.split(/\r?\n/);
+  const anchorIndex = proseLines(lines).find((index) => lines[index].trim() === block.anchor);
+  if (anchorIndex === undefined) return appendMarkdownBlock(content, [block.anchor, ...block.lines], newline);
+
+  const start = anchorIndex + 1;
+  let end = start;
+  if (/^ {0,3}- \*\*/.test(lines[end] ?? "")) {
+    end++;
+    // Only replace generated fields directly attached to this task. Hand-written
+    // notes, adjacent headings, and other anchored tasks remain untouched.
+    while (/^ {2,4}- (?:目标|结论)：/.test(lines[end] ?? "")) end++;
+  }
+  lines.splice(start, end - start, ...block.lines);
+  return lines.join(newline);
+}
+
+export function indexTaskMemory(content: string): string {
+  const newline = content.includes("\r\n") ? "\r\n" : "\n";
+  const lines = content.split(/\r?\n/);
+  const indexes = proseLines(lines);
+  const heading = indexes.find((index) => /^ {0,3}##[ \t]+主题记忆索引(?:[ \t]+#+)?[ \t]*$/.test(lines[index]));
+  if (heading === undefined) return appendMarkdownBlock(content, ["## 主题记忆索引", "", TASK_MEMORY_INDEX_LINK], newline);
+  const nextHeading = indexes.find((index) => index > heading && /^ {0,3}#{1,2}[ \t]+/.test(lines[index])) ?? lines.length;
+  if (indexes.some((index) => index > heading && index < nextHeading &&
+    /^ {0,3}[-+*][ \t]+\[[^\]]+\]\(<?(?:\.\/)?tasks\.md>?(?:\s|\))/.test(lines[index]))) return content;
+
+  let insertion = heading + 1;
+  while (insertion < nextHeading && !lines[insertion].trim()) insertion++;
+  lines.splice(insertion, 0,
+    ...(insertion === heading + 1 ? [""] : []),
+    TASK_MEMORY_INDEX_LINK,
+    ...(!/^ {0,3}[-+*][ \t]+/.test(lines[insertion] ?? "") ? [""] : []),
+  );
+  return lines.join(newline);
 }
 
 function describe(name: string, bytes: Buffer, updatedAt: string): SecretaryMemoryFile {
@@ -322,6 +418,41 @@ export class MemoryStore {
     return this.edit(input);
   }
 
+  recordTaskOutcome(entry: TaskOutcome): Promise<SecretaryMemoryFile> {
+    return this.enqueue(async () => {
+      const block = outcomeBlock(entry);
+      // Merge rather than replace if a direct file edit races this background write.
+      for (let attempt = 0; ; attempt++) {
+        try {
+          const index = await this.ensureIndex();
+          const tasks = await this.readDocument(TASK_MEMORY_NAME);
+          const nextTasks = updateOutcome(tasks?.content || DEFAULT_TASK_MEMORY, block);
+          const nextIndex = indexTaskMemory(index.content);
+          if ([nextTasks, nextIndex].some((content) => Buffer.byteLength(content) > MAX_MEMORY_FILE_BYTES)) {
+            throw new Error("MEMORY_FILE_TOO_LARGE: 文件不能超过 " + MAX_MEMORY_FILE_BYTES + " 字节。");
+          }
+          for (const [name, previous, content] of [
+            [TASK_MEMORY_NAME, tasks, nextTasks],
+            [MEMORY_INDEX_NAME, index, nextIndex],
+          ] as const) {
+            if (previous?.content === content) continue;
+            await this.atomicWrite(name, content, {
+              createOnly: !previous,
+              beforeRename: async () => {
+                if ((await this.readDocument(name))?.revision !== previous?.revision) throw new MemoryConflictError();
+              },
+            });
+          }
+          const saved = await this.readDocument(TASK_MEMORY_NAME);
+          if (!saved) throw new MemoryConflictError();
+          return saved;
+        } catch (error) {
+          if (!(error instanceof MemoryConflictError) || attempt >= 2) throw error;
+        }
+      }
+    });
+  }
+
   deleteFile(name: string): Promise<{ deleted: boolean }> {
     return this.enqueue(async () => {
       const normalized = normalizeMemoryFileName(name);
@@ -343,11 +474,6 @@ export class MemoryStore {
     });
   }
 
-  async getStandingIndexForPrompt(maxChars = STANDING_MEMORY_PROMPT_CHARS): Promise<string> {
-    const index = await this.ensureIndex();
-    return truncate(index.content, Math.max(0, Math.trunc(maxChars)));
-  }
-
   async readDreamCheckpoint(): Promise<string | null> {
     await this.ensureDirectory();
     const checkpoint = await this.readRaw(DREAM_CHECKPOINT_NAME, MAX_DREAM_CHECKPOINT_BYTES);
@@ -361,6 +487,32 @@ export class MemoryStore {
       }
       await this.ensureDirectory();
       await this.atomicWrite(DREAM_CHECKPOINT_NAME, checkpoint);
+    });
+  }
+
+  async readTaskSyncSnapshot(): Promise<string | null> {
+    await this.ensureDirectory();
+    const snapshot = await this.readRaw(TASK_SYNC_SNAPSHOT_NAME, MAX_TASK_SYNC_SNAPSHOT_BYTES);
+    return snapshot?.bytes.toString("utf8") ?? null;
+  }
+
+  saveTaskSyncSnapshot(snapshot: string, expected?: { taskRevision: string; indexRevision: string }): Promise<void> {
+    return this.enqueue(async () => {
+      if (Buffer.byteLength(snapshot) > MAX_TASK_SYNC_SNAPSHOT_BYTES) {
+        throw new Error("MEMORY_FILE_TOO_LARGE: 任务同步快照超出允许大小。");
+      }
+      await this.ensureDirectory();
+      await this.atomicWrite(TASK_SYNC_SNAPSHOT_NAME, snapshot, {
+        beforeRename: expected && (async () => {
+          const [tasks, index] = await Promise.all([
+            this.readDocument(TASK_MEMORY_NAME),
+            this.readDocument(MEMORY_INDEX_NAME),
+          ]);
+          if (tasks?.revision !== expected.taskRevision || index?.revision !== expected.indexRevision) {
+            throw new MemoryConflictError();
+          }
+        }),
+      });
     });
   }
 
@@ -406,7 +558,7 @@ export class MemoryStore {
     return this.enqueue(async () => {
       const current = await this.getDreamSchedule();
       if (!isDreamScheduleDue(current, now)) return false;
-      await this.writeDreamSchedule({ ...current, lastAutoRunDate: dreamScheduleDate(now) });
+      await this.writeDreamSchedule({ ...current, lastAutoRunDate: localDate(now) });
       return true;
     });
   }

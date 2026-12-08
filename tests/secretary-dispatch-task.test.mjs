@@ -116,7 +116,10 @@ test("branch and base are forwarded to a top-level worktree and a blank prompt d
 async function assertRegisteredHooks() {
   const assert = (await import("node:assert/strict")).default;
   const { default: contribute } = await import("./index.server.ts");
-  const { SECRETARY_SAVED_PROMPT_LABEL, SECRETARY_DISPATCH_GUIDANCE } = await import("./server/secretary-agent.ts");
+  const {
+    SECRETARY_SAVED_PROMPT_LABEL, SECRETARY_SAVED_PROMPT_VERSION,
+    SECRETARY_DISPATCH_GUIDANCE, SECRETARY_TASK_CONTEXT_GUIDANCE,
+  } = await import("./server/secretary-agent.ts");
   const { selectSecretaryLeaders } = await import("./server/secretary-directory.ts");
   const { SECRETARY_ROLE_LABEL, SECRETARY_ROLE_VALUE } = await import("./shared/secretary-contracts.ts");
   const hookHandlers = new Map();
@@ -184,6 +187,14 @@ async function assertRegisteredHooks() {
       assert.ok(SECRETARY_DISPATCH_GUIDANCE && secretary.appendSystemPrompt.some((prompt) =>
         prompt.includes(SECRETARY_DISPATCH_GUIDANCE)),
       `an existing saved secretary receives dispatch guidance on ${reason} hook replay`);
+      for (const version of ["true", "2", SECRETARY_SAVED_PROMPT_VERSION]) {
+        const launch = await open({ request: {
+          ...savedSecretary, reason, labels: { ...savedSecretary.labels, [SECRETARY_SAVED_PROMPT_LABEL]: version },
+        } }, { paseo, signal });
+        assert.ok(launch.tools.some(({ name }) => name === "secretary_read_task_plan"));
+        assert.ok(SECRETARY_TASK_CONTEXT_GUIDANCE);
+        assert.equal(launch.appendSystemPrompt.includes(SECRETARY_TASK_CONTEXT_GUIDANCE), version !== SECRETARY_SAVED_PROMPT_VERSION);
+      }
     }
     const dispatch = secretary.tools.find(({ name }) => name === "secretary_dispatch_task");
     const initialPrompt = "Review the project documentation.";

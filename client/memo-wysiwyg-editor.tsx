@@ -9,6 +9,7 @@ import {
   codeBlock,
   imageBlock,
   isChecked,
+  isTaskMemoryAnchor,
   normalizeMemoTask,
   parseInlineMarkdown,
   parseMemoMarkdown,
@@ -260,6 +261,8 @@ const MemoEditor = forwardRef<MemoEditorHandle, MemoEditorProps>(function MemoEd
   const sequence = useRef(0);
   const nextKey = useCallback(() => ++sequence.current, []);
   const memoryMode = !memo;
+  const hideTaskAnchors = memoryMode && doc.id === "tasks.md";
+  const isHiddenBlock = useCallback((block: MemoBlock) => hideTaskAnchors && isTaskMemoryAnchor(block), [hideTaskAnchors]);
   const parseDocument = useCallback((value: string) => {
     const parsed = parseMemoMarkdown(value, nextKey);
     return memoryMode ? parsed.map(asTextBlock) : parsed;
@@ -433,13 +436,13 @@ const MemoEditor = forwardRef<MemoEditorHandle, MemoEditorProps>(function MemoEd
 
   useLayoutEffect(() => {
     if (!autoFocus || disabled || requestedInitialFocus.current) return;
-    const first = currentBlocks.current[0];
+    const first = currentBlocks.current.find((block) => !isHiddenBlock(block));
     if (!first) return;
     requestedInitialFocus.current = true;
     focusRequest.current = { key: first.key };
     activate(first.key);
     setEditing(first.key);
-  }, [activate, autoFocus, disabled, setEditing]);
+  }, [activate, autoFocus, disabled, isHiddenBlock, setEditing]);
 
   useLayoutEffect(() => {
     const request = focusRequest.current;
@@ -558,7 +561,7 @@ const MemoEditor = forwardRef<MemoEditorHandle, MemoEditorProps>(function MemoEd
     const selection = blockSelection(key);
     if (index < 0) return false;
     const block = blocks[index];
-    if (block.kind === "image") return false;
+    if (block.kind === "image" || isHiddenBlock(block)) return false;
     if (block.kind !== "divider" && (selection?.start !== 0 || selection?.end !== 0)) return false;
     if (blocks.length === 1) {
       if (block.text || block.kind === "plain") return false;
@@ -568,6 +571,8 @@ const MemoEditor = forwardRef<MemoEditorHandle, MemoEditorProps>(function MemoEd
     }
 
     const previous = blocks[index - 1];
+    // Backspace may join lines, but must never rewrite invisible metadata.
+    if (previous && isHiddenBlock(previous)) return false;
     if (block.text) {
       if (block.kind !== "plain" || !previous || previous.kind === "image" || previous.kind === "code" || previous.kind === "literal" || previous.kind === "divider") return false;
       const next = removeAt(blocks, index);
@@ -575,7 +580,8 @@ const MemoEditor = forwardRef<MemoEditorHandle, MemoEditorProps>(function MemoEd
       requestFocus(previous.key, previous.text.length);
       changeBlocks(next);
     } else {
-      const focus = previous ?? blocks[index + 1];
+      const focus = previous ?? blocks.slice(index + 1).find((candidate) => !isHiddenBlock(candidate));
+      if (!focus) return false;
       requestFocus(focus.key, previous ? blockText(focus).length : 0);
       changeBlocks(removeAt(blocks, index));
     }
@@ -586,7 +592,9 @@ const MemoEditor = forwardRef<MemoEditorHandle, MemoEditorProps>(function MemoEd
     const blocks = currentBlocks.current;
     const index = blocks.findIndex((block) => block.key === key);
     const current = blocks[index];
-    const target = blocks[index + direction];
+    let targetIndex = index + direction;
+    while (blocks[targetIndex] && isHiddenBlock(blocks[targetIndex])) targetIndex += direction;
+    const target = blocks[targetIndex];
     const selection = blockSelection(key);
     if (!current || !target || !selection || selection.start !== selection.end) return false;
     const text = blockText(current);
@@ -612,7 +620,7 @@ const MemoEditor = forwardRef<MemoEditorHandle, MemoEditorProps>(function MemoEd
 
   function chooseFormat(format: Format) {
     const blocks = currentBlocks.current;
-    const index = blocks.findIndex((block) => block.key === activeBlock.current);
+    const index = blocks.findIndex((block) => block.key === activeBlock.current && !isHiddenBlock(block));
     const block = blocks[index];
     const text = block && block.kind !== "image" ? block.text : "";
     const key = block && block.kind !== "image" ? block.key : nextKey();
@@ -900,7 +908,7 @@ const MemoEditor = forwardRef<MemoEditorHandle, MemoEditorProps>(function MemoEd
         />
       ) : (
         <ScrollView style={styles.body} contentContainerStyle={styles.document} keyboardShouldPersistTaps="handled">
-          {blocks.map((block) => block.kind === "image" ? memo && (
+          {blocks.map((block) => isHiddenBlock(block) ? null : block.kind === "image" ? memo && (
             <MemoImage
               key={block.key}
               block={block}

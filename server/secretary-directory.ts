@@ -18,16 +18,22 @@ async function listAllEntries<Entry>(
   do {
     const page = await loadPage(cursor);
     for (const entry of page.entries) entries.set(getId(entry), entry);
-    const next = page.pageInfo?.hasMore ? page.pageInfo.nextCursor : null;
-    cursor = next && !seen.has(next) ? next : undefined;
-    if (cursor) seen.add(cursor);
+    if (!page.pageInfo?.hasMore) break;
+    const next = page.pageInfo.nextCursor;
+    if (!next || seen.has(next)) throw new Error("Paseo returned an incomplete directory page.");
+    cursor = next;
+    seen.add(cursor);
   } while (cursor);
   return [...entries.values()];
 }
 
 export function listSecretaryWorkspaces(paseo: PaseoApi): Promise<PaseoWorkspace[]> {
   return listAllEntries(
-    (cursor) => paseo.workspaces.list({ page: { limit: PAGE_SIZE, cursor } }),
+    (cursor) => paseo.workspaces.list({
+      // Activity or running/idle changes must not move a task across page boundaries.
+      sort: [{ key: "project_id", direction: "asc" }],
+      page: { limit: PAGE_SIZE, cursor },
+    }),
     (workspace) => workspace.id,
   );
 }

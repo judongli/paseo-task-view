@@ -36,7 +36,6 @@ import {
   TASK_PARENT_META_KEY,
 } from "./server/secretary-directory";
 import {
-  buildSecretaryMemoryPromptSection,
   buildSecretarySystemPrompt,
   createSecretaryAgentTools,
   ensureSecretaryAgent,
@@ -44,8 +43,10 @@ import {
   getSavedSecretaryModeId,
   getSecretaryModelCatalog,
   SECRETARY_DISPATCH_GUIDANCE,
+  SECRETARY_MEMORY_READ_GUIDANCE,
   SECRETARY_SAVED_PROMPT_LABEL,
   SECRETARY_SAVED_PROMPT_VERSION,
+  SECRETARY_TASK_CONTEXT_GUIDANCE,
   updateSecretaryModel,
 } from "./server/secretary-agent";
 import {
@@ -73,6 +74,7 @@ import {
   getMemoDocRpc,
   getSecretaryFeedRpc,
   getSecretaryModelCatalogRpc,
+  isTaskAgentRunning,
   listAgendaRpc,
   listMemoDocsRpc,
   listSecretaryInboxRpc,
@@ -81,6 +83,7 @@ import {
   readMemoImageRpc,
   replyToLeaderRpc,
   resolveTaskLiveState,
+  resolveTaskRunningState,
   SECRETARY_ROLE_LABEL,
   SECRETARY_ROLE_VALUE,
   type LeaderRosterEntry,
@@ -195,33 +198,46 @@ const LEADER_ROSTER_PRIORITY: Record<LeaderRosterLiveState, number> = {
   idle: 5,
 };
 export default function contribute(server: PluginServerContext) {
-  const memoryDream = new MemoryDream(memoryStore);
+  const memoryDream = new MemoryDream(memoryStore, { planStore, memoStore });
   let scheduledPaseo: PaseoApi | undefined;
   let stopped = false;
-  let tickInFlight: Promise<void> | undefined;
-  const tickDream = () => {
-    if (stopped || tickInFlight) return;
-    tickInFlight = (async () => {
-      const now = new Date();
-      if (scheduledPaseo) {
-        await memoryDream.tickScheduled(scheduledPaseo, now);
-      } else if (isDreamScheduleDue(await memoryStore.getDreamSchedule(), now) && !stopped) {
-        // No RPC or hook has run yet. Connect to this plugin's own daemon only.
-        const connection = await connectLocalDreamPaseo();
-        try {
-          if (!stopped) await memoryDream.tickScheduled(connection.paseo, now);
-        } finally {
-          await connection.close();
+  const ticks = new Map<"dream" | "tasks", Promise<void>>();
+  const tick = (kind: "dream" | "tasks") => {
+    if (stopped || ticks.has(kind)) return;
+    const now = new Date();
+    const run = async (paseo: PaseoApi) => {
+      if (stopped) return;
+      if (kind === "dream") await memoryDream.tickScheduled(paseo, now);
+      else {
+        const result = await memoryDream.tickTaskSync(paseo, now);
+        if (result?.status === "error" && !stopped) {
+          console.warn("秘书任务记忆同步未完成，将在下一次检查重试。");
         }
+      }
+    };
+    const pending = (async () => {
+      if (kind === "dream" && !isDreamScheduleDue(await memoryStore.getDreamSchedule(), now)) return;
+      if (stopped) return;
+      if (scheduledPaseo) return run(scheduledPaseo);
+      // No RPC or hook has run yet. Connect to this plugin's own daemon only.
+      const connection = await connectLocalDreamPaseo();
+      try {
+        await run(connection.paseo);
+      } finally {
+        await connection.close();
       }
     })().catch(() => {
       if (!stopped) console.warn("秘书记忆自动整理检查失败，将在下一次定时检查重试。");
-    }).finally(() => { tickInFlight = undefined; });
+    }).finally(() => { ticks.delete(kind); });
+    ticks.set(kind, pending);
   };
+  const tickDream = () => tick("dream");
   const dreamStartup = setTimeout(tickDream, 30_000);
   const dreamInterval = setInterval(tickDream, 15 * 60_000);
+  const taskSyncInterval = setInterval(() => tick("tasks"), 60 * 60_000);
   dreamStartup.unref();
   dreamInterval.unref();
+  taskSyncInterval.unref();
 
   server.handle(secretaryMemoryListRpc, async () => ({ files: await memoryStore.listFiles() }));
   server.handle(secretaryMemoryReadRpc, async ({ name }) => {
@@ -623,6 +639,21 @@ export default function contribute(server: PluginServerContext) {
     async ({ workspaceId, nodeId, approved, comment }, { paseo }) => {
       const rootId = await resolveTaskRootWorkspaceId(paseo, workspaceId);
       const plan = await planStore.reviewGoal(rootId, { nodeId, approved, comment });
+      const goal = approved ? plan.nodes.find((node) => node.id === nodeId && node.role === "goal" && node.status === "done") : undefined;
+      if (goal) {
+        void (async () => {
+          const workspace = await paseo.workspaces.ref(rootId).refresh().catch(() => null);
+          await memoryStore.recordTaskOutcome({
+            workspaceId: rootId,
+            title: workspace?.title?.trim() || plan.title.trim() || workspace?.name || goal.title,
+            project: workspace?.projectDisplayName,
+            branch: goal.branch || workspace?.gitRuntime?.currentBranch,
+            goalTitle: goal.title,
+            summary: goal.report?.summary?.trim() || goal.verificationSummary,
+            completedAt: goal.updatedAt,
+          });
+        })().catch(() => {});
+      }
       await agendaStore.setReadMarker(rootId, new Date().toISOString()).catch(() => {});
       if (approved) await completeAgendaForVerifiedGoal(plan, nodeId, workspaceId, rootId);
       return { plan };
@@ -815,7 +846,7 @@ export default function contribute(server: PluginServerContext) {
       return cur;
     };
 
-    // Track running child workspaces & running child worker agents per root task
+    // Track child workspace status for task families that have no known Agents yet.
     const runningChildWsByRoot = new Map<string, string | null>();
     for (const w of workspaces) {
       if (w.background) continue;
@@ -829,6 +860,7 @@ export default function contribute(server: PluginServerContext) {
       }
     }
 
+    const rootsWithFamilyAgents = new Set<string>();
     const runningWorkersByRoot = new Map<
       string,
       (typeof agents)[number][]
@@ -836,8 +868,9 @@ export default function contribute(server: PluginServerContext) {
     for (const a of agents) {
       if (a.background || !a.workspaceId) continue;
       if (a.labels?.[SECRETARY_ROLE_LABEL] === SECRETARY_ROLE_VALUE) continue;
-      if (a.status !== "running" && a.status !== "initializing") continue;
       const rootId = resolveRootId(a.workspaceId);
+      rootsWithFamilyAgents.add(rootId);
+      if (!isTaskAgentRunning(a.status)) continue;
       const rootLeader = leaderByWs.get(rootId);
       if (rootLeader && rootLeader.id === a.id) continue;
       const list = runningWorkersByRoot.get(rootId) ?? [];
@@ -877,15 +910,17 @@ export default function contribute(server: PluginServerContext) {
       const summary = summaryByRoot.get(ws.id);
       const leader = leaderByWs.get(ws.id) ?? null;
       const rawStatus = ws.status;
-      const leaderRunning =
-        leader?.status === "running" ||
-        leader?.status === "initializing";
+      const leaderRunning = isTaskAgentRunning(leader?.status);
       const runningWorkers = runningWorkersByRoot.get(ws.id) ?? [];
       const childWsRunning = runningChildWsByRoot.has(ws.id);
-      const knownRunningCount =
-        Number(leaderRunning) + Math.max(runningWorkers.length, Number(childWsRunning));
-      // A workspace can also be active through a terminal or a provider-managed subagent.
-      const isRunning = knownRunningCount > 0 || rawStatus === "running";
+      const hasFamilyAgents = rootsWithFamilyAgents.has(ws.id);
+      const runningAgentCount = Number(leaderRunning) + runningWorkers.length;
+      const isRunning = resolveTaskRunningState({
+        rawStatus,
+        childWsRunning,
+        hasFamilyAgents,
+        runningAgentCount,
+      });
       if (isRunning) {
         runningCount++;
         runningCandidateWorkspaces.push({ ws, leader, leaderRunning, runningWorkers });
@@ -896,7 +931,7 @@ export default function contribute(server: PluginServerContext) {
         workspaceId: ws.id,
         workspaceTitle: ws.title?.trim() || ws.name || ws.projectDisplayName,
         liveState,
-        runningAgentCount: isRunning ? Math.max(knownRunningCount, 1) : 0,
+        runningAgentCount: hasFamilyAgents ? runningAgentCount : Number(isRunning),
         runningWorkerCount: runningWorkers.length,
         activityLabel: null,
         startedAt: null,
@@ -951,9 +986,9 @@ export default function contribute(server: PluginServerContext) {
           workspaceTitle: ws.title?.trim() || ws.name || ws.projectDisplayName,
           agentId: leader?.id ?? trackedAgent?.id ?? ws.id,
           activityLabel,
-          startedAt: activeTurn?.startedAt ?? lastUserAt ?? (
-            ws.status === "running" ? ws.statusEnteredAt : runningChildWsByRoot.get(ws.id)
-          ) ?? null,
+          startedAt: trackedAgent
+            ? activeTurn?.startedAt ?? lastUserAt ?? null
+            : (ws.status === "running" ? ws.statusEnteredAt : runningChildWsByRoot.get(ws.id)) ?? null,
         };
       }),
     );
@@ -1236,7 +1271,7 @@ export default function contribute(server: PluginServerContext) {
 
     // Layer 0: Explicit force-secretary (e.g., Jev correction button "改发给秘书")
     if (forceSecretary) {
-      const secId = await ensureSecretaryAgent(paseo, memoryStore);
+      const secId = await ensureSecretaryAgent(paseo);
       const sessionMode = await getSavedSecretaryModeId();
       await paseo.agents.ref(secId).send(effectiveText, {
         ...(sessionMode ? { sessionMode } : {}),
@@ -1336,7 +1371,7 @@ export default function contribute(server: PluginServerContext) {
     }
 
     // Layer 3: Dedicated hidden Secretary Agent
-    const secId = await ensureSecretaryAgent(paseo, memoryStore);
+    const secId = await ensureSecretaryAgent(paseo);
     const sessionMode = await getSavedSecretaryModeId();
     await paseo.agents.ref(secId).send(effectiveText, {
       ...(sessionMode ? { sessionMode } : {}),
@@ -1364,12 +1399,11 @@ export default function contribute(server: PluginServerContext) {
   });
 
   server.handle(updateSecretaryModelRpc, async (input, { paseo }) => {
-    return updateSecretaryModel(paseo, input, memoryStore);
+    return updateSecretaryModel(paseo, input);
   });
 
   // ─── Inject Tools & Protocol: Secretary vs Leader Sessions ───────────────
   const removeOpenHook = server.addHook("agent.open.before", async ({ request }, { paseo }) => {
-    scheduledPaseo = paseo;
     const dreamToken = request.labels[MEMORY_DREAM_LABEL];
     if (dreamToken) {
       if (!request.background || request.purpose !== "interactive") return;
@@ -1382,6 +1416,7 @@ export default function contribute(server: PluginServerContext) {
         tools: [...request.tools, ...additions],
       };
     }
+    scheduledPaseo = paseo;
 
     // 0) Dedicated Secretary Agent (background, labeled paseo.role=secretary)
     if (request.labels?.[SECRETARY_ROLE_LABEL] === SECRETARY_ROLE_VALUE) {
@@ -1389,14 +1424,9 @@ export default function contribute(server: PluginServerContext) {
       const additions = secretaryTools.filter((t) => !existingNames.has(t.name));
       const promptVersion = request.labels[SECRETARY_SAVED_PROMPT_LABEL];
       const needsDispatchGuidance = promptVersion === "true";
-      const savedPrompt = needsDispatchGuidance || promptVersion === SECRETARY_SAVED_PROMPT_VERSION;
-      const memoryIndex = savedPrompt && request.reason === "create"
-        ? ""
-        : await memoryStore.getStandingIndexForPrompt().catch(() => "");
-      const prompt = savedPrompt
-        ? request.reason === "create" ? "" : buildSecretaryMemoryPromptSection(memoryIndex) ||
-          "MEMORY.md 当前为空或不可用。请以 secretary_memory_read 的结果为准，不要沿用旧快照。"
-        : buildSecretarySystemPrompt(memoryIndex);
+      const needsTaskContextGuidance = needsDispatchGuidance || promptVersion === "2";
+      const hasLegacyPrompt = needsTaskContextGuidance || promptVersion === "3";
+      const savedPrompt = hasLegacyPrompt || promptVersion === SECRETARY_SAVED_PROMPT_VERSION;
       return {
         ...request,
         tools: [...request.tools, ...additions],
@@ -1404,7 +1434,9 @@ export default function contribute(server: PluginServerContext) {
           ...(request.appendSystemPrompt ?? []),
           // A reload may replay the original "create" request for a live session.
           ...(needsDispatchGuidance ? [SECRETARY_DISPATCH_GUIDANCE] : []),
-          ...(prompt ? [prompt] : []),
+          ...(needsTaskContextGuidance ? [SECRETARY_TASK_CONTEXT_GUIDANCE] : []),
+          ...(hasLegacyPrompt ? [SECRETARY_MEMORY_READ_GUIDANCE] : []),
+          ...(!savedPrompt ? [buildSecretarySystemPrompt()] : []),
         ],
       };
     }
@@ -1451,8 +1483,9 @@ export default function contribute(server: PluginServerContext) {
     stopped = true;
     clearTimeout(dreamStartup);
     clearInterval(dreamInterval);
+    clearInterval(taskSyncInterval);
     await memoryDream.close();
-    await tickInFlight;
+    await Promise.all(ticks.values());
     removeOpenHook();
   };
 }

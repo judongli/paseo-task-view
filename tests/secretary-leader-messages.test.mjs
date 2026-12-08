@@ -103,7 +103,7 @@ test("overview preserves task fields and selects the current root Leader's lates
     plans: [{ taskRootWorkspaceId: "primary", done: 2, total: 3, goalStatus: "pending_review", goalTitle: "Review" }],
     readMarkers: { primary: at(3) },
   });
-  const { count, tasks } = JSON.parse((await call(overview)).text);
+  const { count, tasks } = JSON.parse((await call(overview, { includeCompleted: false })).text);
   assert.equal(count, 1);
   assert.equal(tasks.length, 1);
   const [task] = tasks;

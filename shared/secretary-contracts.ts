@@ -188,6 +188,26 @@ export const leaderRosterLiveStateSchema = z.enum([
 ]);
 export type LeaderRosterLiveState = z.infer<typeof leaderRosterLiveStateSchema>;
 
+export function isTaskAgentRunning(status: string | null | undefined): boolean {
+  return status === "running" || status === "initializing";
+}
+
+export function resolveTaskRunningState({
+  rawStatus,
+  childWsRunning,
+  hasFamilyAgents,
+  runningAgentCount,
+}: {
+  rawStatus: string;
+  childWsRunning: boolean;
+  hasFamilyAgents: boolean;
+  runningAgentCount: number;
+}): boolean {
+  // Workspace status can lag after the last Agent stops. Consult it only
+  // when there are no Agent states to use, such as during worktree setup.
+  return hasFamilyAgents ? runningAgentCount > 0 : rawStatus === "running" || childWsRunning;
+}
+
 export function resolveTaskLiveState({ rawStatus, leader, isRunning, summary }: {
   rawStatus: string;
   leader?: {

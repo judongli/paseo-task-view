@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Animated, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
+import { Animated, Platform, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
 import type { PluginAgentSnapshot, PluginTheme, PluginWorkspaceSnapshot } from "@getpaseo/plugin";
 import {
   useAgent,
@@ -17,7 +17,9 @@ import {
   type TaskPlanSummary,
 } from "../shared/plan-contracts";
 import {
+  isTaskAgentRunning,
   resolveTaskLiveState,
+  resolveTaskRunningState,
   SECRETARY_ROLE_LABEL,
   SECRETARY_ROLE_VALUE,
   type LeaderRosterLiveState,
@@ -252,15 +254,25 @@ function TaskRow({
   const leaderRefs = useAgents(leaderQuery);
   const leader = useAgent(leaderRefs[0] ?? "", selectLeaderState);
 
+  const isFamilyAgent = useCallback(
+    (agent: PluginAgentSnapshot) =>
+      isForegroundTaskAgent(agent) && familyIds.has(agent.workspaceId),
+    [familyIds],
+  );
+  const familyAgentsQuery = useMemo(
+    (): Query<PluginAgentSnapshot> & { groupBy?: undefined } => ({
+      hosts: [hostId],
+      where: isFamilyAgent,
+    }),
+    [hostId, isFamilyAgent],
+  );
+  const familyAgents = useAgents(familyAgentsQuery);
   const runningFamilyAgentsQuery = useMemo(
     (): Query<PluginAgentSnapshot> & { groupBy?: undefined } => ({
       hosts: [hostId],
-      where: (agent) =>
-        isForegroundTaskAgent(agent) &&
-        (agent.status === "running" || agent.status === "initializing") &&
-        familyIds.has(agent.workspaceId),
+      where: (agent) => isFamilyAgent(agent) && isTaskAgentRunning(agent.status),
     }),
-    [familyIds, hostId],
+    [hostId, isFamilyAgent],
   );
   const runningFamilyAgents = useAgents(runningFamilyAgentsQuery);
   const childWorkspaceRunning = useMemo(() => {
@@ -361,7 +373,12 @@ function TaskRow({
   const liveState = resolveTaskLiveState({
     rawStatus: ws.status,
     leader,
-    isRunning: ws.status === "running" || runningFamilyAgents.length > 0 || childWorkspaceRunning,
+    isRunning: resolveTaskRunningState({
+      rawStatus: ws.status,
+      childWsRunning: childWorkspaceRunning,
+      hasFamilyAgents: familyAgents.length > 0,
+      runningAgentCount: runningFamilyAgents.length,
+    }),
     summary: planSummary,
   });
   const state = styleTaskLiveState(liveState, theme);
@@ -373,13 +390,13 @@ function TaskRow({
   const showInlineActions = !editing && (hovered || isSelected || confirmingArchive);
 
   return (
-    <View testID={`task-sidebar-row-${rootId}`} style={styles.taskGroup}>
-      <Pressable
-        onPress={() => {
-          if (!editing) onOpenWorkspace(ws.ref);
-        }}
-        onHoverIn={() => setHovered(true)}
-        onHoverOut={() => setHovered(false)}
+    <View testID={`task-sidebar-row-${rootId}`}>
+      <View
+        // RN Web Pressable hover is exclusive: entering a nested Pressable ends its parent's hover.
+        {...(Platform.OS === "web" ? {
+          onMouseEnter: () => setHovered(true),
+          onMouseLeave: () => setHovered(false),
+        } : {})}
         style={[
           styles.taskCard,
           {
@@ -398,57 +415,69 @@ function TaskRow({
           },
         ]}
       >
-        <View style={styles.taskTopRow}>
-          {completed ? (
-            <Text style={[styles.completedCheck, { color: theme.colors.statusSuccess }]}>✓</Text>
-          ) : paused ? (
-            <Text style={[styles.completedCheck, { color: theme.colors.foregroundMuted }]}>⏸</Text>
-          ) : state.pulsing ? (
-            <PulseDot color={state.color} size={7} />
-          ) : (
-            <View
-              testID={isActiveBucket && liveState === "idle" ? "task-sidebar-state-idle" : undefined}
-              style={[styles.statusDot, { backgroundColor: state.color }]}
-            />
-          )}
+        {!editing ? (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={label}
+            accessibilityState={{ selected: isSelected }}
+            onPress={() => onOpenWorkspace(ws.ref)}
+            style={StyleSheet.absoluteFill}
+          />
+        ) : null}
+        {/* Passive content lets the base press target cover the full card, including metadata and gaps. */}
+        <View pointerEvents="box-none" style={styles.taskTopRow}>
+          <View pointerEvents={editing ? "box-none" : "none"} style={styles.taskTitleArea}>
+            {completed ? (
+              <Text style={[styles.completedCheck, { color: theme.colors.statusSuccess }]}>✓</Text>
+            ) : paused ? (
+              <Text style={[styles.completedCheck, { color: theme.colors.foregroundMuted }]}>⏸</Text>
+            ) : state.pulsing ? (
+              <PulseDot color={state.color} size={7} />
+            ) : (
+              <View
+                testID={isActiveBucket && liveState === "idle" ? "task-sidebar-state-idle" : undefined}
+                style={[styles.statusDot, { backgroundColor: state.color }]}
+              />
+            )}
 
-          {editing ? (
-            <TextInput
-              value={titleDraft}
-              onChangeText={setTitleDraft}
-              autoFocus
-              onSubmitEditing={() => void handleCommitRename()}
-              onBlur={() => void handleCommitRename()}
-              style={[
-                styles.inlineRenameInput,
-                {
-                  color: theme.colors.foreground,
-                  backgroundColor: theme.colors.surface0,
-                  borderColor: theme.colors.accent,
-                },
-              ]}
-            />
-          ) : (
-            <Text
-              numberOfLines={1}
-              style={[
-                styles.taskTitle,
-                {
-                  color: theme.colors.foreground,
-                  fontWeight:
-                    isSelected || (isActiveBucket && state.category === "pending") ? "600" : "500",
-                },
-              ]}
-            >
-              {label}
-            </Text>
-          )}
+            {editing ? (
+              <TextInput
+                value={titleDraft}
+                onChangeText={setTitleDraft}
+                autoFocus
+                onSubmitEditing={() => void handleCommitRename()}
+                onBlur={() => void handleCommitRename()}
+                style={[
+                  styles.inlineRenameInput,
+                  {
+                    color: theme.colors.foreground,
+                    backgroundColor: theme.colors.surface0,
+                    borderColor: theme.colors.accent,
+                  },
+                ]}
+              />
+            ) : (
+              <Text
+                testID="task-sidebar-title"
+                numberOfLines={1}
+                style={[
+                  styles.taskTitle,
+                  {
+                    color: theme.colors.foreground,
+                    fontWeight:
+                      isSelected || (isActiveBucket && state.category === "pending") ? "600" : "500",
+                  },
+                ]}
+              >
+                {label}
+              </Text>
+            )}
+          </View>
 
           {!editing && isActiveBucket && state.badgeLabel ? (
             <Pressable
               testID={`task-sidebar-state-${liveState}`}
-              onPress={(e) => {
-                e.stopPropagation?.();
+              onPress={() => {
                 if (state.isPendingReview) {
                   onOpenProgressMap(rootId, ws.ref);
                 } else {
@@ -464,12 +493,11 @@ function TaskRow({
           ) : null}
 
           {showInlineActions ? (
-            <View style={styles.inlineActions}>
+            <View pointerEvents="box-none" style={styles.inlineActions}>
               <Pressable
-                onPress={(e) => {
-                  e.stopPropagation?.();
-                  handleStartRename();
-                }}
+                accessibilityRole="button"
+                accessibilityLabel="重命名"
+                onPress={handleStartRename}
                 hitSlop={4}
                 style={[styles.iconBtn, { backgroundColor: theme.colors.surface0 }]}
               >
@@ -477,10 +505,9 @@ function TaskRow({
               </Pressable>
               {isActiveBucket ? (
                 <Pressable
-                  onPress={(e) => {
-                    e.stopPropagation?.();
-                    void handleSetBucket("paused");
-                  }}
+                  accessibilityRole="button"
+                  accessibilityLabel="暂停"
+                  onPress={() => void handleSetBucket("paused")}
                   hitSlop={4}
                   style={[styles.iconBtn, { backgroundColor: theme.colors.surface0 }]}
                 >
@@ -490,10 +517,9 @@ function TaskRow({
                 </Pressable>
               ) : (
                 <Pressable
-                  onPress={(e) => {
-                    e.stopPropagation?.();
-                    void handleSetBucket("active");
-                  }}
+                  accessibilityRole="button"
+                  accessibilityLabel={paused ? "恢复" : "移回进行中"}
+                  onPress={() => void handleSetBucket("active")}
                   hitSlop={4}
                   style={[styles.iconBtn, { backgroundColor: theme.colors.surface0 }]}
                 >
@@ -504,10 +530,9 @@ function TaskRow({
               )}
               {!completed ? (
                 <Pressable
-                  onPress={(e) => {
-                    e.stopPropagation?.();
-                    void handleSetBucket("completed");
-                  }}
+                  accessibilityRole="button"
+                  accessibilityLabel="完成"
+                  onPress={() => void handleSetBucket("completed")}
                   hitSlop={4}
                   style={[styles.iconBtn, { backgroundColor: theme.colors.surface0 }]}
                 >
@@ -515,10 +540,9 @@ function TaskRow({
                 </Pressable>
               ) : null}
               <Pressable
-                onPress={(e) => {
-                  e.stopPropagation?.();
-                  setConfirmingArchive((prev) => !prev);
-                }}
+                accessibilityRole="button"
+                accessibilityLabel="归档"
+                onPress={() => setConfirmingArchive((prev) => !prev)}
                 hitSlop={4}
                 style={[styles.iconBtn, { backgroundColor: theme.colors.surface0 }]}
               >
@@ -528,7 +552,7 @@ function TaskRow({
           ) : null}
         </View>
 
-        <View style={styles.taskMetaRow}>
+        <View pointerEvents="none" style={styles.taskMetaRow}>
           <Text
             numberOfLines={1}
             style={[styles.taskMetaText, { color: theme.colors.foregroundMuted }]}
@@ -553,10 +577,8 @@ function TaskRow({
             </Text>
             <View style={styles.inlineArchiveBtns}>
               <Pressable
-                onPress={(e) => {
-                  e.stopPropagation?.();
-                  setConfirmingArchive(false);
-                }}
+                accessibilityRole="button"
+                onPress={() => setConfirmingArchive(false)}
                 style={[styles.tinyBtn, { borderColor: theme.colors.border }]}
               >
                 <Text style={[styles.tinyBtnText, { color: theme.colors.foregroundMuted }]}>
@@ -564,10 +586,8 @@ function TaskRow({
                 </Text>
               </Pressable>
               <Pressable
-                onPress={(e) => {
-                  e.stopPropagation?.();
-                  void handleArchive();
-                }}
+                accessibilityRole="button"
+                onPress={() => void handleArchive()}
                 style={[styles.tinyBtn, { backgroundColor: theme.colors.statusDanger, borderColor: theme.colors.statusDanger }]}
               >
                 <Text style={[styles.tinyBtnText, { color: "#ffffff" }]}>归档</Text>
@@ -575,7 +595,7 @@ function TaskRow({
             </View>
           </View>
         ) : null}
-      </Pressable>
+      </View>
     </View>
   );
 }
@@ -1049,9 +1069,6 @@ const styles = StyleSheet.create({
     fontSize: 11,
     fontWeight: "600",
   },
-  taskGroup: {
-    gap: 2,
-  },
   taskCard: {
     paddingHorizontal: 9,
     paddingVertical: 7,
@@ -1060,6 +1077,14 @@ const styles = StyleSheet.create({
     gap: 4,
   },
   taskTopRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    minHeight: 20,
+  },
+  taskTitleArea: {
+    flex: 1,
+    minWidth: 0,
     flexDirection: "row",
     alignItems: "center",
     gap: 6,
