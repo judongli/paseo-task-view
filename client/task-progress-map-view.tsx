@@ -16,6 +16,7 @@ import type { PluginTheme } from "@getpaseo/plugin";
 import { useRpc } from "@getpaseo/plugin/client";
 import { useQuery } from "@tanstack/react-query";
 import {
+  acceptedHistoryIds,
   computePlanLayers,
   findReadyNodeIds,
   readReportImageRpc,
@@ -254,6 +255,7 @@ function NodeDetail({
   onOpenLightbox,
   onOpenWorktree,
   onSendToLeader,
+  sealed,
   busy,
   beginMutation,
   endMutation,
@@ -267,6 +269,7 @@ function NodeDetail({
   onOpenLightbox: OpenLightbox;
   onOpenWorktree?: OpenWorktree;
   onSendToLeader?: (text: string) => void;
+  sealed: boolean;
   busy: boolean;
   beginMutation: () => boolean;
   endMutation: () => void;
@@ -417,7 +420,7 @@ function NodeDetail({
                       <Text style={[styles.criterionText, {
                         color: colors.foreground, opacity: criterion.passed ? 0.72 : 1,
                       }]}>{criterion.text}</Text>
-                      {isManualWaiting && !criterion.evidence ? (
+                      {isManualWaiting && !sealed && !criterion.evidence ? (
                         <Text style={[styles.manualHint, { color: isGoal ? REVIEW_COLOR : colors.foregroundMuted }]}>
                           需你确认 · 点此勾选
                         </Text>
@@ -427,7 +430,7 @@ function NodeDetail({
                 );
                 return (
                   <View key={criterion.id} style={[styles.criterionItem, { borderBottomColor: colors.border }]}>
-                    {manual ? (
+                    {manual && !sealed ? (
                       <Pressable
                         accessibilityRole="checkbox"
                         accessibilityState={{ checked: criterion.passed, disabled: busy }}
@@ -574,6 +577,7 @@ function TaskProgressMapContent({
   const progress = useMemo(() => summarizePlanProgress(nodes), [nodes]);
   const nodeTitles = useMemo(() => new Map(nodes.map((node) => [node.id, node.title])), [nodes]);
   const readySet = useMemo(() => new Set(findReadyNodeIds(nodes)), [nodes]);
+  const sealedIds = useMemo(() => acceptedHistoryIds(nodes), [nodes]);
   const percentage = progress.total > 0 ? Math.round((progress.done / progress.total) * 100) : 0;
   const { colors } = theme;
 
@@ -740,6 +744,7 @@ function TaskProgressMapContent({
                       onOpenLightbox={openLightbox}
                       onOpenWorktree={onOpenWorktree}
                       onSendToLeader={onSendToLeader}
+                      sealed={sealedIds.has(selected.id)}
                       busy={busy}
                       beginMutation={beginMutation}
                       endMutation={endMutation}

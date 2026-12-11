@@ -41,6 +41,8 @@ export const planNodeSchema = z.object({
   id: z.string().min(1),
   title: z.string().min(1),
   role: planNodeRoleSchema.default("path"),
+  // A previously accepted goal retained as a historical path after rollover.
+  acceptedAsGoal: z.literal(true).optional(),
   goal: z.string().default(""),
   method: z.string().default(""),
   status: planNodeStatusSchema.default("planned"),
@@ -330,6 +332,27 @@ export function findReadyNodeIds(nodes: readonly PlanNode[]): string[] {
       });
     })
     .map((n) => n.id);
+}
+
+export function collectPrerequisiteIds(nodes: readonly PlanNode[], rootIds: readonly string[]): Set<string> {
+  const byId = new Map(nodes.map((node) => [node.id, node]));
+  const visited = new Set<string>();
+  const stack = [...rootIds];
+  while (stack.length > 0) {
+    const id = stack.pop()!;
+    if (visited.has(id)) continue;
+    visited.add(id);
+    for (const dep of byId.get(id)?.dependsOn ?? []) stack.push(dep);
+  }
+  return visited;
+}
+
+export function acceptedHistoryIds(nodes: readonly PlanNode[]): Set<string> {
+  return collectPrerequisiteIds(
+    nodes,
+    nodes.filter((node) => node.status === "done" && (node.role === "goal" || node.acceptedAsGoal))
+      .map((node) => node.id),
+  );
 }
 
 export function summarizePlanProgress(nodes: readonly PlanNode[]): {

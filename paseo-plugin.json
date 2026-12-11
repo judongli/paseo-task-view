@@ -1,6 +1,6 @@
 {
   "id": "paseo-task-view",
-  "version": "2.2.0",
+  "version": "2.3.0",
   "name": "Task Workbench & Secretary",
   "description": "Task-centric sidebar, goal-driven progress map, and a full-screen Secretary hub with optional Jev policy routing.",
   "translations": {

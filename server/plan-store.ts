@@ -2,6 +2,8 @@ import { mkdir, readdir, readFile, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import {
+  acceptedHistoryIds,
+  collectPrerequisiteIds,
   type AcceptanceCriterion,
   type AcceptanceReport,
   type PlanNode,
@@ -17,7 +19,7 @@ import {
 const ALLOWED_IMAGE_EXTS = new Set([".png", ".jpg", ".jpeg", ".webp", ".gif"]);
 
 /**
- * Invariant: a `goal` node CANNOT remain in `pending_review`, `failed`, or `done`
+ * An unaccepted goal cannot remain in `pending_review` or `failed`
  * while any path node is still unfinished (`!== "done"`).
  * Whenever new incomplete work is added or in progress, the goal cleanly reverts to `planned`.
  */
@@ -25,7 +27,7 @@ function reconcileGoalStatus(plan: TaskPlan): TaskPlan {
   const goalIdx = plan.nodes.findIndex((n) => n.role === "goal");
   if (goalIdx < 0) return plan;
   const goal = plan.nodes[goalIdx]!;
-  if (goal.status !== "pending_review" && goal.status !== "failed" && goal.status !== "done") {
+  if (goal.status !== "pending_review" && goal.status !== "failed") {
     return plan;
   }
   const hasUnfinishedPath = plan.nodes.some(
@@ -43,6 +45,12 @@ function reconcileGoalStatus(plan: TaskPlan): TaskPlan {
       : n,
   );
   return { ...plan, nodes: nextNodes };
+}
+
+function assertNotInAcceptedHistory(acceptedIds: ReadonlySet<string>, nodeId: string) {
+  if (acceptedIds.has(nodeId)) {
+    throw new Error(`节点 "${nodeId}" 属于已验收封板的目标或其前置路径，不能修改或退回。请在新目标下追加路径。`);
+  }
 }
 
 async function validateReportScreenshots(
@@ -324,24 +332,46 @@ export class TaskPlanStore {
     input: {
       title?: string;
       summary?: string;
+      resetMap?: boolean;
       nodes: readonly UpsertNodeInput[];
     },
   ): Promise<TaskPlan> {
     return this.enqueue(taskRootWorkspaceId, async () => {
       const current = await this.getPlan(taskRootWorkspaceId);
       const now = new Date().toISOString();
-      const nextNodes = [...current.nodes];
+      const currentGoal = current.nodes.find((node) => node.role === "goal");
+      const reset = input.resetMap === true;
+      if (reset && currentGoal && currentGoal.status !== "done") {
+        throw new Error("当前目标尚未验收通过，不能直接 resetMap 清空。请先在当前目标下补充路径，或等待用户验收通过后再开新图。若用户明确要求清空，可用 task_map_remove_nodes 移除旧节点。");
+      }
+      const nextNodes = reset ? [] : [...current.nodes];
       const indexById = new Map(nextNodes.map((n, idx) => [n.id, idx]));
 
+      if (new Set(input.nodes.map((node) => node.id)).size !== input.nodes.length) {
+        throw new Error("同一次更新不能重复指定同一个节点 ID。");
+      }
       const incomingGoals = input.nodes.filter((n) => n.role === "goal");
       if (incomingGoals.length > 1) {
         throw new Error(
-          "同一时刻只能有一个当前最终目标节点（role: 'goal'），请只指定一个新的目标节点，旧目标会自动沉淀为路径节点。",
+          "同一时刻只能有一个当前最终目标节点（role: 'goal'），请只指定一个目标节点。",
         );
       }
       const nextGoalId = incomingGoals[0]?.id ?? null;
+      const accepted = !reset && currentGoal?.status === "done" ? currentGoal : null;
+      if (accepted && (!nextGoalId || indexById.has(nextGoalId))) {
+        throw new Error("当前目标已验收封板。延续迭代请新建 role: 'goal' 节点，无关联的新需求请使用 resetMap: true。");
+      }
+      if (!reset && currentGoal && currentGoal.status !== "done" && (
+        (nextGoalId && nextGoalId !== currentGoal.id) ||
+        input.nodes.some((patch) => patch.id === currentGoal.id && patch.role === "path")
+      )) {
+        throw new Error("当前目标尚未验收通过，不能替换或降级。请把新增路径挂到当前目标的 dependsOn 下。");
+      }
+      const acceptedIds = reset ? new Set<string>() : acceptedHistoryIds(current.nodes);
+      const addedPaths = new Set<string>();
 
       for (const patch of input.nodes) {
+        assertNotInAcceptedHistory(acceptedIds, patch.id);
         const existingIdx = indexById.get(patch.id);
         const existing = existingIdx !== undefined ? nextNodes[existingIdx] : undefined;
         const rawDepends = patch.dependsOn ?? existing?.dependsOn ?? [];
@@ -357,7 +387,9 @@ export class TaskPlanStore {
           role: resolvedRole,
           goal: patch.goal ?? existing?.goal ?? "",
           method: patch.method ?? existing?.method ?? "",
-          status: existing?.status ?? "planned",
+          status: resolvedRole === "goal" && existing?.role !== "goal"
+            ? "planned"
+            : (existing?.status ?? "planned"),
           dependsOn: dedupedDepends,
           acceptanceCriteria: patch.acceptanceCriteria
             ? normalizeCriteria(existing?.acceptanceCriteria ?? [], patch.acceptanceCriteria)
@@ -377,26 +409,48 @@ export class TaskPlanStore {
           updatedAt: now,
         };
 
+        if (existing?.role === "goal" && existing.status === "pending_review" && (
+          nextNode.title !== existing.title ||
+          nextNode.goal !== existing.goal ||
+          nextNode.method !== existing.method ||
+          JSON.stringify(nextNode.dependsOn) !== JSON.stringify(existing.dependsOn) ||
+          JSON.stringify(nextNode.acceptanceCriteria) !== JSON.stringify(existing.acceptanceCriteria)
+        )) {
+          // A review must cover the current goal and acceptance criteria.
+          nextNode.status = "planned";
+          nextNode.report = null;
+          nextNode.verificationSummary = null;
+          nextNode.failureReason = null;
+        }
+
         if (existingIdx !== undefined) {
           nextNodes[existingIdx] = nextNode;
         } else {
           indexById.set(nextNode.id, nextNodes.length);
           nextNodes.push(nextNode);
+          if (nextNode.role === "path") addedPaths.add(nextNode.id);
         }
       }
 
-      // When a new Goal node is introduced, settle any previous Goal into a Path node
-      // while preserving its completion status and acceptance history.
-      if (nextGoalId) {
-        for (let i = 0; i < nextNodes.length; i++) {
-          const node = nextNodes[i];
-          if (node.id !== nextGoalId && node.role === "goal") {
-            nextNodes[i] = {
-              ...node,
-              role: "path",
-              updatedAt: now,
-            };
-          }
+      if (accepted) {
+        nextNodes[indexById.get(accepted.id)!] = { ...accepted, role: "path", acceptedAsGoal: true };
+      }
+      const goalIdx = nextNodes.findIndex((node) => node.role === "goal");
+      if (goalIdx >= 0) {
+        const goal = nextNodes[goalIdx]!;
+        const deps = new Set(goal.dependsOn);
+        if (accepted) deps.add(accepted.id);
+        const alreadyAttached = collectPrerequisiteIds(nextNodes, [...deps]);
+        const unattachedPaths = new Set([...addedPaths].filter((id) => !alreadyAttached.has(id)));
+        const intermediatePaths = new Set(nextNodes
+          .filter((node) => unattachedPaths.has(node.id))
+          .flatMap((node) => node.dependsOn));
+        for (const id of unattachedPaths) {
+          // Link the new path's downstream endpoint, not each intermediate step.
+          if (!intermediatePaths.has(id)) deps.add(id);
+        }
+        if (deps.size !== goal.dependsOn.length) {
+          nextNodes[goalIdx] = { ...goal, dependsOn: [...deps], updatedAt: now };
         }
       }
 
@@ -417,8 +471,8 @@ export class TaskPlanStore {
 
       return this.persist({
         ...current,
-        title: input.title !== undefined ? input.title : current.title,
-        summary: input.summary !== undefined ? input.summary : current.summary,
+        title: input.title ?? (reset ? "" : current.title),
+        summary: input.summary ?? (reset ? "" : current.summary),
         revision: current.revision + 1,
         updatedAt: now,
         nodes: nextNodes,
@@ -430,6 +484,17 @@ export class TaskPlanStore {
     return this.enqueue(taskRootWorkspaceId, async () => {
       const current = await this.getPlan(taskRootWorkspaceId);
       const removeSet = new Set(nodeIds);
+      const currentGoal = current.nodes.find((node) => node.role === "goal");
+      // An explicit removal of all nodes is the escape hatch for an unaccepted map.
+      const clearingUnacceptedMap = currentGoal?.status !== "done" &&
+        current.nodes.every((node) => removeSet.has(node.id));
+      if (!clearingUnacceptedMap) {
+        if (currentGoal && currentGoal.status !== "done" && removeSet.has(currentGoal.id)) {
+          throw new Error("当前目标尚未验收通过，不能单独移除。若用户明确要求清空，请传入全部旧节点 ID。");
+        }
+        const acceptedIds = acceptedHistoryIds(current.nodes);
+        for (const id of removeSet) assertNotInAcceptedHistory(acceptedIds, id);
+      }
       const now = new Date().toISOString();
       const nextNodes = current.nodes
         .filter((n) => !removeSet.has(n.id))
@@ -467,6 +532,7 @@ export class TaskPlanStore {
       }
 
       const target = current.nodes[idx];
+      assertNotInAcceptedHistory(acceptedHistoryIds(current.nodes), target.id);
       const byId = new Map(current.nodes.map((n) => [n.id, n]));
       const unmetDependencies = target.dependsOn.filter((depId) => byId.get(depId)?.status !== "done");
       if (unmetDependencies.length > 0 && !input.force) {
@@ -515,6 +581,7 @@ export class TaskPlanStore {
       }
 
       const target = current.nodes[idx];
+      assertNotInAcceptedHistory(acceptedHistoryIds(current.nodes), target.id);
       const now = new Date().toISOString();
       const byId = new Map((input.criteriaResults ?? []).map((r) => [r.id, r]));
       const verifier = input.verifiedBy ?? "agent";
@@ -635,6 +702,13 @@ export class TaskPlanStore {
         }
       }
 
+      // Goal completion is reserved for the explicit user review action.
+      if (isGoalNode && nextStatus === "done") {
+        nextStatus = "pending_review";
+        transitionedToDone = false;
+        awaitingUserReview = true;
+      }
+
       const updatedNode: PlanNode = {
         ...target,
         status: nextStatus,
@@ -657,7 +731,14 @@ export class TaskPlanStore {
         nodes: nextNodes,
       });
 
-      return { plan, node: updatedNode, transitionedToDone, awaitingUserReview, missingCriteria };
+      const node = plan.nodes[idx]!;
+      return {
+        plan,
+        node,
+        transitionedToDone,
+        awaitingUserReview: awaitingUserReview && node.status === "pending_review",
+        missingCriteria,
+      };
     });
   }
 
@@ -678,6 +759,7 @@ export class TaskPlanStore {
       }
 
       const target = current.nodes[idx];
+      assertNotInAcceptedHistory(acceptedHistoryIds(current.nodes), target.id);
       const now = new Date().toISOString();
       const nextCriteria = target.acceptanceCriteria.map((c) => {
         if (c.id !== input.criterionId) return c;
@@ -706,10 +788,10 @@ export class TaskPlanStore {
         .every((c) => c.passed && c.evidence && c.evidence.trim().length > 0);
 
       let nextStatus: PlanNodeStatus = target.status;
-      if (allPassed) {
+      if (target.role === "goal" && autoAllPassed) {
+        if (target.status === "pending_review" || allPassed) nextStatus = "pending_review";
+      } else if (allPassed) {
         nextStatus = "done";
-      } else if (target.role === "goal" && autoAllPassed) {
-        nextStatus = "pending_review";
       } else if (target.status === "done" || target.status === "pending_review") {
         nextStatus = "in_progress";
       }
@@ -752,6 +834,9 @@ export class TaskPlanStore {
       }
 
       const target = current.nodes[idx];
+      if (target.role !== "goal" || target.status !== "pending_review") {
+        throw new Error("只能验收当前待验收目标（pending_review）；已验收目标不能退回。");
+      }
       const now = new Date().toISOString();
       const cleanComment = input.comment?.trim() || null;
 
@@ -785,16 +870,11 @@ export class TaskPlanStore {
         };
       }
 
-      let nextNodes = current.nodes.map((n, i) => (i === idx ? updatedNode : n));
-      if (target.status === "done" && updatedNode.status !== "done") {
-        nextNodes = cascadeDownstreamReverify(nextNodes, updatedNode.id);
-      }
-
       return this.persist({
         ...current,
         revision: current.revision + 1,
         updatedAt: now,
-        nodes: nextNodes,
+        nodes: current.nodes.map((n, i) => (i === idx ? updatedNode : n)),
       });
     });
   }
@@ -815,6 +895,10 @@ export class TaskPlanStore {
       }
 
       const target = current.nodes[idx];
+      assertNotInAcceptedHistory(acceptedHistoryIds(current.nodes), target.id);
+      if (target.role === "goal" && input.status === "done") {
+        throw new Error("目标必须由用户点击「✓ 验收通过」后才能标为 done。");
+      }
       const now = new Date().toISOString();
       const updatedNode: PlanNode = {
         ...target,

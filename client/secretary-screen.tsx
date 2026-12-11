@@ -6,6 +6,7 @@ import {
   Image,
   Platform,
   Pressable,
+  processColor,
   ScrollView,
   StyleSheet,
   Text,
@@ -161,26 +162,39 @@ function ComposerToolbarLeft({ compact, children }: { compact: boolean; children
   );
 }
 
-function inboxKindMeta(kind: SecretaryInboxKind, theme: PluginTheme) {
+const SECRETARY_MARK_BACKGROUND = "#236044";
+const SECRETARY_MARK_FOREGROUND = "#ffffff";
+
+// Read the selected Paseo theme, which can differ from the system color scheme.
+function leaderSlatePalette(surface: string) {
+  const rgb = processColor(surface);
+  const dark = typeof rgb === "number" &&
+    (0.2126 * ((rgb >>> 16) & 255) + 0.7152 * ((rgb >>> 8) & 255) + 0.0722 * (rgb & 255)) < 128;
+  return dark ? {
+    header: "rgba(96, 165, 250, 0.08)",
+    border: "#3f5268",
+    mark: "#2e3c49",
+    rail: "#7d9cbe",
+    text: "#b5cbe3",
+  } : {
+    header: "rgba(59, 130, 246, 0.05)",
+    border: "#dbe5ef",
+    mark: "#e9eff5",
+    rail: "#91a9c2",
+    text: "#395875",
+  };
+}
+
+function inboxKindMeta(kind: SecretaryInboxKind, theme: PluginTheme, slate: ReturnType<typeof leaderSlatePalette>) {
   switch (kind) {
     case "pending_review":
-      return { label: "待验收", bg: "#d97706", text: "#ffffff", dot: "#d97706" };
+      return { label: "待验收", tint: theme.colors.statusSuccess };
     case "needs_input":
-      return { label: "待回复", bg: "#ea580c", text: "#ffffff", dot: "#ea580c" };
+      return { label: "待回复", tint: theme.colors.accent };
     case "failed":
-      return {
-        label: "异常",
-        bg: theme.colors.statusDanger,
-        text: "#ffffff",
-        dot: theme.colors.statusDanger,
-      };
+      return { label: "异常", tint: theme.colors.statusDanger };
     case "attention":
-      return {
-        label: "新进展",
-        bg: "rgba(217, 119, 6, 0.14)",
-        text: "#b45309",
-        dot: "#d97706",
-      };
+      return { label: "新进展", tint: slate.rail };
   }
 }
 
@@ -1070,6 +1084,7 @@ function useLeaderFeedNavigation({
 export function SecretaryScreen({ theme, navigation }: PluginScreenProps) {
   const { width: viewportWidth } = useWindowDimensions();
   const isCompact = viewportWidth < 640;
+  const leaderSlate = useMemo(() => leaderSlatePalette(theme.colors.surface0), [theme.colors.surface0]);
   const useMobilePager = viewportWidth < 900;
   const useTabletSplit = viewportWidth >= 900 && viewportWidth < 1024;
   const paseo = usePaseo();
@@ -3073,10 +3088,14 @@ export function SecretaryScreen({ theme, navigation }: PluginScreenProps) {
       leaderCardHighlighted: highlightedLeaderId === workspaceId ? "true" : "false",
     },
   } : {};
-  const leaderCardHighlight = (workspaceId: string) => highlightedLeaderId === workspaceId ? (
+  const leaderCardHighlight = (workspaceId: string, expanded = false) => highlightedLeaderId === workspaceId ? (
     <Animated.View
       pointerEvents="none"
-      style={[styles.leaderCardHighlight, { borderColor: theme.colors.accent, opacity: highlightOpacity }]}
+      style={[
+        styles.leaderCardHighlight,
+        expanded && styles.expandedLeaderCardHighlight,
+        { borderColor: theme.colors.statusSuccess, opacity: highlightOpacity },
+      ]}
     />
   ) : null;
 
@@ -3287,19 +3306,19 @@ export function SecretaryScreen({ theme, navigation }: PluginScreenProps) {
                       );
                     }
                     return (
-                      <View key={entry.key} style={styles.feedMessageBlock}>
+                      <View key={entry.key} style={styles.feedMessageBlock} testID="secretary-flow-message">
                         <View style={styles.msgSenderRow}>
                           <View style={styles.msgSenderLeft}>
                             <View
                               style={[
                                 styles.avatarDot,
                                 {
-                                  backgroundColor: theme.colors.accent,
-                                  borderColor: theme.colors.accent,
+                                  backgroundColor: SECRETARY_MARK_BACKGROUND,
+                                  borderColor: SECRETARY_MARK_BACKGROUND,
                                 },
                               ]}
                             >
-                              <Text style={[styles.avatarChar, { color: theme.colors.accentForeground }]}>
+                              <Text style={[styles.avatarChar, { color: SECRETARY_MARK_FOREGROUND }]}>
                                 ✦
                               </Text>
                             </View>
@@ -3313,15 +3332,7 @@ export function SecretaryScreen({ theme, navigation }: PluginScreenProps) {
                             ) : null}
                           </View>
                         </View>
-                        <View
-                          style={[
-                            styles.messageCard,
-                            {
-                              backgroundColor: theme.colors.surface1,
-                              borderColor: theme.colors.border,
-                            },
-                          ]}
-                        >
+                        <View style={styles.secretaryMessageBody}>
                           <ChatRichText text={msg.text} agentId={secretaryAgentId} />
                         </View>
                       </View>
@@ -3330,7 +3341,7 @@ export function SecretaryScreen({ theme, navigation }: PluginScreenProps) {
 
                   // Leader notification block
                   const item = entry.item;
-                  const meta = inboxKindMeta(item.kind, theme);
+                  const meta = inboxKindMeta(item.kind, theme, leaderSlate);
                   const isQuotingThis = quoteTargetWsId === item.workspaceId;
                   const timeStr = formatShortTime(item.updatedAt);
                   const isCollapsedRead = !item.unread && !expandedReadSet.has(item.workspaceId);
@@ -3423,40 +3434,57 @@ export function SecretaryScreen({ theme, navigation }: PluginScreenProps) {
                       {...leaderCardData(item.workspaceId)}
                       onLayout={({ nativeEvent: { layout } }) => setCardLayout(item.workspaceId, layout.y, layout.height)}
                       style={[
-                        styles.feedMessageBlock,
-                        !item.unread ? styles.feedMessageRead : null,
+                        styles.leaderMessageCard,
+                        !item.unread && styles.feedMessageRead,
+                        {
+                          backgroundColor: theme.colors.surface0,
+                          borderColor: isQuotingThis ? theme.colors.accent : theme.colors.border,
+                          borderLeftColor: isQuotingThis ? theme.colors.accent : leaderSlate.rail,
+                        },
                       ]}
                     >
-                      <View style={styles.msgSenderRow}>
-                        <View style={styles.msgSenderLeft}>
+                      <View
+                        testID="secretary-leader-header"
+                        style={[
+                          styles.leaderHeader,
+                          { backgroundColor: leaderSlate.header, borderBottomColor: leaderSlate.border },
+                        ]}
+                      >
+                        <View style={styles.leaderIdentity}>
                           <View
                             style={[
-                              styles.avatarDot,
-                              {
-                                backgroundColor: item.unread ? meta.dot : theme.colors.surface2,
-                                borderColor: item.unread ? meta.dot : theme.colors.border,
-                              },
+                              styles.leaderAvatar,
+                              { backgroundColor: leaderSlate.mark, borderColor: leaderSlate.border },
                             ]}
                           >
-                            <Text
-                              style={[
-                                styles.avatarChar,
-                                { color: item.unread ? "#ffffff" : theme.colors.foregroundMuted },
-                              ]}
-                            >
+                            <Text style={[styles.leaderAvatarChar, { color: leaderSlate.text }]}>
                               {item.workspaceTitle.slice(0, 1).toUpperCase()}
                             </Text>
                           </View>
 
                           <Text
                             numberOfLines={1}
-                            style={[styles.senderName, { color: theme.colors.foreground }]}
+                            style={[styles.senderName, styles.leaderName, { color: theme.colors.foreground }]}
                           >
                             {item.workspaceTitle}
                           </Text>
 
-                          <View style={[styles.kindPill, { backgroundColor: meta.bg }]}>
-                            <Text style={[styles.kindPillText, { color: meta.text }]}>
+                          <View
+                            style={[
+                              styles.kindPill,
+                              { borderColor: item.kind === "attention" ? leaderSlate.border : theme.colors.border },
+                            ]}
+                          >
+                            <View
+                              pointerEvents="none"
+                              style={[styles.kindPillTint, { backgroundColor: meta.tint }]}
+                            />
+                            <Text
+                              style={[
+                                styles.kindPillText,
+                                { color: item.kind === "attention" ? leaderSlate.text : theme.colors.foreground },
+                              ]}
+                            >
                               {meta.label}
                             </Text>
                           </View>
@@ -3473,35 +3501,112 @@ export function SecretaryScreen({ theme, navigation }: PluginScreenProps) {
                             </Text>
                           ) : null}
                         </View>
-                      </View>
+                        <View style={styles.leaderHeaderActions}>
+                          {item.plan || rosterPlanIds.has(item.workspaceId) ? (
+                            <Pressable
+                              accessibilityRole="button"
+                              onPress={() => {
+                                selectMapLeader(item.workspaceId);
+                                if (useMobilePager) scrollToMobilePage(2);
+                                else if (useTabletSplit) setTabletView("map");
+                                else setRightMapOpen(true);
+                              }}
+                              style={[
+                                styles.inlineActionBtn,
+                                {
+                                  backgroundColor:
+                                    showSplitMap &&
+                                    activeMapEntry?.workspaceId === item.workspaceId
+                                      ? theme.colors.surface2
+                                      : "transparent",
+                                  borderColor:
+                                    showSplitMap &&
+                                    activeMapEntry?.workspaceId === item.workspaceId
+                                      ? theme.colors.accent
+                                      : theme.colors.border,
+                                },
+                              ]}
+                            >
+                              <Text
+                                style={[
+                                  styles.inlineActionText,
+                                  { color: theme.colors.foregroundMuted },
+                                ]}
+                              >
+                                进展图
+                              </Text>
+                            </Pressable>
+                          ) : null}
 
-                      <View
-                        style={[
-                          styles.messageCard,
-                          {
-                            backgroundColor: theme.colors.surface1,
-                            borderColor: isQuotingThis ? theme.colors.accent : theme.colors.border,
-                          },
-                        ]}
-                      >
+                          {!item.unread ? (
+                            <Pressable
+                              accessibilityRole="button"
+                              onPress={() =>
+                                setExpandedReadWsIds((prev) =>
+                                  prev.filter((id) => id !== item.workspaceId),
+                                )
+                              }
+                              style={[styles.inlineActionBtn, { borderColor: theme.colors.border }]}
+                            >
+                              <Text
+                                style={[
+                                  styles.inlineActionText,
+                                  { color: theme.colors.foregroundMuted },
+                                ]}
+                              >
+                                收起
+                              </Text>
+                            </Pressable>
+                          ) : null}
+
+                          <Pressable
+                            accessibilityRole="button"
+                            onPress={() => void handleToggleRead(item)}
+                            style={[styles.inlineActionBtn, { borderColor: theme.colors.border }]}
+                          >
+                            <Text
+                              style={[
+                                styles.inlineActionText,
+                                { color: theme.colors.foregroundMuted },
+                              ]}
+                            >
+                              {item.unread ? "已读" : "标未读"}
+                            </Text>
+                          </Pressable>
+
+                          <Pressable
+                            accessibilityRole="button"
+                            onPress={() => openWorkspaceById(item.workspaceId)}
+                            style={styles.leaderSourceAction}
+                          >
+                            <Text style={[styles.inlineActionText, { color: leaderSlate.text }]}>
+                              原现场 →
+                            </Text>
+                          </Pressable>
+                        </View>
+                      </View>
+                      <View style={styles.leaderMessageBody}>
                         {item.lastUserMessage ? (
                           <View
                             style={[
                               styles.quoteAnchor,
-                              { borderLeftColor: theme.colors.border },
+                              {
+                                backgroundColor: theme.colors.surface2,
+                                borderLeftColor: theme.colors.statusSuccess,
+                              },
                             ]}
                           >
                             <Text
-                              numberOfLines={2}
-                              style={[styles.quoteAnchorText, { color: theme.colors.foregroundMuted }]}
+                              numberOfLines={4}
+                              style={[styles.quoteAnchorText, { color: theme.colors.foreground }]}
                             >
-                              你：{item.lastUserMessage}
+                              <Text style={styles.quoteAnchorLabel}>你：</Text>{item.lastUserMessage}
                             </Text>
                           </View>
                         ) : null}
 
                         {item.kind === "pending_review" ? (
-                          <View style={styles.reportPart}>
+                          <View style={[styles.reportPart, item.lastLeaderMessage && styles.reportBeforeReply]}>
                             {item.goalTitle ? (
                               <Text style={[styles.goalHeading, { color: theme.colors.foreground }]}>
                                 ★ {item.goalTitle}
@@ -3563,86 +3668,7 @@ export function SecretaryScreen({ theme, navigation }: PluginScreenProps) {
                         ) : null}
                       </View>
 
-                      <View style={styles.bubbleFooter}>
-                        {item.plan || rosterPlanIds.has(item.workspaceId) ? (
-                          <Pressable
-                            onPress={() => {
-                              selectMapLeader(item.workspaceId);
-                              if (useMobilePager) scrollToMobilePage(2);
-                              else if (useTabletSplit) setTabletView("map");
-                              else setRightMapOpen(true);
-                            }}
-                            style={[
-                              styles.inlineActionBtn,
-                              {
-                                backgroundColor:
-                                  showSplitMap &&
-                                  activeMapEntry?.workspaceId === item.workspaceId
-                                    ? theme.colors.surface2
-                                    : "transparent",
-                                borderColor:
-                                  showSplitMap &&
-                                  activeMapEntry?.workspaceId === item.workspaceId
-                                    ? theme.colors.accent
-                                    : theme.colors.border,
-                              },
-                            ]}
-                          >
-                            <Text
-                              style={[
-                                styles.inlineActionText,
-                                { color: theme.colors.foregroundMuted },
-                              ]}
-                            >
-                              进展图{item.planProgress ? ` ${item.planProgress}` : ""}
-                            </Text>
-                          </Pressable>
-                        ) : null}
-
-                        {!item.unread ? (
-                          <Pressable
-                            onPress={() =>
-                              setExpandedReadWsIds((prev) =>
-                                prev.filter((id) => id !== item.workspaceId),
-                              )
-                            }
-                            style={[styles.inlineActionBtn, { borderColor: theme.colors.border }]}
-                          >
-                            <Text
-                              style={[
-                                styles.inlineActionText,
-                                { color: theme.colors.foregroundMuted },
-                              ]}
-                            >
-                              收起
-                            </Text>
-                          </Pressable>
-                        ) : null}
-
-                        <Pressable
-                          onPress={() => void handleToggleRead(item)}
-                          style={[styles.inlineActionBtn, { borderColor: theme.colors.border }]}
-                        >
-                          <Text
-                            style={[
-                              styles.inlineActionText,
-                              { color: theme.colors.foregroundMuted },
-                            ]}
-                          >
-                            {item.unread ? "已读" : "标未读"}
-                          </Text>
-                        </Pressable>
-
-                        <Pressable
-                          onPress={() => openWorkspaceById(item.workspaceId)}
-                          style={[styles.inlineActionBtn, { borderColor: theme.colors.border }]}
-                        >
-                          <Text style={[styles.inlineActionText, { color: theme.colors.foregroundMuted }]}>
-                            原现场 →
-                          </Text>
-                        </Pressable>
-                      </View>
-                      {leaderCardHighlight(item.workspaceId)}
+                      {leaderCardHighlight(item.workspaceId, true)}
                     </View>
                   );
                 })
@@ -4884,23 +4910,70 @@ const styles = StyleSheet.create({
     borderRadius: 10,
     borderWidth: 1.5,
   },
-  messageCard: {
+  secretaryMessageBody: {
+    marginLeft: 32,
+    minWidth: 0,
+  },
+  expandedLeaderCardHighlight: {
+    borderRadius: 12,
+    borderLeftWidth: 2.5,
+  },
+  leaderMessageCard: {
     borderRadius: 12,
     borderWidth: 1,
-    paddingHorizontal: 16,
-    paddingVertical: 14,
-    gap: 12,
+    borderLeftWidth: 2.5,
     overflow: "hidden",
+  },
+  leaderHeader: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    alignItems: "center",
+    columnGap: 10,
+    rowGap: 5,
+    paddingHorizontal: 12,
+    paddingVertical: 7,
+    borderBottomWidth: 1,
+  },
+  leaderIdentity: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 7,
+    flexGrow: 1,
+    flexShrink: 1,
+    flexBasis: 215,
+    minWidth: 0,
+  },
+  leaderName: {
+    minWidth: 0,
+  },
+  leaderAvatar: {
+    width: 22,
+    height: 22,
+    borderRadius: 6,
+    borderWidth: 1,
+    alignItems: "center",
+    justifyContent: "center",
+    flexShrink: 0,
+  },
+  leaderMessageBody: {
+    paddingHorizontal: 13,
+    paddingVertical: 12,
   },
   richScrollWrap: {
     width: "100%",
   },
-  bubbleFooter: {
+  leaderHeaderActions: {
     flexDirection: "row",
-    alignItems: "center",
     flexWrap: "wrap",
-    gap: 7,
-    paddingLeft: 2,
+    alignItems: "center",
+    justifyContent: "flex-end",
+    gap: 6,
+    marginLeft: "auto",
+  },
+  leaderSourceAction: {
+    justifyContent: "center",
+    paddingHorizontal: 3,
+    paddingVertical: 5,
   },
   userTurnWrap: {
     alignItems: "flex-end",
@@ -5006,15 +5079,26 @@ const styles = StyleSheet.create({
     fontSize: 11,
     fontWeight: "700",
   },
+  leaderAvatarChar: {
+    fontSize: 11,
+    fontWeight: "600",
+  },
   senderName: {
     fontSize: 13.5,
     fontWeight: "600",
     flexShrink: 1,
   },
   kindPill: {
-    paddingHorizontal: 6,
-    paddingVertical: 1.5,
-    borderRadius: 4,
+    paddingHorizontal: 7,
+    paddingVertical: 2,
+    borderRadius: 999,
+    borderWidth: 1,
+    overflow: "hidden",
+    flexShrink: 0,
+  },
+  kindPillTint: {
+    ...StyleSheet.absoluteFillObject,
+    opacity: 0.12,
   },
   kindPillText: {
     fontSize: 10,
@@ -5039,16 +5123,24 @@ const styles = StyleSheet.create({
     fontWeight: "500",
   },
   quoteAnchor: {
-    borderLeftWidth: 2.5,
-    paddingLeft: 10,
-    paddingVertical: 2,
+    borderLeftWidth: 3,
+    borderRadius: 8,
+    paddingHorizontal: 11,
+    paddingVertical: 8,
+    marginBottom: 10,
   },
   quoteAnchorText: {
-    fontSize: 12,
-    lineHeight: 17,
+    fontSize: 13,
+    lineHeight: 19,
+  },
+  quoteAnchorLabel: {
+    fontWeight: "700",
   },
   reportPart: {
     gap: 10,
+  },
+  reportBeforeReply: {
+    marginBottom: 12,
   },
   goalHeading: {
     fontSize: 14.5,

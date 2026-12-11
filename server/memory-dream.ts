@@ -1,9 +1,7 @@
 import type { PaseoAgentTimelineRefetchOptions, PaseoApi, PaseoWorkspace } from "@getpaseo/client";
 import { defineAgentTool } from "@getpaseo/plugin/server";
 import { createHash, randomUUID } from "node:crypto";
-import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
-import path from "node:path";
 import { z } from "zod";
 import type {
   SecretaryMemoryDreamResult,
@@ -374,7 +372,6 @@ export class MemoryDream {
     onStarted: (result: SecretaryMemoryDreamResult) => void,
   ): Promise<SecretaryMemoryDreamResult> {
     let worker: Awaited<ReturnType<PaseoApi["agents"]["create"]>> | undefined;
-    let cwd: string | undefined;
     let result: SecretaryMemoryDreamResult;
     let dreamCheckpoint: string | undefined;
     let taskCheckpoint: { snapshot: string; taskRevision: string; indexRevision: string } | undefined;
@@ -434,8 +431,9 @@ export class MemoryDream {
         ? buildProviderModelString(secretary.provider, secretary.model)
         : await resolveSecretaryProvider(paseo).then((cfg) => buildProviderModelString(cfg.provider, cfg.model));
       if (this.closed) return errorResult("记忆整理已停止。");
-      cwd = await mkdtemp(path.join(os.tmpdir(), "paseo-memory-dream-"));
-      if (this.closed) return errorResult("记忆整理已停止。");
+      // Reuse the secretary's cwd (or home directory) instead of mkdtemp so Paseo
+      // does not register a new ghost project/workspace on every memory dream run.
+      const cwd = secretary?.cwd?.trim() || os.homedir();
       worker = await paseo.agents.create({
         cwd,
         title: mode === "taskSync" ? "✦ 秘书任务记忆同步" : "✦ 秘书记忆整理",
@@ -516,7 +514,6 @@ ${JSON.stringify({
           result = errorResult("暂时无法归档整理会话。");
         }
       }
-      if (cwd) await rm(cwd, { recursive: true, force: true }).catch(() => {});
     }
     if (result.status === "completed") {
       try {

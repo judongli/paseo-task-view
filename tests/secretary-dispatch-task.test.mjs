@@ -206,7 +206,8 @@ async function assertRegisteredHooks() {
     assert.equal(leaderLaunch.labels["paseo.parent-agent-id"], undefined);
     assert.deepEqual(dispatchedPrompts, [initialPrompt]);
     assert.match(leaderLaunch.appendSystemPrompt.join("\n"), /Leader 角色职责与任务进展图协作协议/);
-    assert.match(leaderLaunch.appendSystemPrompt.join("\n"), /Example profile/);
+    assert.match(leaderLaunch.appendSystemPrompt.join("\n"), /list_profiles/);
+    assert.doesNotMatch(leaderLaunch.appendSystemPrompt.join("\n"), /Example profile/);
     for (const name of ["task_map_get", "task_map_upsert_nodes", "task_map_start_node", "task_map_verify_node"]) {
       assert.ok(leaderLaunch.tools.some((tool) => tool.name === name), name);
     }

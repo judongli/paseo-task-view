@@ -1,6 +1,6 @@
 {
   "name": "paseo-task-view",
-  "version": "2.2.0",
+  "version": "2.3.0",
   "description": "Task-centric sidebar, goal-driven progress map, and a full-screen Secretary hub with optional Jev policy routing for Paseo.",
   "repository": {
     "type": "git",
