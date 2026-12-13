@@ -7,6 +7,7 @@ import type {
 import { SidebarRow } from "@getpaseo/plugin/client/ui";
 import { mountExplorerBranchSwitchers } from "./client/explorer-branch-switcher";
 import { getWorkspaceLayoutFromClient } from "./client/layout-bridge";
+import { MemoPanel } from "./client/memo-panel";
 import { ProgressMapPanel } from "./client/progress-map-panel";
 import {
   openSecretaryAgenda,
@@ -16,6 +17,8 @@ import {
 } from "./client/secretary-nav-bridge";
 import { SecretaryScreen } from "./client/secretary-screen";
 import { TaskSidebarView } from "./client/sidebar-view";
+
+const EXPLORER_PANEL_IDS = ["task-map", "task-memos"] as const;
 
 function SecretarySidebarHeaderItem({ currentScreen, openScreen }: PluginSidebarItemProps) {
   const isActive = currentScreen?.screenId === "secretary";
@@ -145,6 +148,13 @@ export default function contribute(client: PluginClientContext) {
     locations: ["explorer", "workspace"],
     Component: ProgressMapPanel,
   });
+  const removeMemoPanel = client.addWorkspacePanel({
+    id: "task-memos",
+    title: "备忘",
+    icon: "FileText",
+    locations: ["explorer"],
+    Component: MemoPanel,
+  });
 
   const removeProgressMapCmd = client.addCommandCenterItem({
     id: "open-task-progress-map",
@@ -155,73 +165,102 @@ export default function contribute(client: PluginClientContext) {
       openPanel("task-map", { location: "explorer" });
     },
   });
+  const removeMemoCmd = client.addCommandCenterItem({
+    id: "open-task-memos",
+    title: "打开工作区备忘",
+    icon: "FileText",
+    context: "workspace",
+    onSelect({ openPanel }) {
+      openPanel("task-memos", { location: "explorer" });
+    },
+  });
 
   // 3) Right Explorer: Native toolbar branch dropdown next to `修改时间 ▾` (Files) and `工作区差异 ▾` (Changes)
   const removeBranchSwitchers = mountExplorerBranchSwitchers(client);
 
-  // 4) Automatically seat the "进展图" tab alongside "文件" and "更改" in Explorer (non-intrusive background open)
+  // Seat both tabs in each foreground workspace without opening or focusing Explorer.
   let disposed = false;
+  const supportsWorkspaceLayout = typeof (client as { workspaceLayout?: unknown }).workspaceLayout === "function";
   const ensuredTabWorkspaces = new Set<string>();
-  const ensureProgressMapTab = (workspaceId: string) => {
-    if (disposed || ensuredTabWorkspaces.has(workspaceId)) return;
+  const retryTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  const waitingLayouts = new Map<string, () => void>();
+  const stopWaitingForLayout = (workspaceId: string) => {
+    const timer = retryTimers.get(workspaceId);
+    if (timer !== undefined) clearTimeout(timer);
+    retryTimers.delete(workspaceId);
+    waitingLayouts.get(workspaceId)?.();
+    waitingLayouts.delete(workspaceId);
+  };
+  const ensureExplorerTabs = (workspaceId: string, attempt = 0) => {
+    if (!supportsWorkspaceLayout || disposed || ensuredTabWorkspaces.has(workspaceId) || retryTimers.has(workspaceId)) return;
     const layout = getWorkspaceLayout(workspaceId);
-    if (!layout) return;
     try {
-      const state = layout.get();
-      const alreadyOpen = state.tabs.some(
-        (t) => t.panelId === "paseo-task-view/task-map",
-      );
-      if (!alreadyOpen) {
+      if (!layout) throw new Error("Workspace layout is unavailable");
+      const opened = new Set(layout.get().tabs.map(({ panelId }) => panelId));
+      for (const id of EXPLORER_PANEL_IDS) {
+        const panelId = `paseo-task-view/${id}`;
+        if (opened.has(panelId)) continue;
         layout.open(
-          { panelId: "paseo-task-view/task-map", params: {} },
+          { panelId, params: {} },
           { placement: { type: "explorer" }, intent: "background" },
         );
       }
       ensuredTabWorkspaces.add(workspaceId);
+      stopWaitingForLayout(workspaceId);
     } catch {
-      // Workspace layout may not be hydrated yet; retry once shortly.
-      setTimeout(() => {
-        if (!disposed && !ensuredTabWorkspaces.has(workspaceId)) {
-          const retryLayout = getWorkspaceLayout(workspaceId);
-          if (!retryLayout) return;
-          try {
-            const state = retryLayout.get();
-            if (!state.tabs.some((t) => t.panelId === "paseo-task-view/task-map")) {
-              retryLayout.open(
-                { panelId: "paseo-task-view/task-map", params: {} },
-                { placement: { type: "explorer" }, intent: "background" },
-              );
-            }
-            ensuredTabWorkspaces.add(workspaceId);
-          } catch {
-            // Ignore if workspace is unavailable
-          }
-        }
-      }, 800);
+      const retry = (delay: number) => {
+        if (disposed || retryTimers.has(workspaceId)) return;
+        retryTimers.set(workspaceId, setTimeout(() => {
+          retryTimers.delete(workspaceId);
+          ensureExplorerTabs(workspaceId, attempt + 1);
+        }, delay));
+      };
+      // Layout hydration is local and may complete without a daemon update.
+      if (layout && !waitingLayouts.has(workspaceId)) {
+        waitingLayouts.set(workspaceId, layout.subscribe(() => retry(0)));
+      }
+      if (attempt < 3) retry(400 * 2 ** attempt);
     }
   };
 
-  void client.paseo.workspaces
-    .list()
-    .then((res) => {
-      for (const ws of res.entries) {
-        if (!ws.background) ensureProgressMapTab(ws.id);
-      }
-    })
-    .catch(() => {});
-
   const unsubWorkspaces = client.paseo.workspaces.subscribe((update) => {
     if (update.kind === "upsert" && !update.workspace.background) {
-      ensureProgressMapTab(update.workspace.id);
+      ensureExplorerTabs(update.workspace.id);
     } else if (update.kind === "remove") {
       ensuredTabWorkspaces.delete(update.id);
+      stopWaitingForLayout(update.id);
     }
   });
+
+  const seatExistingTabs = async () => {
+    const cursors = new Set<string>();
+    let cursor: string | undefined;
+    while (!disposed) {
+      const { entries, pageInfo } = await client.paseo.workspaces.list({
+        sort: [{ key: "project_id", direction: "asc" }],
+        page: { limit: 200, cursor },
+      });
+      for (let offset = 0; !disposed && offset < entries.length; offset += 12) {
+        if (offset > 0) await new Promise<void>((resolve) => setTimeout(resolve, 0));
+        for (const workspace of entries.slice(offset, offset + 12)) {
+          if (!workspace.background) ensureExplorerTabs(workspace.id);
+        }
+      }
+      const next = pageInfo?.nextCursor;
+      if (!pageInfo?.hasMore || !next || cursors.has(next)) return;
+      cursors.add(next);
+      cursor = next;
+    }
+  };
+  if (supportsWorkspaceLayout) void seatExistingTabs().catch(() => {});
 
   return () => {
     disposed = true;
     unsubWorkspaces();
+    for (const id of new Set([...retryTimers.keys(), ...waitingLayouts.keys()])) stopWaitingForLayout(id);
     removeBranchSwitchers();
+    removeMemoCmd();
+    removeMemoPanel();
     removeProgressMapCmd();
     removeProgressMapPanel();
     removeSidebarView();

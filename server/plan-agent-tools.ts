@@ -7,7 +7,10 @@ import {
   summarizePlanProgress,
   upsertNodeInputSchema,
 } from "../shared/plan-contracts";
+import { SECRETARY_ROLE_LABEL, SECRETARY_ROLE_VALUE } from "../shared/secretary-contracts";
 import type { TaskPlanStore } from "./plan-store";
+import { ensureSecretaryAgent, getSavedSecretaryModeId } from "./secretary-agent";
+import { isSecretaryRootWorkspace } from "./secretary-directory";
 
 const TASK_PARENT_META_KEY = "paseo.taskParentWorkspaceId";
 
@@ -56,6 +59,7 @@ export function buildLeaderSystemPrompt(_profiles: readonly OfficialAgentProfile
   const lines: string[] = [
     "## Leader 角色职责与任务进展图协作协议",
     "你是当前任务的 **Leader（统筹协调者）**，负责和用户对话、明确目标、规划达成路径，并通过右侧「进展图」（`task_map_*` 工具）统筹推进任务：",
+    "查阅或更新用户的共享备忘录、记录待办或了解关联任务时，调用 `leader_message_secretary` 请秘书统一协助，处理结果会异步回传。",
     "1. **只统筹、不亲自下场干活**：你的职责是与用户沟通对齐目标和方案、拆解任务、**协调并派发 Worker 去执行具体的代码编写、排查、测试和截图取证**，然后审核 Worker 的产出与证据、把控全局进度。不要自己直接下场写大量业务代码或包办具体实现（纯问答讨论除外）。",
     "2. **必须走 Paseo 多 Agent 协作方式，严禁使用内置 Subagent**：派发和沟通 Worker **必须**使用 Paseo 的多 Agent 编排工具（`create_workspace` 开隔离 worktree → `create_agent` 创建 Worker → `send_agent_prompt` / `get_agent_status` 协作沟通），**严禁使用模型自带的内置 subagent**（如 `invoke_subagent`、Claude Code 的 `Task/Agent` 工具、Codex 内置子代理等），以确保 Worker 的分支自动归属当前任务、状态实时同步到任务工作台、并严格使用用户配置的指定模型。",
     "3. **以用户点击「✓ 验收通过」为硬分界线**：接到需求先调 `task_map_get`，读取 `goalState`，以 `goal.status === \"done\"`（`acceptedByUser: true`）为准，不从对话猜测。没有目标就用 `task_map_upsert_nodes` 立一个 `role: \"goal\"`。未验收（`status !== \"done\"`，包括 `planned`、`in_progress`、`pending_review`）时，所有补充、返工和修 Bug 都追加为 `role: \"path\"` 节点，汇聚到同一目标的 `dependsOn` 下，不得替换、降级或清空当前目标；仅当用户明确要求清空时，才可用 `task_map_remove_nodes` 显式移除旧节点。",
@@ -71,6 +75,62 @@ export function buildLeaderSystemPrompt(_profiles: readonly OfficialAgentProfile
 
   return lines.join("\n");
 }
+
+export const leaderMessageSecretaryTool = defineAgentTool({
+  name: "leader_message_secretary",
+  description: "向「✦ 秘书」发送一条消息，请求秘书查阅/更新用户的共享备忘录、管理今日待办或协调其他任务的上下文；系统会自动附上你的任务身份，秘书处理完成后会异步回传给你。",
+  input: z.object({
+    message: z.string().trim().min(1).max(4000).describe("要发给秘书的请求或同步内容"),
+  }),
+  async execute({ message }, { agent, paseo, signal }) {
+    // Some hosts omit labels from tool context. The background and destination checks
+    // also prevent the Secretary from sending to itself on those hosts.
+    const { labels } = agent as typeof agent & { labels?: Readonly<Record<string, string>> };
+    if (labels?.[SECRETARY_ROLE_LABEL] === SECRETARY_ROLE_VALUE) {
+      return { isError: true, text: "秘书不能使用此工具给自己发消息。" };
+    }
+    if (agent.background || agent.parentAgentId || labels?.["paseo.parent-agent-id"] || !agent.workspaceId) {
+      return { isError: true, text: "只有前台顶层 Leader 可以给秘书发消息。" };
+    }
+
+    try {
+      const rootWorkspaceId = await resolveTaskRootWorkspaceId(paseo, agent.workspaceId);
+      const workspace = await paseo.workspaces.ref(rootWorkspaceId).refresh();
+      if (rootWorkspaceId !== agent.workspaceId || !workspace || !isSecretaryRootWorkspace(workspace)) {
+        return { isError: true, text: "无法确认当前工作区是顶层任务工作区。" };
+      }
+      if (signal.aborted) return { isError: true, text: "消息发送已取消。" };
+      const workspaceTitle = workspace.title?.trim() || workspace.name?.trim() ||
+        workspace.projectDisplayName?.trim() || rootWorkspaceId;
+      const secretaryAgentId = await ensureSecretaryAgent(paseo);
+      if (secretaryAgentId === agent.id) {
+        return { isError: true, text: "秘书不能使用此工具给自己发消息。" };
+      }
+      // Keep the title on one line and prevent it from introducing envelope delimiters.
+      const headerTitle = workspaceTitle.replace(/[\r\n\u2028\u2029]+/g, " ")
+        .replaceAll("[", "［").replaceAll("]", "］").replaceAll("|", "｜");
+      const header = `[来自任务 Leader · ${headerTitle} | workspaceId=${rootWorkspaceId} | leaderAgentId=${agent.id}]`;
+      const sessionMode = await getSavedSecretaryModeId();
+      if (signal.aborted) return { isError: true, text: "消息发送已取消。" };
+      await paseo.agents.ref(secretaryAgentId).send(`${header}\n${message}`, {
+        ...(sessionMode ? { sessionMode } : {}),
+        sourceAgentId: agent.id,
+        activeTurnBehavior: "queue",
+      });
+      const result = {
+        ok: true,
+        sent: true,
+        secretaryAgentId,
+        workspaceId: rootWorkspaceId,
+        workspaceTitle,
+        note: "消息已异步发送给 ✦ 秘书，秘书处理后会通过回复回传给你。",
+      };
+      return { text: JSON.stringify(result, null, 2), structuredContent: result };
+    } catch {
+      return { isError: true, text: "暂时无法给秘书发送消息，请稍后重试。" };
+    }
+  },
+});
 
 export function createPlanAgentTools(store: TaskPlanStore): AgentToolDefinition[] {
   const getTool = defineAgentTool({

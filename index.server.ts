@@ -29,6 +29,7 @@ import { JevPolicyRouter } from "./server/jev-router";
 import { readTimelineMessage, readTimelineType } from "./server/timeline-utils";
 import {
   isActiveSecretaryWorkspace,
+  isSecretaryRootWorkspace,
   listSecretaryAgents,
   listSecretaryWorkspaces,
   readTaskParentWorkspaceId,
@@ -43,6 +44,7 @@ import {
   getSavedSecretaryModeId,
   getSecretaryModelCatalog,
   SECRETARY_DISPATCH_GUIDANCE,
+  SECRETARY_LEADER_MESSAGE_GUIDANCE,
   SECRETARY_MEMORY_READ_GUIDANCE,
   SECRETARY_SAVED_PROMPT_LABEL,
   SECRETARY_SAVED_PROMPT_VERSION,
@@ -52,6 +54,7 @@ import {
 import {
   buildLeaderSystemPrompt,
   createPlanAgentTools,
+  leaderMessageSecretaryTool,
   resolveTaskRootWorkspaceId,
   type OfficialAgentProfile,
 } from "./server/plan-agent-tools";
@@ -1426,7 +1429,8 @@ export default function contribute(server: PluginServerContext) {
       const needsDispatchGuidance = promptVersion === "true";
       const needsTaskContextGuidance = needsDispatchGuidance || promptVersion === "2";
       const hasLegacyPrompt = needsTaskContextGuidance || promptVersion === "3";
-      const savedPrompt = hasLegacyPrompt || promptVersion === SECRETARY_SAVED_PROMPT_VERSION;
+      const needsLeaderMessageGuidance = hasLegacyPrompt || promptVersion === "4";
+      const savedPrompt = needsLeaderMessageGuidance || promptVersion === SECRETARY_SAVED_PROMPT_VERSION;
       return {
         ...request,
         tools: [...request.tools, ...additions],
@@ -1436,6 +1440,7 @@ export default function contribute(server: PluginServerContext) {
           ...(needsDispatchGuidance ? [SECRETARY_DISPATCH_GUIDANCE] : []),
           ...(needsTaskContextGuidance ? [SECRETARY_TASK_CONTEXT_GUIDANCE] : []),
           ...(hasLegacyPrompt ? [SECRETARY_MEMORY_READ_GUIDANCE] : []),
+          ...(needsLeaderMessageGuidance ? [SECRETARY_LEADER_MESSAGE_GUIDANCE] : []),
           ...(!savedPrompt ? [buildSecretarySystemPrompt()] : []),
         ],
       };
@@ -1451,7 +1456,8 @@ export default function contribute(server: PluginServerContext) {
     }
     // 3) Exclude any agent running inside a child worktree / sub-workspace of a task
     const workspacesRes = await paseo.workspaces.list().catch(() => ({ entries: [] }));
-    const currentWs = workspacesRes.entries.find((ws) => ws.id === request.workspaceId);
+    const currentWs = workspacesRes.entries.find((ws) => ws.id === request.workspaceId)
+      ?? await paseo.workspaces.ref(request.workspaceId).refresh().catch(() => null);
     if (
       currentWs &&
       (currentWs.parentWorkspaceId || readTaskParentWorkspaceId(currentWs.metadata))
@@ -1468,7 +1474,10 @@ export default function contribute(server: PluginServerContext) {
     const dynamicPrompt = buildLeaderSystemPrompt(officialProfiles);
 
     const existingNames = new Set(request.tools.map((t) => t.name));
-    const additions = planTools.filter((t) => !existingNames.has(t.name));
+    const leaderTools = currentWs && isSecretaryRootWorkspace(currentWs)
+      ? [...planTools, leaderMessageSecretaryTool]
+      : planTools;
+    const additions = leaderTools.filter((t) => !existingNames.has(t.name));
     return {
       ...request,
       tools: [...request.tools, ...additions],

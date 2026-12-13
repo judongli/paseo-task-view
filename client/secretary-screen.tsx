@@ -29,37 +29,23 @@ import {
 } from "@getpaseo/plugin/client";
 import * as PluginUi from "@getpaseo/plugin/client/ui";
 import {
-  readReportImageRpc,
-  reviewGoalRpc,
-  type ReportScreenshot,
-} from "../shared/plan-contracts";
-import {
   clearReadInboxRpc,
   deleteAgendaItemRpc,
-  deleteMemoDocRpc,
-  getMemoDocRpc,
   getSecretaryFeedRpc,
   getSecretaryModelCatalogRpc,
   listAgendaRpc,
-  listMemoDocsRpc,
   markInboxReadRpc,
-  promoteMemoTaskRpc,
-  readMemoImageRpc,
-  saveMemoDocRpc,
-  saveMemoImageRpc,
   sendSecretaryMessageRpc,
   updateJevConfigRpc,
   updateSecretaryModelRpc,
   upsertAgendaItemRpc,
   watchAgendaSubscription,
-  watchMemoDocsSubscription,
   type AgendaDocument,
   type AgendaBucket,
   type AgendaItem,
   type JevStatus,
   type LeaderRosterEntry,
   type MentionableLeader,
-  type MemoDoc,
   type MemoDocSummary,
   type RoutingReceipt,
   type RunningLeader,
@@ -80,10 +66,17 @@ import {
 import { ConfettiBurst } from "./confetti-burst";
 import { filterLeaderMentions } from "./secretary-mentions";
 import { TaskProgressMapView } from "./task-progress-map-view";
-import { MemoWysiwygEditor, type MemoEditorHandle } from "./memo-wysiwyg-editor";
+import { MemoLibraryView, type MemoLibraryHandle } from "./memo-library-view";
 import { MemoryDrawer } from "./memory-drawer";
+import { splitMarkdownAndUiBlocks } from "./genui-parser";
+import { InlineGenUiBlock } from "./inline-genui-block";
 
-function ChatRichText({ text, agentId }: { text: string; agentId?: string | null }) {
+function ChatRichText({ text, agentId, theme, onSend }: {
+  text: string;
+  agentId?: string | null;
+  theme: PluginTheme;
+  onSend?: (message: string) => Promise<void>;
+}) {
   const scrollRef = useRef<View | null>(null);
   const syncHorizontalContainment = useCallback(() => {
     if (Platform.OS !== "web") return;
@@ -111,13 +104,26 @@ function ChatRichText({ text, agentId }: { text: string; agentId?: string | null
     }
   ).Markdown;
 
+  const segments = useMemo(() => RichMessageComp ? [] : splitMarkdownAndUiBlocks(text), [RichMessageComp, text]);
+  const renderMarkdown = (value: string, key?: number) => MarkdownComp
+    ? <MarkdownComp key={key}>{value}</MarkdownComp>
+    : <Text key={key} style={[styles.fallbackText, { color: theme.colors.foreground }]}>{value}</Text>;
   const content = RichMessageComp ? (
     <RichMessageComp agentId={agentId ?? undefined}>{text}</RichMessageComp>
-  ) : MarkdownComp ? (
-    <MarkdownComp>{text}</MarkdownComp>
-  ) : (
-    <Text style={styles.fallbackText}>{text}</Text>
-  );
+  ) : segments.map((segment, index) => {
+    if (segment.kind === "ui") {
+      return (
+        <InlineGenUiBlock
+          key={`ui-${index}`}
+          source={segment.source}
+          theme={theme}
+          onSend={onSend}
+          fallback={renderMarkdown(segment.raw)}
+        />
+      );
+    }
+    return renderMarkdown(segment.text, index);
+  });
 
   return (
     <View
@@ -221,51 +227,6 @@ function formatElapsedShort(iso: string | null): string {
   } catch {
     return "";
   }
-}
-
-function ThumbnailShot({
-  shot,
-  theme,
-  onExpand,
-}: {
-  shot: ReportScreenshot;
-  theme: PluginTheme;
-  onExpand: (dataUrl: string, caption: string) => void;
-}) {
-  const readImage = useRpc(readReportImageRpc);
-  const [dataUrl, setDataUrl] = useState<string | null>(null);
-
-  useEffect(() => {
-    let active = true;
-    void readImage({ path: shot.path })
-      .then((res) => {
-        if (active) setDataUrl(res.dataUrl);
-      })
-      .catch(() => {});
-    return () => {
-      active = false;
-    };
-  }, [readImage, shot.path]);
-
-  return (
-    <Pressable
-      onPress={() => {
-        if (dataUrl) onExpand(dataUrl, shot.caption);
-      }}
-      style={[
-        styles.thumbCard,
-        { backgroundColor: theme.colors.surface2, borderColor: theme.colors.border },
-      ]}
-    >
-      {dataUrl ? (
-        <Image source={{ uri: dataUrl }} resizeMode="cover" style={styles.thumbImg} />
-      ) : (
-        <View style={styles.thumbLoading}>
-          <ActivityIndicator size="small" color={theme.colors.foregroundMuted} />
-        </View>
-      )}
-    </Pressable>
-  );
 }
 
 function ProjectChip({
@@ -1091,23 +1052,11 @@ export function SecretaryScreen({ theme, navigation }: PluginScreenProps) {
   const fetchAgenda = useRpc(listAgendaRpc);
   const upsertAgenda = useRpc(upsertAgendaItemRpc);
   const deleteAgenda = useRpc(deleteAgendaItemRpc);
-  const listMemos = useRpc(listMemoDocsRpc);
-  const getMemo = useRpc(getMemoDocRpc);
-  const saveMemo = useRpc(saveMemoDocRpc);
-  const saveMemoImage = useRpc(saveMemoImageRpc);
-  const readMemoImage = useRpc(readMemoImageRpc);
-  const readMemoImageByPath = useCallback(
-    (relativePath: string) => readMemoImage({ relativePath }),
-    [readMemoImage],
-  );
-  const deleteMemo = useRpc(deleteMemoDocRpc);
-  const promoteMemo = useRpc(promoteMemoTaskRpc);
   const fetchFeed = useRpc(getSecretaryFeedRpc);
   const fetchModelCatalog = useRpc(getSecretaryModelCatalogRpc);
   const updateModelRpc = useRpc(updateSecretaryModelRpc);
   const sendMessageRpc = useRpc(sendSecretaryMessageRpc);
   const updateJevRpc = useRpc(updateJevConfigRpc);
-  const reviewGoal = useRpc(reviewGoalRpc);
   const markReadRpc = useRpc(markInboxReadRpc);
   const clearReadRpc = useRpc(clearReadInboxRpc);
   const hostToast = PluginUi.useToast();
@@ -1154,15 +1103,8 @@ export function SecretaryScreen({ theme, navigation }: PluginScreenProps) {
   });
   const [agendaBucket, setAgendaBucket] = useState<AgendaBucket>("today");
   const [memoDocs, setMemoDocs] = useState<MemoDocSummary[] | null>(null);
-  const memoWatchSequence = useRef(0);
-  const [memoDocId, setMemoDocId] = useState<string | null>(null);
-  const [memoDoc, setMemoDoc] = useState<MemoDoc | null>(null);
-  const [memoLoadError, setMemoLoadError] = useState<string | null>(null);
-  const [creatingMemo, setCreatingMemo] = useState(false);
-  const missingMemoIds = useRef(new Set<string>());
-  const memoNavigation = useRef(0);
-  const memoEditor = useRef<MemoEditorHandle>(null);
-  const memoFetchSequence = useRef(0);
+  const [memoEditing, setMemoEditing] = useState(false);
+  const memoLibrary = useRef<MemoLibraryHandle>(null);
   const agendaPaneWidth = useRef(new Animated.Value(264)).current;
   const [agendaClock, setAgendaClock] = useState(Date.now);
   const [todayDoneOpen, setTodayDoneOpen] = useState(false);
@@ -1199,6 +1141,7 @@ export function SecretaryScreen({ theme, navigation }: PluginScreenProps) {
     readonly { id: string; dataUrl: string; data: string; mimeType: string }[]
   >([]);
   const [sending, setSending] = useState(false);
+  const inlineSendInFlight = useRef(false);
 
   const [jevEditorOpen, setJevEditorOpen] = useState(false);
   const [jevKeyDraft, setJevKeyDraft] = useState("");
@@ -1432,48 +1375,9 @@ export function SecretaryScreen({ theme, navigation }: PluginScreenProps) {
       updateAgenda(event.agenda);
     }, [updateAgenda]),
   );
-  const memoSubscription = useSubscription(
-    watchMemoDocsSubscription,
-    emptySub,
-    useCallback(({ docs }: { docs: MemoDocSummary[] }) => {
-      memoWatchSequence.current++;
-      setMemoDocs(docs);
-    }, []),
-  );
 
   useEffect(() => {
-    if (agendaBucket !== "memo") return;
-    let active = true;
-    const sequence = memoWatchSequence.current;
-    void listMemos({}).then(({ docs }) => {
-      if (active && sequence === memoWatchSequence.current) setMemoDocs(docs);
-    }).catch((error: unknown) => {
-      if (active && sequence === memoWatchSequence.current) showToast(String(error));
-    });
-    return () => { active = false; };
-  }, [agendaBucket, listMemos, showToast]);
-
-  const memoSummary = memoDocs?.find(({ id }) => id === memoDocId);
-  useEffect(() => {
-    if (!memoDocId) return;
-    const sequence = ++memoFetchSequence.current;
-    void getMemo({ id: memoDocId }).then(({ doc }) => {
-      if (sequence !== memoFetchSequence.current) return;
-      setMemoLoadError(doc ? null : "这篇备忘已不存在");
-      if (doc) {
-        missingMemoIds.current.delete(memoDocId);
-        setMemoDoc((current) => current?.id === doc.id && current.updatedAt > doc.updatedAt ? current : doc);
-      } else {
-        missingMemoIds.current.add(memoDocId);
-      }
-    }).catch((error: unknown) => {
-      if (sequence === memoFetchSequence.current) setMemoLoadError(String(error));
-    });
-    return () => { memoFetchSequence.current++; };
-  }, [getMemo, memoDocId, memoSummary]);
-
-  useEffect(() => {
-    const target = memoDocId ? (viewportWidth < 1100 ? Math.min(480, viewportWidth - 360) : 520) : 264;
+    const target = memoEditing ? (viewportWidth < 1100 ? Math.min(480, viewportWidth - 360) : 520) : 264;
     const animation = Animated.timing(agendaPaneWidth, {
       toValue: Math.max(264, Math.min(target, screenWidth - 240)),
       duration: 200,
@@ -1482,7 +1386,7 @@ export function SecretaryScreen({ theme, navigation }: PluginScreenProps) {
     });
     animation.start();
     return () => animation.stop();
-  }, [agendaPaneWidth, memoDocId, screenWidth, viewportWidth]);
+  }, [agendaPaneWidth, memoEditing, screenWidth, viewportWidth]);
 
   const refreshFeed = useCallback(
     async (silent = false) => {
@@ -1591,7 +1495,7 @@ export function SecretaryScreen({ theme, navigation }: PluginScreenProps) {
 
   const showLeftAgenda = !useMobilePager && leftAgendaOpen;
   const showSplitMap = !useMobilePager && !useTabletSplit && rightMapOpen && mapRoster.length > 0 &&
-    (!showLeftAgenda || !memoDocId || screenWidth >= 1240);
+    (!showLeftAgenda || !memoEditing || screenWidth >= 1240);
   // Scroll, shortcuts and map clicks share focusedMapWsId. A visible map also
   // has a rendered default selection before any of those interactions.
   const currentMentionWorkspaceId = showSplitMap || viewMode === "map"
@@ -1948,16 +1852,17 @@ export function SecretaryScreen({ theme, navigation }: PluginScreenProps) {
   }, [clearReadRpc, inboxItems, refreshFeed, showToast]);
 
   const handleRedirectToSecretary = useCallback(
-    async (text: string) => {
+    async (text: string, redirect = true) => {
       if (sending) return;
       setSending(true);
       try {
         await sendMessageRpc({ message: text, forceSecretary: true });
-        showToast("已改发给 ✦ 秘书");
+        showToast(redirect ? "已改发给 ✦ 秘书" : "已发给 ✦ 秘书");
         await refreshFeed(true);
         setTimeout(() => scrollFeedToEnd(true), 80);
       } catch (e) {
         showToast(e instanceof Error ? e.message : String(e));
+        if (!redirect) throw e;
       } finally {
         setSending(false);
       }
@@ -1966,7 +1871,7 @@ export function SecretaryScreen({ theme, navigation }: PluginScreenProps) {
   );
 
   const handleRedirectToLeader = useCallback(
-    async (text: string, target: SecretaryInboxItem) => {
+    async (text: string, target: SecretaryInboxItem, redirect = true) => {
       if (sending || !target.agentId) return;
       setSending(true);
       try {
@@ -1979,17 +1884,37 @@ export function SecretaryScreen({ theme, navigation }: PluginScreenProps) {
           },
         });
         setExpandedReadWsIds((prev) => prev.filter((id) => id !== target.workspaceId));
-        showToast(`已改发给「${target.workspaceTitle}」Leader`);
+        showToast(`${redirect ? "已改发" : "已发"}给「${target.workspaceTitle}」Leader`);
         await refreshFeed(true);
         setTimeout(() => scrollFeedToEnd(true), 80);
       } catch (e) {
         showToast(e instanceof Error ? e.message : String(e));
+        if (!redirect) throw e;
       } finally {
         setSending(false);
       }
     },
     [refreshFeed, scrollFeedToEnd, sendMessageRpc, sending, showToast],
   );
+
+  const handleInlineSend = useCallback(async (text: string, target?: SecretaryInboxItem) => {
+    const message = text.trim();
+    if (!message || message.length > 32_000) {
+      const error = new Error(message ? "回复过长，请缩短后重试。" : "回复不能为空。");
+      showToast(error.message);
+      throw error;
+    }
+    if (sending || inlineSendInFlight.current || (target && !target.agentId)) {
+      throw new Error("暂时无法发送，请稍后重试。");
+    }
+    inlineSendInFlight.current = true;
+    try {
+      if (target) await handleRedirectToLeader(message, target, false);
+      else await handleRedirectToSecretary(message, false);
+    } finally {
+      inlineSendInFlight.current = false;
+    }
+  }, [handleRedirectToLeader, handleRedirectToSecretary, sending, showToast]);
 
   const handleSend = useCallback(async () => {
     const clean = composerText.trim();
@@ -2104,35 +2029,6 @@ export function SecretaryScreen({ theme, navigation }: PluginScreenProps) {
     }
   }, [jevEndpointDraft, jevKeyDraft, showToast, updateJevRpc]);
 
-  const handleReview = useCallback(
-    async (item: SecretaryInboxItem, approved: boolean) => {
-      if (!item.goalNodeId) return;
-      setSending(true);
-      try {
-        await reviewGoal({
-          workspaceId: item.workspaceId,
-          nodeId: item.goalNodeId,
-          approved,
-          comment: approved ? "在秘书主屏确认验收通过" : "在秘书主屏打回修改",
-        });
-        await markReadRpc({
-          workspaceId: item.workspaceId,
-          read: true,
-          markerAt: new Date().toISOString(),
-        }).catch(() => {});
-        showToast(
-          approved ? `「${item.workspaceTitle}」已验收通过` : `「${item.workspaceTitle}」已打回修改`,
-        );
-        await refreshFeed(true);
-      } catch (e) {
-        showToast(e instanceof Error ? e.message : String(e));
-      } finally {
-        setSending(false);
-      }
-    },
-    [markReadRpc, refreshFeed, reviewGoal, showToast],
-  );
-
   const handleOpenAgendaItem = useCallback((item: AgendaItem) => {
     setSelectedAgendaId((prev) => {
       if (prev === item.id) return null;
@@ -2210,53 +2106,13 @@ export function SecretaryScreen({ theme, navigation }: PluginScreenProps) {
     completionTimers.current.set(item.id, timer);
   };
 
-  const closeMemo = async () => {
-    try {
-      await memoEditor.current?.flush();
-      memoNavigation.current++;
-      setMemoDocId(null);
-      setMemoDoc(null);
-      setMemoLoadError(null);
-      return true;
-    } catch {
-      return false;
-    }
-  };
+  const closeMemo = async () => (await memoLibrary.current?.close()) ?? true;
 
-  const openMemo = (id: string, doc?: MemoDoc) => {
-    memoNavigation.current++;
+  const openMemo = (id: string) => {
     setAgendaBucket("memo");
     setTodayDoneOpen(false);
-    setMemoLoadError(null);
-    setMemoDoc(doc ?? null);
-    setMemoDocId(id);
+    memoLibrary.current?.open(id);
   };
-
-  const saveNewMemo = async (content: string) => {
-    const result = await saveMemo({ content });
-    if (result.status !== "saved") throw new Error("无法创建新备忘");
-    return result.doc;
-  };
-
-  const createMemo = async () => {
-    if (creatingMemo) return;
-    const navigationVersion = memoNavigation.current;
-    setCreatingMemo(true);
-    try {
-      const doc = await saveNewMemo("# 新备忘\n\n## 任务清单\n- [ ] ");
-      if (agendaMounted.current && memoNavigation.current === navigationVersion) openMemo(doc.id, doc);
-    } catch (e) {
-      showToast(e instanceof Error ? e.message : String(e));
-    } finally {
-      setCreatingMemo(false);
-    }
-  };
-
-  const todayMemoTasks = useMemo(() => new Set(
-    (agenda?.items ?? []).flatMap(({ status, bucket, memoRef }) =>
-      status !== "done" && bucket === "today" && memoRef?.docId === memoDocId ? [memoRef.taskText] : [],
-    ),
-  ), [agenda, memoDocId]);
 
   const handleRestoreAgenda = useCallback(
     async (item: AgendaItem) => {
@@ -2356,8 +2212,7 @@ export function SecretaryScreen({ theme, navigation }: PluginScreenProps) {
   }, [agenda, agendaBadgeScale, todayDoneItems]);
 
   const closeAgenda = async () => {
-    if (memoDocId && !(await closeMemo())) return;
-    memoNavigation.current++;
+    if (!(await closeMemo())) return;
     setTodayDoneOpen(false);
     setLeftAgendaOpen(false);
   };
@@ -2388,8 +2243,7 @@ export function SecretaryScreen({ theme, navigation }: PluginScreenProps) {
                 aria-selected={selected}
                 onPress={async () => {
                   if (selected) return;
-                  if (memoDocId && !(await closeMemo())) return;
-                  memoNavigation.current++;
+                  if (!(await closeMemo())) return;
                   setAgendaBucket(bucket);
                   setTodayDoneOpen(false);
                   setSelectedAgendaId(null);
@@ -2443,65 +2297,17 @@ export function SecretaryScreen({ theme, navigation }: PluginScreenProps) {
         </View>
       </View>
 
-      {memoDocId ? (
-        memoDoc?.id === memoDocId ? (
-          <>
-          {memoLoadError ? (
-            <View style={styles.memoWarning}>
-              <Text style={[styles.leftTodoMiniBtnText, { color: theme.colors.foregroundMuted }]}>{memoLoadError}</Text>
-              {missingMemoIds.current.has(memoDocId) ? (
-                <Pressable accessibilityRole="button" onPress={() => memoEditor.current?.recover()}>
-                  <Text style={[styles.leftTodoMiniBtnText, { color: theme.colors.accent }]}>另存为新备忘</Text>
-                </Pressable>
-              ) : null}
-            </View>
-          ) : null}
-          <MemoWysiwygEditor
-            key={memoDocId}
-            ref={memoEditor}
-            doc={memoDoc}
-            theme={theme}
-            todayTaskTexts={todayMemoTasks}
-            onBack={() => { void closeMemo(); }}
-            onError={showToast}
-            onSaveImage={saveMemoImage}
-            onReadImage={readMemoImageByPath}
-            onPreviewImage={(dataUrl, caption) => setLightbox({ dataUrl, caption })}
-            onSave={(content, baseRevision) => saveMemo({ id: memoDocId, content, baseRevision })}
-            onSaveCopy={saveNewMemo}
-            onOpenCopy={(copy) => {
-              if (!agendaMounted.current) return;
-              openMemo(copy.id, copy);
-              showToast("草稿已另存，原备忘未被覆盖");
-            }}
-            onDelete={async () => {
-              const navigationVersion = memoNavigation.current;
-              await deleteMemo({ id: memoDocId });
-              missingMemoIds.current.add(memoDocId);
-              if (memoNavigation.current !== navigationVersion) return;
-              memoNavigation.current++;
-              setMemoDocId(null);
-              setMemoDoc(null);
-              setMemoLoadError(null);
-            }}
-            onPromote={async (taskText) => {
-              const { agenda: next } = await promoteMemo({ docId: memoDocId, taskText });
-              updateAgenda(next);
-              showToast("已迁入今日待办");
-            }}
-          />
-          </>
-        ) : (
-          <View style={styles.leftAgendaEmpty}>
-            <Pressable accessibilityRole="button" onPress={() => { void closeMemo(); }}>
-              <Text style={{ color: theme.colors.foreground }}>← 返回</Text>
-            </Pressable>
-            {memoLoadError ? (
-              <Text style={{ color: theme.colors.foregroundMuted }}>{memoLoadError}</Text>
-            ) : <ActivityIndicator color={theme.colors.foregroundMuted} />}
-          </View>
-        )
-      ) : agendaBucket === "today" ? (
+      <View style={[styles.memoLibrarySlot, agendaBucket !== "memo" && styles.hiddenPane]}>
+        <MemoLibraryView
+          ref={memoLibrary}
+          theme={theme}
+          onDocumentsChange={setMemoDocs}
+          onEditingChange={setMemoEditing}
+          onAgendaChange={updateAgenda}
+          onPreviewImage={(dataUrl, caption) => setLightbox({ dataUrl, caption })}
+        />
+      </View>
+      {agendaBucket === "today" ? (
       <ScrollView
         key={agendaBucket}
         style={styles.leftAgendaScroll}
@@ -2897,67 +2703,7 @@ export function SecretaryScreen({ theme, navigation }: PluginScreenProps) {
           })
         )}
       </ScrollView>
-      ) : (
-        <ScrollView
-          style={styles.leftAgendaScroll}
-          contentContainerStyle={styles.leftAgendaScrollContent}
-          keyboardShouldPersistTaps="handled"
-          showsVerticalScrollIndicator={false}
-        >
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel="新建文档"
-            testID="secretary-memo-new"
-            disabled={creatingMemo}
-            onPress={() => { void createMemo(); }}
-            style={styles.agendaMemoNew}
-          >
-            <Text style={[styles.leftTodoMiniBtnText, { color: theme.colors.foregroundMuted }]}>
-              {creatingMemo ? "新建中…" : "+ 新建文档"}
-            </Text>
-          </Pressable>
-          {memoDocs === null ? (
-            memoSubscription.status === "error" ? (
-              <Text style={{ color: theme.colors.foregroundMuted }}>{memoSubscription.error.message}</Text>
-            ) : <ActivityIndicator color={theme.colors.foregroundMuted} />
-          ) : memoDocs.length === 0 ? (
-            <View style={styles.leftAgendaEmpty}>
-              <Text style={[styles.leftAgendaEmptyTitle, { color: theme.colors.foregroundMuted }]}>暂无备忘</Text>
-              <Text style={[styles.leftAgendaEmptyHint, { color: theme.colors.foregroundMuted }]}>
-                把长期想法记在这里，和 ✦ 秘书一起维护。
-              </Text>
-            </View>
-          ) : memoDocs.map((doc) => (
-            <Pressable
-              key={doc.id}
-              accessibilityRole="button"
-              accessibilityLabel={doc.title}
-              testID={`secretary-memo-doc-${doc.id}`}
-              onPress={() => openMemo(doc.id)}
-              style={({ pressed }) => [
-                styles.agendaMemoRow,
-                { backgroundColor: pressed ? theme.colors.surface1 : "transparent" },
-              ]}
-            >
-              <View style={styles.agendaMemoTitleRow}>
-                <Text numberOfLines={1} style={[styles.agendaMemoTitle, { color: theme.colors.foreground }]}>
-                  {doc.title}
-                </Text>
-                {doc.checklistTotal > 0 ? (
-                  <Text style={[styles.leftAgendaCountText, { color: theme.colors.foregroundMuted }]}>
-                    {doc.checklistDone}/{doc.checklistTotal}
-                  </Text>
-                ) : null}
-              </View>
-              {doc.preview ? (
-                <Text numberOfLines={2} style={[styles.leftTodoNotes, { color: theme.colors.foregroundMuted }]}>
-                  {doc.preview}
-                </Text>
-              ) : null}
-            </Pressable>
-          ))}
-        </ScrollView>
-      )}
+      ) : null}
 
       {todayDoneOpen && todayDoneItems.length > 0 ? (
         <View
@@ -3333,7 +3079,12 @@ export function SecretaryScreen({ theme, navigation }: PluginScreenProps) {
                           </View>
                         </View>
                         <View style={styles.secretaryMessageBody}>
-                          <ChatRichText text={msg.text} agentId={secretaryAgentId} />
+                          <ChatRichText
+                            text={msg.text}
+                            agentId={secretaryAgentId}
+                            theme={theme}
+                            onSend={sending ? undefined : handleInlineSend}
+                          />
                         </View>
                       </View>
                     );
@@ -3345,14 +3096,10 @@ export function SecretaryScreen({ theme, navigation }: PluginScreenProps) {
                   const isQuotingThis = quoteTargetWsId === item.workspaceId;
                   const timeStr = formatShortTime(item.updatedAt);
                   const isCollapsedRead = !item.unread && !expandedReadSet.has(item.workspaceId);
+                  const leaderReply = item.lastLeaderMessage?.trim() ? item.lastLeaderMessage : null;
 
                   if (isCollapsedRead) {
-                    const oneLinePreview = (
-                      item.reportSummary ||
-                      item.lastLeaderMessage ||
-                      item.goalTitle ||
-                      ""
-                    )
+                    const oneLinePreview = (leaderReply ?? "")
                       .replace(/```[\s\S]*?```/g, "[卡片]")
                       .replace(/\s+/g, " ")
                       .trim();
@@ -3585,88 +3332,37 @@ export function SecretaryScreen({ theme, navigation }: PluginScreenProps) {
                           </Pressable>
                         </View>
                       </View>
-                      <View style={styles.leaderMessageBody}>
-                        {item.lastUserMessage ? (
-                          <View
-                            style={[
-                              styles.quoteAnchor,
-                              {
-                                backgroundColor: theme.colors.surface2,
-                                borderLeftColor: theme.colors.statusSuccess,
-                              },
-                            ]}
-                          >
-                            <Text
-                              numberOfLines={4}
-                              style={[styles.quoteAnchorText, { color: theme.colors.foreground }]}
+                      {item.lastUserMessage || leaderReply ? (
+                        <View style={styles.leaderMessageBody}>
+                          {item.lastUserMessage ? (
+                            <View
+                              style={[
+                                styles.quoteAnchor,
+                                {
+                                  backgroundColor: theme.colors.surface2,
+                                  borderLeftColor: theme.colors.statusSuccess,
+                                },
+                              ]}
                             >
-                              <Text style={styles.quoteAnchorLabel}>你：</Text>{item.lastUserMessage}
-                            </Text>
-                          </View>
-                        ) : null}
-
-                        {item.kind === "pending_review" ? (
-                          <View style={[styles.reportPart, item.lastLeaderMessage && styles.reportBeforeReply]}>
-                            {item.goalTitle ? (
-                              <Text style={[styles.goalHeading, { color: theme.colors.foreground }]}>
-                                ★ {item.goalTitle}
+                              <Text
+                                numberOfLines={4}
+                                style={[styles.quoteAnchorText, { color: theme.colors.foreground }]}
+                              >
+                                <Text style={styles.quoteAnchorLabel}>你：</Text>{item.lastUserMessage}
                               </Text>
-                            ) : null}
-                            {item.reportSummary ? (
-                              <ChatRichText text={item.reportSummary} agentId={item.agentId} />
-                            ) : null}
-                            {item.reportScreenshots.length > 0 ? (
-                              <View style={styles.thumbRow}>
-                                {item.reportScreenshots.map((shot, i) => (
-                                  <ThumbnailShot
-                                    key={`${shot.path}-${i}`}
-                                    shot={shot}
-                                    theme={theme}
-                                    onExpand={(dataUrl, caption) =>
-                                      setLightbox({ dataUrl, caption })
-                                    }
-                                  />
-                                ))}
-                              </View>
-                            ) : null}
-                            {item.goalNodeId ? (
-                              <View style={styles.reviewActionStrip}>
-                                <Pressable
-                                  disabled={sending}
-                                  onPress={() => void handleReview(item, true)}
-                                  style={[
-                                    styles.approveBtn,
-                                    {
-                                      backgroundColor: theme.colors.statusSuccess,
-                                      opacity: sending ? 0.6 : 1,
-                                    },
-                                  ]}
-                                >
-                                  <Text style={styles.approveBtnText}>✓ 验收通过</Text>
-                                </Pressable>
-                                <Pressable
-                                  disabled={sending}
-                                  onPress={() => void handleReview(item, false)}
-                                  style={[styles.rejectBtn, { borderColor: theme.colors.border }]}
-                                >
-                                  <Text
-                                    style={[
-                                      styles.rejectBtnText,
-                                      { color: theme.colors.statusDanger },
-                                    ]}
-                                  >
-                                    打回修改
-                                  </Text>
-                                </Pressable>
-                              </View>
-                            ) : null}
-                          </View>
-                        ) : null}
+                            </View>
+                          ) : null}
 
-                        {item.lastLeaderMessage ? (
-                          <ChatRichText text={item.lastLeaderMessage} agentId={item.agentId} />
-                        ) : null}
-                      </View>
+                          {leaderReply ? (
+                            <ChatRichText
+                              text={leaderReply}
+                              agentId={item.agentId}
+                              theme={theme}
+                              onSend={item.agentId && !sending ? (text) => handleInlineSend(text, item) : undefined}
+                            />
+                          ) : null}
+                        </View>
+                      ) : null}
 
                       {leaderCardHighlight(item.workspaceId, true)}
                     </View>
@@ -5136,65 +4832,9 @@ const styles = StyleSheet.create({
   quoteAnchorLabel: {
     fontWeight: "700",
   },
-  reportPart: {
-    gap: 10,
-  },
-  reportBeforeReply: {
-    marginBottom: 12,
-  },
-  goalHeading: {
-    fontSize: 14.5,
-    fontWeight: "600",
-  },
   fallbackText: {
     fontSize: 13.5,
     lineHeight: 21,
-  },
-  thumbRow: {
-    flexDirection: "row",
-    flexWrap: "wrap",
-    gap: 10,
-  },
-  thumbCard: {
-    width: 180,
-    height: 112,
-    borderRadius: 8,
-    borderWidth: 1,
-    overflow: "hidden",
-  },
-  thumbImg: {
-    width: "100%",
-    height: "100%",
-  },
-  thumbLoading: {
-    flex: 1,
-    alignItems: "center",
-    justifyContent: "center",
-  },
-  reviewActionStrip: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 10,
-  },
-  approveBtn: {
-    paddingHorizontal: 14,
-    paddingVertical: 7,
-    borderRadius: 7,
-  },
-  approveBtnText: {
-    color: "#ffffff",
-    fontSize: 12.5,
-    fontWeight: "600",
-  },
-  rejectBtn: {
-    paddingHorizontal: 12,
-    paddingVertical: 7,
-    borderRadius: 7,
-    borderWidth: 1,
-  },
-  rejectBtnText: {
-    fontSize: 12.5,
-    fontWeight: "600",
   },
   jevEditorBox: {
     paddingHorizontal: 18,
@@ -5920,41 +5560,11 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     marginVertical: 3,
   },
-  agendaMemoRow: {
-    borderRadius: 6,
-    paddingHorizontal: 8,
-    paddingVertical: 8,
-    gap: 3,
-    marginBottom: 2,
-  },
-  agendaMemoTitleRow: {
-    flexDirection: "row",
-    alignItems: "baseline",
-    justifyContent: "space-between",
-    gap: 8,
-  },
-  agendaMemoTitle: {
-    flexShrink: 1,
-    fontSize: 13,
-    fontWeight: "500",
-  },
-  agendaMemoNew: {
-    alignSelf: "flex-start",
-    paddingHorizontal: 8,
-    paddingVertical: 8,
-    marginBottom: 4,
-  },
+  memoLibrarySlot: { flex: 1, minHeight: 0 },
   agendaMemoRef: {
     alignSelf: "flex-start",
     marginLeft: 25,
     maxWidth: "88%",
-  },
-  memoWarning: {
-    flexDirection: "row",
-    justifyContent: "space-between",
-    gap: 8,
-    paddingHorizontal: 16,
-    paddingVertical: 8,
   },
   agendaPending: {
     opacity: 0.55,

@@ -118,7 +118,7 @@ async function assertRegisteredHooks() {
   const { default: contribute } = await import("./index.server.ts");
   const {
     SECRETARY_SAVED_PROMPT_LABEL, SECRETARY_SAVED_PROMPT_VERSION,
-    SECRETARY_DISPATCH_GUIDANCE, SECRETARY_TASK_CONTEXT_GUIDANCE,
+    SECRETARY_DISPATCH_GUIDANCE, SECRETARY_TASK_CONTEXT_GUIDANCE, SECRETARY_LEADER_MESSAGE_GUIDANCE,
   } = await import("./server/secretary-agent.ts");
   const { selectSecretaryLeaders } = await import("./server/secretary-directory.ts");
   const { SECRETARY_ROLE_LABEL, SECRETARY_ROLE_VALUE } = await import("./shared/secretary-contracts.ts");
@@ -149,6 +149,7 @@ async function assertRegisteredHooks() {
       },
       workspaces: {
         list: async () => ({ entries: workspaces }),
+        ref: (id) => ({ refresh: async () => workspaces.find((workspace) => workspace.id === id) ?? null }),
         async create({ title, background }) {
           workspaces.push({ id: rootId, title, background, metadata: {}, status: "idle", projectDisplayName: "Example project" });
           return {
@@ -187,13 +188,14 @@ async function assertRegisteredHooks() {
       assert.ok(SECRETARY_DISPATCH_GUIDANCE && secretary.appendSystemPrompt.some((prompt) =>
         prompt.includes(SECRETARY_DISPATCH_GUIDANCE)),
       `an existing saved secretary receives dispatch guidance on ${reason} hook replay`);
-      for (const version of ["true", "2", SECRETARY_SAVED_PROMPT_VERSION]) {
+      for (const version of ["true", "2", "4", SECRETARY_SAVED_PROMPT_VERSION]) {
         const launch = await open({ request: {
           ...savedSecretary, reason, labels: { ...savedSecretary.labels, [SECRETARY_SAVED_PROMPT_LABEL]: version },
         } }, { paseo, signal });
         assert.ok(launch.tools.some(({ name }) => name === "secretary_read_task_plan"));
-        assert.ok(SECRETARY_TASK_CONTEXT_GUIDANCE);
-        assert.equal(launch.appendSystemPrompt.includes(SECRETARY_TASK_CONTEXT_GUIDANCE), version !== SECRETARY_SAVED_PROMPT_VERSION);
+        assert.ok(!launch.tools.some(({ name }) => name === "leader_message_secretary"));
+        assert.equal(launch.appendSystemPrompt.includes(SECRETARY_TASK_CONTEXT_GUIDANCE), version === "true" || version === "2");
+        assert.equal(launch.appendSystemPrompt.includes(SECRETARY_LEADER_MESSAGE_GUIDANCE), version !== SECRETARY_SAVED_PROMPT_VERSION);
       }
     }
     const dispatch = secretary.tools.find(({ name }) => name === "secretary_dispatch_task");
@@ -208,15 +210,23 @@ async function assertRegisteredHooks() {
     assert.match(leaderLaunch.appendSystemPrompt.join("\n"), /Leader 角色职责与任务进展图协作协议/);
     assert.match(leaderLaunch.appendSystemPrompt.join("\n"), /list_profiles/);
     assert.doesNotMatch(leaderLaunch.appendSystemPrompt.join("\n"), /Example profile/);
-    for (const name of ["task_map_get", "task_map_upsert_nodes", "task_map_start_node", "task_map_verify_node"]) {
+    for (const name of ["task_map_get", "task_map_upsert_nodes", "task_map_start_node", "task_map_verify_node", "leader_message_secretary"]) {
       assert.ok(leaderLaunch.tools.some((tool) => tool.name === name), name);
     }
-    assert.ok(leaderLaunch.tools.every((tool) => tool.name !== "secretary_dispatch_task"));
+    assert.ok(leaderLaunch.tools.every(({ name }) => name.startsWith("task_map_") || name === "leader_message_secretary"));
     const child = { id: "worker", workspaceId: rootId, labels: { "paseo.parent-agent-id": leaderId } };
     agents.push(child);
     assert.equal((await open({
       request: { ...leaderLaunch, agentId: child.id, labels: child.labels, tools: [] },
     }, { paseo, signal })), undefined, "Workers must not inherit Leader tools");
+    workspaces.push({ id: "child-task", parentWorkspaceId: rootId });
+    assert.equal(await open({
+      request: { ...leaderLaunch, workspaceId: "child-task", tools: [] },
+    }, { paseo, signal }), undefined, "Agents in child workspaces must not inherit Leader tools");
+    const unknownWorkspaceLaunch = await open({
+      request: { ...leaderLaunch, workspaceId: "missing-task", tools: [] },
+    }, { paseo, signal });
+    assert.ok(!unknownWorkspaceLaunch?.tools.some(({ name }) => name === "leader_message_secretary"));
     assert.equal(selectSecretaryLeaders(agents).get(rootId)?.id, leaderId);
     const overview = secretary.tools.find(({ name }) => name === "secretary_tasks_overview");
     const response = await overview.execute({}, { paseo, signal });
@@ -226,7 +236,7 @@ async function assertRegisteredHooks() {
   }
 }
 
-test("registered plugin hooks give the dispatched Leader plan tools and make it visible to the secretary", async (t) => {
+test("registered plugin hooks give only top-level Leaders the plan and Secretary messaging tools", async (t) => {
   const home = await mkdtemp(path.join(os.tmpdir(), "secretary-dispatch-"));
   t.after(() => rm(home, { recursive: true, force: true }));
   // The real entry migrates legacy memo files at module load. A separate home
