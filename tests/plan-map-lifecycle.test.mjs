@@ -1,16 +1,39 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { buildLeaderSystemPrompt, createPlanAgentTools } from "../server/plan-agent-tools.ts";
 import { TaskPlanStore } from "../server/plan-store.ts";
+import {
+  createDeliveryInputSchema,
+  findReadyNodeIds,
+  focusDeliveryRpc,
+  reviewGoalRpc,
+  upsertNodeInputSchema,
+} from "../shared/plan-contracts.ts";
 
 const rootId = "task-root";
 const goalId = "first-release";
 const prerequisiteId = "first-release-check";
-const goal = { id: goalId, title: "First release", role: "goal" };
-const nextGoal = { id: "next-release", title: "Follow-up release", role: "goal" };
+const goal = {
+  id: goalId, title: "First release", role: "goal", goal: "Publish the release preview",
+  acceptanceCriteria: [
+    { id: "auto", kind: "auto", text: "Regression tests pass" },
+    { id: "manual", kind: "manual", text: "Review the preview" },
+  ],
+};
+const nextGoal = { ...goal, id: "next-release", title: "Follow-up release" };
+const delivery = {
+  title: goal.title, summary: "First release preview", goal: goal.goal, acceptanceCriteria: goal.acceptanceCriteria,
+};
+const auto = { id: "auto", passed: true, evidence: "12 regression tests passed." };
+const manual = { id: "manual", passed: false, evidence: "Open the release page to inspect the preview." };
+const submission = {
+  nodeId: goalId,
+  criteriaResults: [auto, manual],
+  report: { summary: "The release preview is available." },
+};
 
 async function fixture(t) {
   const directory = await mkdtemp(path.join(os.tmpdir(), "plan-map-lifecycle-"));
@@ -36,8 +59,8 @@ async function fixture(t) {
     assert.ok(tool);
     return tool.execute(tool.input.parse(input), context);
   };
-  const get = async () => {
-    const result = await invoke("task_map_get", {});
+  const get = async (deliveryId) => {
+    const result = await invoke("task_map_get", { deliveryId });
     assert.notEqual(result.isError, true, result.text);
     return JSON.parse(result.text);
   };
@@ -55,13 +78,12 @@ async function createInitialMap(store, { withPrerequisite = false } = {}) {
 }
 
 async function submitGoal(store) {
-  const submitted = await store.verifyNode(rootId, {
-    nodeId: goalId,
-    report: { summary: "The first release checks passed." },
-    verifiedBy: "agent",
-  });
-  assert.equal(submitted.node.status, "pending_review");
-  return submitted.plan;
+  const { plan, gaps } = await store.submitReview(rootId, submission);
+  assert.deepEqual(gaps, []);
+  const node = plan.nodes.find(({ id }) => id === goalId);
+  assert.equal(node.status, "pending_review");
+  assert.ok(node.reviewId);
+  return node.reviewId;
 }
 
 async function acceptGoal(store) {
@@ -72,9 +94,10 @@ async function acceptGoal(store) {
     verifiedBy: "agent",
   });
   assert.equal(pathResult.node.status, "done");
-  await submitGoal(store);
+  const reviewId = await submitGoal(store);
   const accepted = await store.reviewGoal(rootId, {
     nodeId: goalId,
+    reviewId,
     approved: true,
     comment: "Approved by the user",
   });
@@ -82,101 +105,179 @@ async function acceptGoal(store) {
   return accepted;
 }
 
-test("resetMap replaces an accepted map atomically, validates a clean DAG and increments its revision", async (t) => {
-  const { directory, store, get, upsert } = await fixture(t);
-  const accepted = await acceptGoal(store);
-  const reset = {
-    resetMap: true,
-    title: "Independent map",
-    summary: "A new, independent request",
-  };
-
-  const staleDependency = await upsert({
-    ...reset,
-    nodes: [{ ...nextGoal, dependsOn: [goalId] }],
-  });
-  assert.equal(staleDependency.isError, true, staleDependency.text);
-  assert.match(staleDependency.text, /不存在/);
-
-  const cyclic = await upsert({
-    ...reset,
-    nodes: [
-      { ...nextGoal, dependsOn: ["new-path"] },
-      { id: "new-path", title: "New implementation", dependsOn: [nextGoal.id] },
-    ],
-  });
-  assert.equal(cyclic.isError, true, cyclic.text);
-  assert.match(cyclic.text, /循环/);
-  assert.deepEqual(await new TaskPlanStore(directory).getPlan(rootId), accepted);
-
-  const result = await upsert({
-    ...reset,
-    nodes: [
-      { ...nextGoal, dependsOn: ["new-path"] },
-      { id: "new-path", title: "New implementation" },
-    ],
-  });
-  assert.notEqual(result.isError, true, result.text);
-  const fresh = await get();
-  assert.equal(fresh.taskRootWorkspaceId, rootId);
-  assert.equal(fresh.title, reset.title);
-  assert.equal(fresh.summary, reset.summary);
-  assert.equal(fresh.revision, accepted.revision + 1);
-  assert.deepEqual(fresh.nodes.map(({ id, status }) => [id, status]).sort(), [
-    ["new-path", "planned"],
-    [nextGoal.id, "planned"],
-  ]);
-  assert.deepEqual(fresh.goalState, { goalId: nextGoal.id, status: "planned", acceptedByUser: false });
-  assert.deepEqual((await new TaskPlanStore(directory).getPlan(rootId)).nodes, fresh.nodes);
-});
-
-for (const status of ["planned", "in_progress", "pending_review"]) {
-  test(`resetMap rejects an unaccepted ${status} goal without changing its map`, async (t) => {
-    const { store, get, upsert } = await fixture(t);
-    await createInitialMap(store);
-    if (status === "in_progress") await store.startNode(rootId, { nodeId: goalId });
-    if (status === "pending_review") await submitGoal(store);
-    const before = await store.getPlan(rootId);
-    assert.deepEqual((await get()).goalState, { goalId, status, acceptedByUser: false });
-
-    const result = await upsert({
-      resetMap: true,
-      title: "Replacement",
-      summary: "An independent request",
-      nodes: [nextGoal],
-    });
-    assert.equal(result.isError, true, result.text);
-    assert.match(result.text, /尚未验收/);
-    assert.match(result.text, /resetMap/);
-    assert.deepEqual(await store.getPlan(rootId), before);
-  });
+function deliveryById(plan, id) {
+  const item = plan.deliveries.find((entry) => entry.id === id);
+  assert.ok(item, "expected a matching delivery");
+  return item;
 }
 
-test("a related follow-up rolls an accepted goal into a done prerequisite and preserves acceptance history", async (t) => {
-  const { store, get, upsert } = await fixture(t);
+test("creating a delivery while review is pending keeps only a summary of history in the focused view", async (t) => {
+  const { store, directory, invoke, get } = await fixture(t);
+  const empty = await get();
+  assert.equal(empty.focusDeliveryId, null);
+  assert.deepEqual(empty.deliveries, []);
+  const initial = await createInitialMap(store);
+  const first = initial.focusDeliveryId;
+  const reviewId = await submitGoal(store);
+  const previous = await store.getPlan(rootId);
+  const request = {
+    ...delivery, title: "Independent release", summary: "A separate request",
+    paths: [{ id: "build", title: "Build" }, { id: "test", title: "Check build", dependsOn: ["build"] }],
+  };
+  const result = await invoke("task_map_create_delivery", request);
+  assert.notEqual(result.isError, true, result.text);
+  const { deliveryId, goalId: newGoalId, readyNodeIds } = result.structuredContent;
+  assert.ok(deliveryId);
+  assert.notEqual(deliveryId, first);
+  assert.equal(newGoalId, "goal");
+  assert.deepEqual(readyNodeIds, ["build"]);
+
+  const current = await get();
+  assert.equal(current.focusDeliveryId, deliveryId);
+  assert.equal(current.title, request.title);
+  assert.equal(current.summary, request.summary);
+  assert.equal(current.revision, previous.revision + 1);
+  assert.deepEqual(current.nodes.map(({ id }) => id).sort(), ["build", "goal", "test"]);
+  assert.deepEqual(current.nodes.find(({ role }) => role === "goal").dependsOn, ["test"]);
+  assert.deepEqual(current.readyNodeIds, ["build"]);
+  assert.equal(current.deliveries.length, 2);
+  const waiting = deliveryById(current, first);
+  assert.equal(waiting.goalStatus, "pending_review");
+  assert.equal(waiting.pendingReviewCount, 1);
+  assert.equal(deliveryById(current, deliveryId).pendingReviewCount, 0);
+  assert.ok(current.deliveries.every((entry) => !("nodes" in entry)));
+  assert.ok(!JSON.stringify(current).includes(reviewId));
+  const preview = await get(first);
+  assert.equal(preview.deliveryId, first);
+  assert.equal(preview.focusDeliveryId, deliveryId);
+  assert.equal(preview.nodes[0].reviewId, reviewId);
+  assert.equal((await get()).revision, current.revision);
+
+  const reloaded = new TaskPlanStore(directory);
+  const [summary] = await reloaded.listPlanSummaries();
+  assert.equal(summary.pendingReview, 1);
+  assert.equal(summary.goalStatus, "planned");
+  assert.equal(summary.total, current.nodes.length);
+  const persisted = await reloaded.getPlan(rootId);
+  assert.equal(persisted.focusDeliveryId, deliveryId);
+  assert.deepEqual(deliveryById(persisted, first), deliveryById(previous, first));
+  const rpc = { workspaceId: rootId, deliveryId: first };
+  assert.deepEqual(focusDeliveryRpc.input.parse(rpc), rpc);
+  const updates = [];
+  const unsubscribe = reloaded.subscribe(rootId, (plan) => updates.push(plan));
+  const focused = await reloaded.focusDelivery(rootId, first);
+  await reloaded.focusDelivery(rootId, first);
+  unsubscribe();
+  assert.deepEqual(updates, [focused]);
+  assert.equal(focused.focusDeliveryId, first);
+  assert.equal(focused.revision, persisted.revision + 1);
+  assert.equal(focused.title, previous.title);
+  assert.equal(focused.summary, previous.summary);
+  assert.deepEqual(focused.nodes, previous.nodes);
+  assert.deepEqual((await new TaskPlanStore(directory).getPlan(rootId)), focused);
+});
+
+test("delivery creation validates its goal, parent and local DAG before changing focus or history", async (t) => {
+  const { store, directory } = await fixture(t);
+  const before = await createInitialMap(store, { withPrerequisite: true });
+  for (const invalid of [{ goal: " " }, { acceptanceCriteria: [] }, { paths: [goal] }]) {
+    assert.equal(createDeliveryInputSchema.safeParse({ ...delivery, ...invalid }).success, false);
+  }
+  const build = { id: "build", title: "Build" };
+  for (const invalid of [
+    { goal: " " }, { acceptanceCriteria: [] }, { parentDeliveryId: "unknown" },
+    { paths: [{ ...build, dependsOn: [prerequisiteId] }] },
+    { paths: [{ ...build, dependsOn: ["test"] }, { id: "test", title: "Check", dependsOn: ["build"] }] },
+    { paths: [goal] }, { paths: [build, build] },
+  ]) {
+    await assert.rejects(store.createDelivery(rootId, { ...delivery, ...invalid }));
+  }
+  await assert.rejects(store.focusDelivery(rootId, "unknown"));
+  await assert.rejects(store.upsertNodes(rootId, { deliveryId: "unknown", nodes: [build] }));
+  assert.deepEqual(await store.getPlan(rootId), before);
+  assert.deepEqual(await new TaskPlanStore(directory).getPlan(rootId), before);
+});
+
+test("a small follow-up links an accepted delivery without inheriting any execution nodes", async (t) => {
+  const { store, get, invoke } = await fixture(t);
   const accepted = await acceptGoal(store);
-  const oldGoal = accepted.nodes.find(({ id }) => id === goalId);
-  const result = await upsert({
-    title: "Follow-up map",
-    summary: "Build on the accepted first release",
-    nodes: [nextGoal],
+  const parentDeliveryId = accepted.focusDeliveryId;
+  const result = await invoke("task_map_create_delivery", {
+    ...delivery, title: "Small correction", parentDeliveryId,
   });
   assert.notEqual(result.isError, true, result.text);
-
   const plan = await get();
-  assert.equal(plan.title, "Follow-up map");
-  assert.equal(plan.summary, "Build on the accepted first release");
-  assert.equal(plan.revision, accepted.revision + 1);
-  const retained = plan.nodes.find(({ id }) => id === goalId);
-  assert.equal(retained.role, "path");
-  assert.equal(retained.status, "done");
-  assert.deepEqual(retained.report, oldGoal.report);
-  assert.equal(retained.verificationSummary, oldGoal.verificationSummary);
-  assert.deepEqual(retained.dependsOn, [prerequisiteId]);
-  assert.deepEqual(plan.nodes.filter(({ role }) => role === "goal").map(({ id, dependsOn }) => [id, dependsOn]), [
-    [nextGoal.id, [goalId]],
+  assert.equal(deliveryById(plan, plan.focusDeliveryId).parentDeliveryId, parentDeliveryId);
+  assert.equal(deliveryById(plan, parentDeliveryId).goalStatus, "done");
+  assert.equal(plan.nodes.length, 1);
+  assert.equal(plan.nodes[0].role, "goal");
+  assert.deepEqual(plan.nodes[0].dependsOn, []);
+  assert.deepEqual(plan.readyNodeIds, []);
+  assert.deepEqual(deliveryById(await store.getPlan(rootId), parentDeliveryId), deliveryById(accepted, parentDeliveryId));
+});
+
+test("same-ID paths and goals in different deliveries remain isolated during background work and review", async (t) => {
+  const { store, invoke, directory } = await fixture(t);
+  const request = { ...delivery, paths: [{ id: "check", title: "Verify" }] };
+  const first = (await store.createDelivery(rootId, request)).focusDeliveryId;
+  const focused = await store.createDelivery(rootId, { ...request, title: "Independent release" });
+  const second = focused.focusDeliveryId;
+  const check = { deliveryId: first, nodeId: "check" };
+  const started = await invoke("task_map_start_node", check);
+  assert.notEqual(started.isError, true, started.text);
+  const verified = await invoke("task_map_verify_node", { ...check, verificationSummary: "Passed" });
+  assert.notEqual(verified.isError, true, verified.text);
+  const submitted = await invoke("task_map_submit_review", { ...submission, deliveryId: first, nodeId: "goal" });
+  assert.notEqual(submitted.isError, true, submitted.text);
+  const firstReview = submitted.structuredContent.reviewId;
+  assert.ok(firstReview);
+  const waiting = await store.getPlan(rootId);
+  assert.equal(waiting.focusDeliveryId, second);
+  assert.deepEqual(waiting.nodes, focused.nodes);
+  assert.equal(deliveryById(waiting, first).nodes.find((n) => n.role === "goal").reviewId, firstReview);
+
+  await store.verifyNode(rootId, { nodeId: "check", verificationSummary: "Also passed" });
+  const { plan, gaps } = await store.submitReview(rootId, { ...submission, nodeId: "goal" });
+  assert.deepEqual(gaps, []);
+  const secondReview = plan.nodes.find((node) => node.role === "goal").reviewId;
+  assert.notEqual(firstReview, secondReview);
+  const approval = { deliveryId: first, nodeId: "goal", reviewId: firstReview, approved: true };
+  await assert.rejects(store.reviewGoal(rootId, { ...approval, deliveryId: second }));
+  const approved = await store.reviewGoal(rootId, approval);
+  assert.equal(approved.focusDeliveryId, second);
+  assert.deepEqual(approved.nodes, plan.nodes);
+  assert.equal(deliveryById(approved, first).nodes.find((n) => n.role === "goal").status, "done");
+
+  await store.focusDelivery(rootId, first);
+  const rejected = await store.reviewGoal(rootId, {
+    deliveryId: second, nodeId: "goal", reviewId: secondReview, approved: false, comment: "Revise the preview",
+  });
+  assert.equal(rejected.focusDeliveryId, first);
+  assert.deepEqual(rejected.nodes, deliveryById(approved, first).nodes);
+  assert.equal(deliveryById(rejected, second).nodes.find((n) => n.role === "goal").status, "failed");
+  assert.deepEqual(await new TaskPlanStore(directory).getPlan(rootId), rejected);
+});
+
+test("concurrent edits and path removal are scoped to a delivery even across focus changes", async (t) => {
+  const { store, invoke, get } = await fixture(t);
+  const first = (await store.createDelivery(rootId, delivery)).focusDeliveryId;
+  const current = await store.createDelivery(rootId, { ...delivery, title: "Second" });
+  const second = current.focusDeliveryId;
+  const patch = (deliveryId, title) => ({ deliveryId, nodes: [{ id: "same", title }] });
+  const [a, b] = await Promise.all([
+    invoke("task_map_upsert_nodes", patch(first, "First path")),
+    invoke("task_map_upsert_nodes", patch(second, "Second path")),
+    store.focusDelivery(rootId, first),
   ]);
-  assert.deepEqual(plan.goalState, { goalId: nextGoal.id, status: "planned", acceptedByUser: false });
+  assert.notEqual(a.isError, true, a.text);
+  assert.notEqual(b.isError, true, b.text);
+  assert.equal((await get()).revision, current.revision + 3);
+  assert.equal((await get()).nodes.find((node) => node.id === "same").title, "First path");
+  assert.equal((await get(second)).nodes.find((node) => node.id === "same").title, "Second path");
+  const result = await invoke("task_map_remove_nodes", { deliveryId: second, nodeIds: ["same"] });
+  assert.notEqual(result.isError, true, result.text);
+  assert.deepEqual((await get()).readyNodeIds, ["same"]);
+  assert.deepEqual((await get(second)).readyNodeIds, []);
 });
 
 test("task_map_get distinguishes no goal, agent submission and actual user approval", async (t) => {
@@ -184,14 +285,14 @@ test("task_map_get distinguishes no goal, agent submission and actual user appro
   assert.deepEqual((await get()).goalState, { goalId: null, status: null, acceptedByUser: false });
 
   await createInitialMap(store);
-  await submitGoal(store);
+  const reviewId = await submitGoal(store);
   assert.deepEqual((await get()).goalState, { goalId, status: "pending_review", acceptedByUser: false });
 
-  await store.reviewGoal(rootId, { nodeId: goalId, approved: true });
+  await store.reviewGoal(rootId, { nodeId: goalId, reviewId, approved: true });
   assert.deepEqual((await get()).goalState, { goalId, status: "done", acceptedByUser: true });
 });
 
-test("an unaccepted goal stays current when new work arrives, with an explicit remove escape hatch", async (t) => {
+test("new work invalidates the pending review without replacing the delivery goal", async (t) => {
   const { store, get, upsert, invoke } = await fixture(t);
   await createInitialMap(store);
   await submitGoal(store);
@@ -211,33 +312,33 @@ test("an unaccepted goal stays current when new work arrives, with an explicit r
   assert.deepEqual(updated.goalState, { goalId, status: "planned", acceptedByUser: false });
   const currentGoal = updated.nodes.find(({ id }) => id === goalId);
   assert.equal(currentGoal.title, goal.title);
+  assert.ok(!currentGoal.reviewId);
   assert.deepEqual(currentGoal.dependsOn, ["regression"]);
   assert.deepEqual(updated.nodes.find(({ id }) => id === "regression").dependsOn, ["bugfix"]);
 
-  const prematureReview = await invoke("task_map_verify_node", {
-    nodeId: goalId,
-    report: { summary: "Unfinished paths must prevent final review" },
-  });
-  assert.match(prematureReview.text, /尚未完成的路径/);
+  const prematureReview = await invoke("task_map_submit_review", submission);
+  assert.equal(prematureReview.isError, true);
+  assert.deepEqual(prematureReview.structuredContent.gaps.map((gap) => gap.nodeId).sort(), ["bugfix", "regression"]);
   assert.equal((await get()).goalState.status, "planned");
 
   const partial = await invoke("task_map_remove_nodes", { nodeIds: [goalId] });
   assert.equal(partial.isError, true, partial.text);
+  const clear = await invoke("task_map_remove_nodes", { nodeIds: updated.nodes.map((node) => node.id) });
+  assert.equal(clear.isError, true, clear.text);
   assert.equal((await get()).goalState.goalId, goalId);
 
-  const removed = await invoke("task_map_remove_nodes", { nodeIds: updated.nodes.map(({ id }) => id) });
+  const removed = await invoke("task_map_remove_nodes", { nodeIds: ["regression"] });
   assert.notEqual(removed.isError, true, removed.text);
-  assert.deepEqual((await get()).nodes, []);
-  const fresh = await upsert({ resetMap: true, title: "New map", summary: "Explicitly replaced", nodes: [nextGoal] });
-  assert.notEqual(fresh.isError, true, fresh.text);
+  assert.deepEqual((await get()).nodes.map((node) => node.id).sort(), ["bugfix", goalId]);
 });
 
 test("the accepted history cannot be reopened through ordinary tool mutations", async (t) => {
-  const { store, get, upsert, invoke } = await fixture(t);
+  const { store, invoke } = await fixture(t);
   const accepted = await acceptGoal(store);
 
   for (const [toolName, input] of [
     ["task_map_start_node", { nodeId: goalId, force: true }],
+    ["task_map_submit_review", submission],
     ["task_map_verify_node", { nodeId: goalId, report: { summary: "A stale submission" } }],
     ["task_map_upsert_nodes", { nodes: [{ ...goal, title: "A replacement request" }] }],
     ["task_map_upsert_nodes", { nodes: [{ id: "bugfix", title: "A separate concern" }] }],
@@ -247,15 +348,15 @@ test("the accepted history cannot be reopened through ordinary tool mutations", 
   }
   assert.deepEqual(await store.getPlan(rootId), accepted);
 
-  const rolled = await upsert({ title: "Follow-up", summary: "Second release", nodes: [nextGoal] });
-  assert.notEqual(rolled.isError, true, rolled.text);
-  const frozen = await get();
-  const restarted = await invoke("task_map_start_node", { nodeId: prerequisiteId, force: true });
+  const focused = await store.createDelivery(rootId, delivery);
+  const restarted = await invoke("task_map_start_node", {
+    deliveryId: accepted.focusDeliveryId, nodeId: prerequisiteId, force: true,
+  });
   assert.equal(restarted.isError, true, restarted.text);
-  assert.deepEqual((await get()).nodes, frozen.nodes);
+  assert.deepEqual(await store.getPlan(rootId), focused);
 });
 
-test("checking a goal criterion or directly setting done does not replace formal user acceptance", async (t) => {
+test("only an explicit submission can enter review, and only the user can accept", async (t) => {
   const { store, get } = await fixture(t);
   await store.upsertNodes(rootId, {
     nodes: [{
@@ -263,27 +364,40 @@ test("checking a goal criterion or directly setting done does not replace formal
       acceptanceCriteria: [{ id: "manual", kind: "manual", text: "Confirm the release" }],
     }],
   });
-  await assert.rejects(store.updateNodeStatus(rootId, { nodeId: goalId, status: "done" }));
+  for (const status of ["pending_review", "done"]) {
+    await assert.rejects(store.updateNodeStatus(rootId, { nodeId: goalId, status }));
+  }
+  for (const passed of [true, false]) {
+    await store.toggleCriterion(rootId, { nodeId: goalId, criterionId: "manual", passed });
+    assert.ok(!["pending_review", "done"].includes((await get()).goalState.status));
+  }
   await assert.rejects(store.reviewGoal(rootId, { nodeId: goalId, approved: true }));
 
-  await submitGoal(store);
-  await store.toggleCriterion(rootId, { nodeId: goalId, criterionId: "manual", passed: true });
+  const { plan, gaps } = await store.submitReview(rootId, { ...submission, criteriaResults: [manual] });
+  assert.deepEqual(gaps, []);
+  await store.toggleCriterion(rootId, { nodeId: goalId, criterionId: "manual", reviewId: plan.nodes[0].reviewId, passed: true });
   assert.deepEqual((await get()).goalState, { goalId, status: "pending_review", acceptedByUser: false });
-  await store.reviewGoal(rootId, { nodeId: goalId, approved: true });
+  await store.reviewGoal(rootId, { nodeId: goalId, reviewId: plan.nodes[0].reviewId, approved: true });
   assert.deepEqual((await get()).goalState, { goalId, status: "done", acceptedByUser: true });
 });
 
-test("the Leader prompt gives explicit instructions for both sides of user acceptance", () => {
+test("the four-sentence Leader prompt covers alignment, delegation, delivery and review", () => {
   const prompt = buildLeaderSystemPrompt([
     { name: "Sample Worker", provider: "codex", model: "gpt-sample", notes: "sample" },
   ]);
-  assert.match(prompt, /task_map_get/);
-  assert.match(prompt, /✓\s*验收通过/);
-  assert.match(prompt, /goal\.status\s*===\s*["']done["']/);
-  assert.match(prompt, /未验收[\s\S]*dependsOn/);
-  assert.match(prompt, /有关联[\s\S]*role:\s*["']goal["']/);
-  assert.match(prompt, /无关联[\s\S]*resetMap:\s*true/);
+  const [protocol] = prompt.split("\n\n");
+  assert.equal(protocol.match(/。/g)?.length, 4);
+  assert.match(protocol, /目标.*验收标准/);
+  assert.match(protocol, /Paseo.*Worker/);
+  assert.match(protocol, /task_map_create_delivery/);
+  assert.match(protocol, /parentDeliveryId/);
+  assert.match(protocol, /证据.*task_map_submit_review/);
+  assert.match(prompt, /leader_message_secretary/);
+  assert.doesNotMatch(prompt, /请提醒用户|dependsOn|pending_review|resetMap|acceptedByUser|acceptedAsGoal/);
   assert.match(prompt, /list_profiles/);
+  assert.match(prompt, /严禁对 .*\/tmp.*\/private\/tmp.*\/var\/folders.*调用 .*create_workspace\(isolation: "local", path: .*不得.*独立 workspace 路径派发 Worker/);
+  assert.match(prompt, /当前项目下.*isolation: "worktree"/);
+  assert.match(prompt, /复用当前 workspace 派发 Worker.*prompt.*读写限定在该临时目录内/);
   assert.doesNotMatch(prompt, /gpt-sample/);
   assert.doesNotMatch(prompt, /Sample Worker/);
 });
@@ -291,7 +405,7 @@ test("the Leader prompt gives explicit instructions for both sides of user accep
 test("changing a submitted goal's criteria requires a fresh review", async (t) => {
   const { store, get, upsert } = await fixture(t);
   await createInitialMap(store);
-  await submitGoal(store);
+  const reviewId = await submitGoal(store);
 
   assert.notEqual((await upsert({ nodes: [goal] })).isError, true);
   assert.equal((await get()).goalState.status, "pending_review");
@@ -303,5 +417,245 @@ test("changing a submitted goal's criteria requires a fresh review", async (t) =
   const current = await get();
   assert.deepEqual(current.goalState, { goalId, status: "planned", acceptedByUser: false });
   assert.equal((await store.getPlan(rootId)).nodes.find(({ id }) => id === goalId).report, null);
+  assert.ok(!current.nodes[0].reviewId);
+  await assert.rejects(store.reviewGoal(rootId, { nodeId: goalId, reviewId, approved: true }));
+});
+
+test("the ready queue contains paths only, even after the last path finishes", async (t) => {
+  const { store, get, invoke } = await fixture(t);
+  const plan = await createInitialMap(store, { withPrerequisite: true });
+  assert.deepEqual(findReadyNodeIds(plan.nodes), [prerequisiteId]);
+  const result = await invoke("task_map_verify_node", {
+    nodeId: prerequisiteId, verificationSummary: "Checks passed",
+  });
+  assert.notEqual(result.isError, true, result.text);
+  assert.doesNotMatch(result.text, /已抵达目标|请提醒用户/);
+  assert.deepEqual((await get()).readyNodeIds, []);
+  await assert.rejects(store.startNode(rootId, { nodeId: goalId, force: true }), /路径/);
+  for (const status of ["planned", "failed", "needs_reverify"]) {
+    assert.deepEqual(findReadyNodeIds([{ ...goal, status, dependsOn: [] }]), []);
+  }
+});
+
+test("verifyNode cannot submit a goal and a checkbox cannot verify an automatic check", async (t) => {
+  const { store, invoke } = await fixture(t);
+  const before = await createInitialMap(store);
+  for (const verifiedBy of ["agent", "user"]) {
+    await assert.rejects(store.verifyNode(rootId, { ...submission, verifiedBy }), /task_map_submit_review/);
+  }
+  const result = await invoke("task_map_verify_node", submission);
+  assert.equal(result.isError, true);
+  assert.match(result.text, /task_map_submit_review/);
+  await assert.rejects(store.toggleCriterion(rootId, { nodeId: goalId, criterionId: auto.id, passed: true }));
+  assert.deepEqual(await store.getPlan(rootId), before);
+});
+
+test("submitReview collects all missing prerequisites, checks, previews and report gaps atomically", async (t) => {
+  const { directory, store, invoke } = await fixture(t);
+  const before = await createInitialMap(store, { withPrerequisite: true });
+  const result = await invoke("task_map_submit_review", {
+    nodeId: goalId,
+    criteriaResults: [],
+    report: { summary: "  ", screenshots: [{ path: path.join(directory, "missing.png") }] },
+  });
+  assert.equal(result.isError, true, result.text);
+  const { gaps } = result.structuredContent;
+  assert.deepEqual(gaps.map(({ code }) => code).sort(), ["auto", "manual", "screenshot", "summary", "unfinished_path"]);
+  assert.equal(gaps.find(({ code }) => code === "unfinished_path").nodeId, prerequisiteId);
+  for (const code of ["auto", "manual"]) {
+    assert.equal(gaps.find((gap) => gap.code === code).criterionId, code);
+  }
+  assert.ok(gaps.every(({ message }) => message.trim().length > 0));
+  assert.deepEqual(await new TaskPlanStore(directory).getPlan(rootId), before);
+});
+
+test("each submission gate independently blocks review without updating the plan", async (t) => {
+  const { directory, store } = await fixture(t);
+  const before = await createInitialMap(store);
+  for (const [code, changes] of [
+    ["auto", { criteriaResults: [{ ...auto, passed: false }, manual] }],
+    ["auto", { criteriaResults: [{ ...auto, evidence: " " }, manual] }],
+    ["manual", { criteriaResults: [auto, { ...manual, evidence: "\n" }] }],
+    ["manual", { criteriaResults: [auto] }],
+    ["invalid_result", { criteriaResults: [auto, manual, auto] }],
+    ["invalid_result", { criteriaResults: [auto, manual, { ...auto, id: "unknown" }] }],
+    ["summary", { report: { summary: "\t" } }],
+    ["screenshot", { report: { ...submission.report, screenshots: [{ path: path.join(directory, "missing.png") }] } }],
+  ]) {
+    const { plan, gaps } = await store.submitReview(rootId, { ...submission, ...changes });
+    assert.deepEqual(gaps.map((gap) => gap.code), [code]);
+    assert.deepEqual(plan, before);
+    assert.deepEqual(await store.getPlan(rootId), before);
+  }
+});
+
+test("explicit review persists evidence, keeps manual checks pending and reports neutrally", async (t) => {
+  const { directory, store, invoke } = await fixture(t);
+  await createInitialMap(store);
+  const screenshot = { path: path.join(directory, "preview.gif"), caption: "Release preview" };
+  await writeFile(screenshot.path, Buffer.from("R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==", "base64"));
+  const result = await invoke("task_map_submit_review", {
+    ...submission,
+    criteriaResults: [auto, { ...manual, passed: true }],
+    report: { ...submission.report, screenshots: [screenshot] },
+  });
+  assert.notEqual(result.isError, true, result.text);
+  assert.doesNotMatch(result.text, /请提醒用户|请.*验收通过/);
+  const { reviewId, evidenceCount, screenshotCount } = result.structuredContent;
+  assert.ok(reviewId);
+  assert.equal(evidenceCount, 2);
+  assert.equal(screenshotCount, 1);
+  const reloaded = new TaskPlanStore(directory);
+  const [pending] = (await reloaded.getPlan(rootId)).nodes;
+  assert.equal(pending.reviewId, reviewId);
+  assert.equal(pending.status, "pending_review");
+  assert.deepEqual(pending.report.screenshots, [screenshot]);
+  const [checked, preview] = pending.acceptanceCriteria;
+  assert.equal(checked.passed, true);
+  assert.equal(checked.verifiedBy, "agent");
+  assert.equal(checked.evidence, auto.evidence);
+  assert.equal(preview.passed, false);
+  assert.equal(preview.evidence, manual.evidence);
+  const [accepted] = (await reloaded.reviewGoal(rootId, { nodeId: goalId, reviewId, approved: true })).nodes;
+  assert.equal(accepted.status, "done");
+  assert.deepEqual(accepted.acceptanceCriteria[0], checked);
+  assert.equal(accepted.acceptanceCriteria[1].verifiedBy, "user");
+  assert.equal(accepted.acceptanceCriteria[1].passed, true);
+  assert.equal(accepted.acceptanceCriteria[1].evidence, manual.evidence);
+});
+
+test("resubmission invalidates stale approvals and rejections", async (t) => {
+  const { store } = await fixture(t);
+  await createInitialMap(store);
+  const first = await submitGoal(store);
+  const rpcInput = { workspaceId: rootId, nodeId: goalId, approved: true };
+  assert.equal(reviewGoalRpc.input.safeParse(rpcInput).success, false);
+  assert.equal(reviewGoalRpc.input.safeParse({ ...rpcInput, reviewId: first }).success, true);
+  await store.reviewGoal(rootId, { nodeId: goalId, reviewId: first, approved: false });
+  const { gaps } = await store.submitReview(rootId, { ...submission, criteriaResults: [] });
+  assert.deepEqual(gaps.map(({ code }) => code).sort(), ["auto", "manual"]);
+  const second = await submitGoal(store);
+  assert.notEqual(second, first);
+  const pending = await store.getPlan(rootId);
+  for (const reviewId of [undefined, first]) {
+    await assert.rejects(store.toggleCriterion(rootId, { nodeId: goalId, criterionId: manual.id, reviewId, passed: true }));
+    for (const approved of [true, false]) {
+      await assert.rejects(store.reviewGoal(rootId, { nodeId: goalId, reviewId, approved }));
+    }
+  }
+  assert.deepEqual(await store.getPlan(rootId), pending);
+  await store.reviewGoal(rootId, { nodeId: goalId, reviewId: second, approved: true });
+});
+
+test("changing evidence or removing a completed path invalidates the pending submission", async (t) => {
+  const { store } = await fixture(t);
+  await createInitialMap(store, { withPrerequisite: true });
+  await store.verifyNode(rootId, { nodeId: prerequisiteId, verificationSummary: "Initial results" });
+  const first = await submitGoal(store);
+  const updated = await store.verifyNode(rootId, { nodeId: prerequisiteId, verificationSummary: "Revised results" });
+  assert.equal(updated.plan.nodes.find((node) => node.id === goalId).reviewId, null);
+  await assert.rejects(store.reviewGoal(rootId, { nodeId: goalId, reviewId: first, approved: true }));
+  const second = await submitGoal(store);
+  const removed = await store.removeNodes(rootId, [prerequisiteId]);
+  assert.equal(removed.nodes[0].reviewId, null);
+  await assert.rejects(store.reviewGoal(rootId, { nodeId: goalId, reviewId: second, approved: true }));
+});
+
+test("approval refuses persisted review data with failed or unsubstantiated auto checks", async (t) => {
+  const { directory, store } = await fixture(t);
+  await createInitialMap(store);
+  const reviewId = await submitGoal(store);
+  const pending = await store.getPlan(rootId);
+  for (const change of [{ passed: false }, { evidence: "  " }]) {
+    const invalid = structuredClone(pending);
+    Object.assign(deliveryById(invalid, pending.focusDeliveryId).nodes[0].acceptanceCriteria[0], change);
+    await writeFile(path.join(directory, rootId + ".json"), JSON.stringify(invalid));
+    const reloaded = new TaskPlanStore(directory);
+    await assert.rejects(reloaded.reviewGoal(rootId, { nodeId: goalId, reviewId, approved: true }));
+    assert.equal((await reloaded.getPlan(rootId)).nodes[0].acceptanceCriteria[1].passed, false);
+  }
+});
+
+test("goal definitions require intent and at least one criterion, including direct store writes", async (t) => {
+  const { store } = await fixture(t);
+  for (const changes of [{ goal: undefined }, { goal: " " }, { acceptanceCriteria: undefined }, { acceptanceCriteria: [] }]) {
+    const incomplete = { ...goal, ...changes };
+    assert.equal(upsertNodeInputSchema.safeParse(incomplete).success, false);
+    await assert.rejects(store.upsertNodes(rootId, { nodes: [incomplete] }));
+  }
+  assert.equal((await store.getPlan(rootId)).revision, 0);
+  await createInitialMap(store);
+  for (const changes of [{ goal: " " }, { acceptanceCriteria: [] }]) {
+    await assert.rejects(store.upsertNodes(rootId, { nodes: [{ id: goalId, title: goal.title, ...changes }] }));
+  }
+});
+
+test("legacy goals without intent, criteria or a review ID still load but cannot be approved", async (t) => {
+  const { directory, store } = await fixture(t);
+  const timestamp = "2025-01-01T00:00:00.000Z";
+  const legacy = {
+    taskRootWorkspaceId: rootId, updatedAt: timestamp, revision: 9,
+    nodes: [{ id: goalId, title: goal.title, role: "goal", status: "pending_review", createdAt: timestamp, updatedAt: timestamp }],
+  };
+  await writeFile(path.join(directory, rootId + ".json"), JSON.stringify(legacy));
+  const plan = await store.getPlan(rootId);
+  assert.equal(plan.revision, 9);
+  assert.equal(plan.nodes[0].title, goal.title);
+  assert.equal(plan.nodes[0].status, "planned");
   await assert.rejects(store.reviewGoal(rootId, { nodeId: goalId, approved: true }));
+  const { gaps } = await store.submitReview(rootId, { ...submission, criteriaResults: [] });
+  assert.ok(gaps.some(({ code }) => code === "goal"));
+});
+
+test("a flat map migrates once, preserving rolled-over release history, dependencies and evidence", async (t) => {
+  const { directory, store } = await fixture(t);
+  const timestamp = "2025-01-01T00:00:00.000Z";
+  const dates = { createdAt: timestamp, updatedAt: timestamp };
+  const previous = {
+    id: "published", title: "Published release", role: "path", acceptedAsGoal: true, status: "done",
+    dependsOn: [prerequisiteId], report: { summary: "Preview approved.", screenshots: [] }, ...dates,
+  };
+  const legacy = {
+    taskRootWorkspaceId: rootId, updatedAt: timestamp, revision: 18, title: "Legacy", summary: "Previous work",
+    nodes: [
+      { id: prerequisiteId, title: "Original checks", role: "path", status: "done", ...dates },
+      previous,
+      { ...goal, dependsOn: [previous.id], ...dates },
+    ],
+  };
+  const filename = path.join(directory, rootId + ".json");
+  await writeFile(filename, JSON.stringify(legacy));
+  const plan = await store.getPlan(rootId);
+  assert.equal(plan.deliveries.length, 1);
+  assert.equal(await readFile(filename, "utf8"), JSON.stringify(legacy));
+  assert.equal(plan.focusDeliveryId, plan.deliveries[0].id);
+  assert.equal(plan.title, legacy.title);
+  assert.equal(plan.summary, legacy.summary);
+  assert.equal(plan.revision, legacy.revision);
+  assert.equal(plan.nodes.length, 3);
+  const historical = plan.nodes.find((node) => node.id === previous.id);
+  assert.equal(historical.status, "done");
+  assert.equal(historical.sealed, true);
+  assert.ok(!("acceptedAsGoal" in historical));
+  assert.deepEqual(historical.report, previous.report);
+  assert.deepEqual(historical.dependsOn, previous.dependsOn);
+  for (const nodeId of [previous.id, prerequisiteId]) {
+    await assert.rejects(store.startNode(rootId, { nodeId, force: true }));
+    await assert.rejects(store.removeNodes(rootId, [nodeId]));
+  }
+  const next = await store.createDelivery(rootId, delivery);
+  assert.equal(next.deliveries.length, 2);
+  assert.deepEqual(deliveryById(next, plan.focusDeliveryId).nodes, plan.nodes);
+  const persisted = JSON.parse(await readFile(filename, "utf8"));
+  assert.equal(persisted.deliveries.length, 2);
+  assert.ok(!("nodes" in persisted));
+  assert.deepEqual(await new TaskPlanStore(directory).getPlan(rootId), next);
+});
+
+test("the retired reset option cannot erase a delivery or replace its goal", async (t) => {
+  const { store, invoke } = await fixture(t);
+  const before = await createInitialMap(store);
+  const result = await invoke("task_map_upsert_nodes", { resetMap: true, nodes: [nextGoal] });
+  assert.equal(result.isError, true);
+  assert.deepEqual(await store.getPlan(rootId), before);
 });

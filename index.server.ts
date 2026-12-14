@@ -19,6 +19,7 @@ import {
   readGitDiff,
 } from "./server/git-fs";
 import { PinnedTargetStore } from "./server/store";
+import { buildReviewFeedbackMessage, reviewRecipient } from "./server/review-attachments";
 import { TaskPlanStore } from "./server/plan-store";
 import { AgendaStore } from "./server/agenda-store";
 import { MemoDocStore, promoteMemoTask, syncMemoChecklist, upsertAgendaItem } from "./server/memo-store";
@@ -60,8 +61,11 @@ import {
 } from "./server/plan-agent-tools";
 import {
   deletePlanNodeRpc,
+  focusDeliveryRpc,
   getPlanRpc,
   readReportImageRpc,
+  allDeliveriesDone,
+  requireDelivery,
   reviewGoalRpc,
   toggleCriterionRpc,
   type TaskPlan,
@@ -127,13 +131,11 @@ const memoryLookupTools = secretaryTools.filter(({ name }) =>
 
 async function completeAgendaForVerifiedGoal(
   plan: TaskPlan,
-  nodeId: string,
   workspaceId: string,
   rootId: string,
 ): Promise<void> {
-  if (!plan.nodes.some((node) => node.id === nodeId && node.role === "goal" && node.status === "done")) {
-    return;
-  }
+  // Agenda entries belong to the workspace, so a single approval cannot close other work.
+  if (!allDeliveriesDone(plan)) return;
   await memoMigration;
   const syncChecklist = syncMemoChecklist(memoStore);
   await Promise.all([...new Set([workspaceId, rootId])].map((id) =>
@@ -607,48 +609,60 @@ export default function contribute(server: PluginServerContext) {
     unsub();
   });
 
-  server.handle(upsertPlanNodesRpc, async ({ workspaceId, title, summary, nodes }, { paseo }) => {
+  server.handle(focusDeliveryRpc, async ({ workspaceId, deliveryId }, { paseo }) => {
     const rootId = await resolveTaskRootWorkspaceId(paseo, workspaceId);
-    const plan = await planStore.upsertNodes(rootId, { title, summary, nodes });
-    return { plan };
+    return { plan: await planStore.focusDelivery(rootId, deliveryId) };
+  });
+
+  server.handle(upsertPlanNodesRpc, async ({ workspaceId, ...input }, { paseo }) => {
+    const rootId = await resolveTaskRootWorkspaceId(paseo, workspaceId);
+    return { plan: await planStore.upsertNodes(rootId, input) };
+  });
+
+  server.handle(toggleCriterionRpc, async ({ workspaceId, ...input }, { paseo }) => {
+    const rootId = await resolveTaskRootWorkspaceId(paseo, workspaceId);
+    return { plan: await planStore.toggleCriterion(rootId, input) };
+  });
+
+  server.handle(updateNodeStatusRpc, async ({ workspaceId, ...input }, { paseo }) => {
+    const rootId = await resolveTaskRootWorkspaceId(paseo, workspaceId);
+    return { plan: await planStore.updateNodeStatus(rootId, input) };
   });
 
   server.handle(
-    toggleCriterionRpc,
-    async ({ workspaceId, nodeId, criterionId, passed, evidence }, { paseo }) => {
-      const rootId = await resolveTaskRootWorkspaceId(paseo, workspaceId);
-      const plan = await planStore.toggleCriterion(rootId, {
-        nodeId,
-        criterionId,
-        passed,
-        evidence,
-      });
-      if (passed) await completeAgendaForVerifiedGoal(plan, nodeId, workspaceId, rootId);
-      return { plan };
-    },
-  );
-
-  server.handle(
-    updateNodeStatusRpc,
-    async ({ workspaceId, nodeId, status, reason }, { paseo }) => {
-      const rootId = await resolveTaskRootWorkspaceId(paseo, workspaceId);
-      const plan = await planStore.updateNodeStatus(rootId, { nodeId, status, reason });
-      return { plan };
-    },
-  );
-
-  server.handle(
     reviewGoalRpc,
-    async ({ workspaceId, nodeId, approved, comment }, { paseo }) => {
+    async ({ workspaceId, ...input }, { paseo }) => {
       const rootId = await resolveTaskRootWorkspaceId(paseo, workspaceId);
-      const plan = await planStore.reviewGoal(rootId, { nodeId, approved, comment });
-      const goal = approved ? plan.nodes.find((node) => node.id === nodeId && node.role === "goal" && node.status === "done") : undefined;
+      const images = !input.approved && input.images?.length ? input.images : undefined;
+      let recipient: string | undefined;
+      if (images) {
+        const delivery = requireDelivery(await planStore.getPlan(rootId), input.deliveryId);
+        const target = delivery.nodes.find((node) => node.id === input.nodeId && node.reviewId === input.reviewId);
+        if (!target) throw new Error("提审版本已过期，请查看最新报告。");
+        recipient = reviewRecipient(await listSecretaryAgents(paseo), rootId, target.reviewAgentId);
+        if (!recipient) throw new Error("无法唯一确定提审的 Leader，暂未打回。请让对应对话重新提审。");
+      }
+      const plan = await planStore.reviewGoal(rootId, input);
+      const delivery = requireDelivery(plan, input.deliveryId);
+      let deliveryWarning: string | undefined;
+      if (images && recipient) {
+        const rejected = delivery.nodes.find((node) => node.id === input.nodeId)!;
+        try {
+          await paseo.agents.ref(recipient).send(buildReviewFeedbackMessage(delivery, rejected), { images });
+        } catch {
+          // The rejection is already committed. Retrying this RPC would replay a stale review.
+          deliveryWarning = "已打回并保存图片，但未能确认 Leader 收到反馈。请检查对话，必要时复制节点中的意见和图片路径补发。";
+        }
+      }
+      const goal = input.approved && delivery.nodes.find((node) =>
+        node.id === input.nodeId && node.role === "goal" && node.status === "done"
+      );
       if (goal) {
         void (async () => {
           const workspace = await paseo.workspaces.ref(rootId).refresh().catch(() => null);
           await memoryStore.recordTaskOutcome({
             workspaceId: rootId,
-            title: workspace?.title?.trim() || plan.title.trim() || workspace?.name || goal.title,
+            title: workspace?.title?.trim() || delivery.title.trim() || workspace?.name || goal.title,
             project: workspace?.projectDisplayName,
             branch: goal.branch || workspace?.gitRuntime?.currentBranch,
             goalTitle: goal.title,
@@ -658,8 +672,8 @@ export default function contribute(server: PluginServerContext) {
         })().catch(() => {});
       }
       await agendaStore.setReadMarker(rootId, new Date().toISOString()).catch(() => {});
-      if (approved) await completeAgendaForVerifiedGoal(plan, nodeId, workspaceId, rootId);
-      return { plan };
+      if (goal) await completeAgendaForVerifiedGoal(plan, workspaceId, rootId);
+      return { plan, deliveryWarning };
     },
   );
 
@@ -691,9 +705,9 @@ export default function contribute(server: PluginServerContext) {
     };
   });
 
-  server.handle(deletePlanNodeRpc, async ({ workspaceId, nodeId }, { paseo }) => {
+  server.handle(deletePlanNodeRpc, async ({ workspaceId, deliveryId, nodeId }, { paseo }) => {
     const rootId = await resolveTaskRootWorkspaceId(paseo, workspaceId);
-    const plan = await planStore.removeNodes(rootId, [nodeId]);
+    const plan = await planStore.removeNodes(rootId, [nodeId], deliveryId);
     return { plan };
   });
 
@@ -1013,9 +1027,14 @@ export default function contribute(server: PluginServerContext) {
 
         if ((summary && summary.total > 0) || kind === "pending_review") {
           const loaded = await getActivePlan(ws.id);
-          if (loaded.nodes.length > 0) {
+          if (loaded.deliveries.length > 0) {
             fullPlan = loaded;
-            const goalNode = loaded.nodes.find((n) => n.role === "goal") ?? null;
+            const focusedGoal = loaded.nodes.find((node) => node.role === "goal");
+            const goalNode = kind === "pending_review" && focusedGoal?.status !== "pending_review"
+              ? loaded.deliveries
+                  .map(({ nodes }) => nodes.find((node) => node.role === "goal"))
+                  .find((node) => node?.status === "pending_review")
+              : focusedGoal;
             if (goalNode) {
               goalNodeId = goalNode.id;
               goalTitle = goalNode.title;
@@ -1161,7 +1180,7 @@ export default function contribute(server: PluginServerContext) {
     const leaderRoster = await Promise.all(
       Array.from(rosterById.values(), async (entry) => {
         const running = entry.liveState === "running" ? runningById.get(entry.workspaceId) : undefined;
-        const plan = entry.total > 0 ? await getActivePlan(entry.workspaceId) : null;
+        const plan = summaryByRoot.has(entry.workspaceId) ? await getActivePlan(entry.workspaceId) : null;
         const updatedAt = plan && (!entry.updatedAt || plan.updatedAt > entry.updatedAt)
           ? plan.updatedAt
           : entry.updatedAt;
@@ -1169,7 +1188,7 @@ export default function contribute(server: PluginServerContext) {
           ...entry,
           activityLabel: running?.activityLabel ?? null,
           startedAt: running?.startedAt ?? null,
-          plan: plan?.nodes.length ? plan : null,
+          plan: plan?.deliveries.length ? plan : null,
           updatedAt,
         };
       }),

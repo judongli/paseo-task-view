@@ -14,6 +14,7 @@ type TaskBucket = z.infer<typeof taskBucketSchema>;
 
 const snapshotTextSchema = z.object({ digest: z.string(), excerpt: z.string() });
 const snapshotNodeSchema = z.object({
+  deliveryId: z.string().optional(),
   id: z.string(),
   status: planNodeStatusSchema,
   title: snapshotTextSchema,
@@ -46,6 +47,7 @@ type NodeField = (typeof nodeFields)[number];
 
 type TaskMemoryNodeDelta = {
   nodeId: string;
+  deliveryId?: string;
   change: "added" | "removed" | "updated";
   title: string;
   previousTitle?: string;
@@ -125,6 +127,12 @@ function timestamp(value: string | null | undefined): number {
   return Number.isFinite(time) ? time : -Infinity;
 }
 
+// Old version-2 snapshots used bare node IDs. Treat those as the migrated
+// delivery so an upgrade or a focus change never fabricates node churn.
+function nodeKey(node: Pick<SnapshotNode, "deliveryId" | "id">): string {
+  return JSON.stringify([node.deliveryId ?? "legacy", node.id]);
+}
+
 export function buildTaskMemorySnapshot(
   workspaces: readonly PaseoWorkspace[],
   plans: readonly TaskPlan[],
@@ -138,7 +146,10 @@ export function buildTaskMemorySnapshot(
     .map((workspace): SnapshotTask => {
       const plan = plansById.get(workspace.id);
       const goal = plan?.nodes.find((node) => node.role === "goal");
-      const acceptanceTime = timestamp(goal?.status === "done" ? goal.updatedAt : null);
+      const deliveries = plan?.deliveries?.length ? plan.deliveries : [{ id: undefined, nodes: plan?.nodes ?? [] }];
+      const goals = deliveries.map((delivery) => delivery.nodes.find((node) => node.role === "goal"));
+      const acceptanceTime = goals.every((item) => item?.status === "done")
+        ? Math.max(...goals.map((item) => timestamp(item?.updatedAt))) : -Infinity;
       const completedActivityTime = Number.isFinite(acceptanceTime) ? acceptanceTime : Math.max(
         timestamp(workspace.activityAt), timestamp(workspace.statusEnteredAt),
         timestamp(workspace.createdAt), timestamp(plan?.updatedAt),
@@ -152,15 +163,16 @@ export function buildTaskMemorySnapshot(
         bucket,
         completedAt: bucket === "completed" && Number.isFinite(acceptanceTime) ? new Date(acceptanceTime).toISOString() : null,
         includeInBaseline: bucket !== "completed" || completedActivityTime >= cutoff,
-        ...(goal ? { goalNodeId: goal.id } : {}),
-        nodes: (plan?.nodes ?? []).map((node) => ({
+        ...(goal ? { goalNodeId: nodeKey({ id: goal.id, deliveryId: plan?.focusDeliveryId ?? undefined }) } : {}),
+        nodes: deliveries.flatMap(({ id: deliveryId, nodes }) => nodes.map((node) => ({
+          ...(deliveryId ? { deliveryId } : {}),
           id: node.id,
           status: node.status,
           title: snapshotText(node.title, 110),
           goal: snapshotText(node.goal, 220, summaryExcerpt),
           verificationSummary: snapshotText(node.verificationSummary, 260, summaryExcerpt),
           reportSummary: snapshotText(node.report?.summary, 320, summaryExcerpt),
-        })).sort((a, b) => compareIds(a.id, b.id)),
+        }))).sort((a, b) => compareIds(nodeKey(a), nodeKey(b))),
       };
     }).sort((a, b) => compareIds(a.workspaceId, b.workspaceId));
   return { version: 2, tasks };
@@ -171,8 +183,8 @@ function diffNodes(previous: SnapshotNode[], current: SnapshotNode[]): {
   node: SnapshotNode | undefined;
   id: string;
 }[] {
-  const beforeById = new Map(previous.map((node) => [node.id, node]));
-  const afterById = new Map(current.map((node) => [node.id, node]));
+  const beforeById = new Map(previous.map((node) => [nodeKey(node), node]));
+  const afterById = new Map(current.map((node) => [nodeKey(node), node]));
   const ids = [...new Set([...beforeById.keys(), ...afterById.keys()])].sort(compareIds);
   return ids.flatMap((id) => {
     const before = beforeById.get(id);
@@ -183,7 +195,8 @@ function diffNodes(previous: SnapshotNode[], current: SnapshotNode[]): {
       : [];
     if (before && after && before.status === after.status && changedFields.length === 0) return [];
     const delta: TaskMemoryNodeDelta = {
-      nodeId: briefText(id, 120),
+      nodeId: briefText(shown.id, 120),
+      ...(shown.deliveryId ? { deliveryId: shown.deliveryId } : {}),
       change: !before ? "added" : !after ? "removed" : "updated",
       title: shown.title.excerpt,
       ...(changedFields.includes("title") ? { previousTitle: before!.title.excerpt } : {}),
@@ -239,7 +252,7 @@ function baselineOverview(current: TaskMemorySnapshot, previous?: TaskMemorySnap
     tasks.push(task);
     const priority = ["pending_review", "failed", "needs_reverify", "in_progress", "done", "planned"];
     const nodes = [...entry.nodes].sort((a, b) =>
-      Number(b.id === entry.goalNodeId) - Number(a.id === entry.goalNodeId) ||
+      Number(nodeKey(b) === entry.goalNodeId) - Number(nodeKey(a) === entry.goalNodeId) ||
       priority.indexOf(a.status) - priority.indexOf(b.status) ||
       Number(Boolean(b.reportSummary.excerpt || b.verificationSummary.excerpt)) -
         Number(Boolean(a.reportSummary.excerpt || a.verificationSummary.excerpt)),
@@ -254,11 +267,12 @@ function baselineOverview(current: TaskMemorySnapshot, previous?: TaskMemorySnap
       if (!node) continue;
       const sample: TaskMemoryNodeDelta = {
         nodeId: briefText(node.id, 70),
+        ...(node.deliveryId ? { deliveryId: node.deliveryId } : {}),
         change: "added",
         title: briefText(node.title.excerpt, 72),
         oldStatus: null,
         newStatus: node.status,
-        ...(node.id === goalId && node.goal.excerpt ? { goal: briefText(node.goal.excerpt, 96) } : {}),
+        ...(nodeKey(node) === goalId && node.goal.excerpt ? { goal: briefText(node.goal.excerpt, 96) } : {}),
         ...(node.reportSummary.excerpt ? { reportSummary: briefText(node.reportSummary.excerpt, 110) }
           : node.verificationSummary.excerpt ? { verificationSummary: briefText(node.verificationSummary.excerpt, 110) }
             : {}),
@@ -328,7 +342,7 @@ export function diffTaskMemory(previous: TaskMemorySnapshot | null, current: Tas
       continue;
     }
 
-    const nextNodes = new Map(before?.nodes.map((node) => [node.id, node]));
+    const nextNodes = new Map(before?.nodes.map((node) => [nodeKey(node), node]));
     for (const { id: nodeId, delta, node } of changes) {
       const cost = JSON.stringify(delta).length + Number(task.nodes.length > 0);
       if (cost > remaining) break;
@@ -337,7 +351,7 @@ export function diffTaskMemory(previous: TaskMemorySnapshot | null, current: Tas
       if (node) nextNodes.set(nodeId, node);
       else nextNodes.delete(nodeId);
     }
-    nextById.set(id, { ...after, nodes: [...nextNodes.values()].sort((a, b) => compareIds(a.id, b.id)) });
+    nextById.set(id, { ...after, nodes: [...nextNodes.values()].sort((a, b) => compareIds(nodeKey(a), nodeKey(b))) });
     if (task.nodes.length < changes.length) break;
   }
   return {

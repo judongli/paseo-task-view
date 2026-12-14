@@ -123,6 +123,11 @@ function nodeExcerpt(node: PlanNode, isGoal = false) {
 
 function planExcerpt(plan: TaskPlan, workspace: PaseoWorkspace | undefined, bucket: "active" | "completed") {
   const goal = plan.nodes.find(({ role }) => role === "goal");
+  const others = (plan.deliveries ?? []).filter((d) => d.id !== plan.focusDeliveryId)
+    .flatMap((d) => d.nodes.filter((n) => n.role === "goal" && n.status !== "done")
+      .map((n) => ({ deliveryId: d.id, title: dreamText(d.title, 100), status: n.status,
+        reportSummary: dreamText(n.report?.summary, 220) })))
+    .sort((a, b) => Number(b.status === "pending_review") - Number(a.status === "pending_review"));
   const root = workspaceExcerpt(workspace, plan.title);
   const planTitle = dreamText(plan.title, 120);
   const paths = plan.nodes.filter(({ role }) => role !== "goal")
@@ -132,10 +137,13 @@ function planExcerpt(plan: TaskPlan, workspace: PaseoWorkspace | undefined, buck
   return {
     workspaceId: plan.taskRootWorkspaceId,
     ...root,
+    ...(others.length ? { otherOpenCount: others.length, otherOpenDeliveries: keepWithinBudget(others, 1_200) } : {}),
     ...(planTitle && planTitle !== root.title ? { planTitle } : {}),
     bucket,
     revision: plan.revision,
-    updatedAt: plan.updatedAt,
+    updatedAt: plan.deliveries?.length > 1
+      ? plan.deliveries.reduce((latest, d) => time(d.updatedAt) > time(latest) ? d.updatedAt : latest, plan.deliveries[0].updatedAt)
+      : plan.updatedAt,
     summary: dreamText(plan.summary, 240),
     progress: `${plan.nodes.filter(({ status }) => status === "done").length}/${plan.nodes.length}`,
     goal: goal ? nodeExcerpt(goal, true) : null,
@@ -562,14 +570,18 @@ ${JSON.stringify({
     const workspacesById = new Map(workspaces.map((workspace) => [workspace.id, workspace]));
     const summariesById = new Map(summaries.map((summary) => [summary.taskRootWorkspaceId, summary]));
     const leaders = selectSecretaryLeaders(agents);
-    const active = workspaces.filter((workspace) => isActiveSecretaryWorkspace(workspace) &&
-      summariesById.get(workspace.id)?.goalStatus !== "done");
+    const finished = (id: string) => {
+      const summary = summariesById.get(id);
+      return summary?.allDeliveriesDone ?? (summary?.goalStatus === "done" && !summary.pendingReview);
+    };
+    const active = workspaces.filter((workspace) => isActiveSecretaryWorkspace(workspace) && !finished(workspace.id));
     const activeIds = new Set(active.map(({ id }) => id));
     const activityTime = (workspace: PaseoWorkspace) => Math.max(
       time(workspace.activityAt), time(workspace.statusEnteredAt),
       time(workspace.createdAt), time(leaders.get(workspace.id)?.updatedAt),
     );
     const planStore = this.planStore;
+    const deliveryVersions = new Map<string, string>();
     const [planInputs, leaderReports] = await Promise.all([
       planStore ? Promise.all(summaries.flatMap((summary) => {
         const id = summary.taskRootWorkspaceId;
@@ -577,10 +589,16 @@ ${JSON.stringify({
         if (workspace && !isSecretaryRootWorkspace(workspace)) return [];
         const bucket = activeIds.has(id) ? "active" :
           workspace?.metadata?.["paseo.taskBucket"] === "completed" || (workspace?.status as string) === "completed" ||
-          summary.goalStatus === "done" ? "completed" : null;
+          finished(id) ? "completed" : null;
         if (!bucket) return [];
         // listPlanSummaries has already warmed the store cache for every persisted plan.
-        return [planStore.getPlan(id).then((plan) => planExcerpt(plan, workspace, bucket))];
+        return [planStore.getPlan(id).then((plan) => {
+          // Navigation updates the book revision but never the delivery content.
+          if (plan.deliveries?.length > 1) {
+            deliveryVersions.set(id, digest(plan.deliveries.map((d) => [d.id, d.updatedAt])));
+          }
+          return planExcerpt(plan, workspace, bucket);
+        })];
       })) : [],
       Promise.all(active.filter(({ id }) => leaders.has(id))
         .sort((left, right) => activityTime(right) - activityTime(left) || left.id.localeCompare(right.id))
@@ -611,7 +629,9 @@ ${JSON.stringify({
     const byWorkspace = <T extends { workspaceId: string }>(items: T[]) =>
       [...items].sort((a, b) => a.workspaceId.localeCompare(b.workspaceId));
     const fingerprint = this.planStore || this.memoStore ? digest([
-      byWorkspace([...activePlans, ...completedPlans]),
+      byWorkspace([...activePlans, ...completedPlans]).map((plan) => deliveryVersions.has(plan.workspaceId)
+        ? [plan.workspaceId, plan.bucket, workspaceExcerpt(workspacesById.get(plan.workspaceId)), deliveryVersions.get(plan.workspaceId)]
+        : plan),
       byWorkspace(inputs.leaderReports),
       memoDocs.map((d) => [d.id, d.updatedAt, d.title, d.preview, d.checklistDone, d.checklistTotal])
         .sort(([a], [b]) => String(a).localeCompare(String(b))),

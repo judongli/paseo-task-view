@@ -16,7 +16,7 @@ import {
   type NativeScrollEvent,
   type NativeSyntheticEvent,
 } from "react-native";
-import type { PluginProjectSnapshot, PluginTheme } from "@getpaseo/plugin";
+import type { PluginProjectSnapshot, PluginTheme, PluginWorkspaceSnapshot } from "@getpaseo/plugin";
 import {
   usePaseo,
   useProject,
@@ -27,6 +27,7 @@ import {
   type ProjectRef,
   type Query,
 } from "@getpaseo/plugin/client";
+import { SecretaryTaskContextMenu, TaskRenameInput, TaskTitle, type MenuTarget } from "./secretary-task-context-menu";
 import * as PluginUi from "@getpaseo/plugin/client/ui";
 import {
   clearReadInboxRpc,
@@ -70,6 +71,13 @@ import { MemoLibraryView, type MemoLibraryHandle } from "./memo-library-view";
 import { MemoryDrawer } from "./memory-drawer";
 import { splitMarkdownAndUiBlocks } from "./genui-parser";
 import { InlineGenUiBlock } from "./inline-genui-block";
+import {
+  DEFAULT_WIDTHS, fitWidths, parseWidths, resetSide, resizeSide, serializeWidths,
+  type LayoutOptions, type Side, type Widths,
+} from "./secretary-layout-widths";
+import { InlineAppBlock } from "./inline-app-block";
+
+const appFence = /^ {0,3}(?:`{3,}|~{3,})[^\S\r\n]*app\b/im;
 
 function ChatRichText({ text, agentId, theme, onSend }: {
   text: string;
@@ -104,13 +112,35 @@ function ChatRichText({ text, agentId, theme, onSend }: {
     }
   ).Markdown;
 
-  const segments = useMemo(() => RichMessageComp ? [] : splitMarkdownAndUiBlocks(text), [RichMessageComp, text]);
+  const segments = useMemo(
+    () => RichMessageComp && !appFence.test(text) ? [] : splitMarkdownAndUiBlocks(text),
+    [RichMessageComp, text],
+  );
   const renderMarkdown = (value: string, key?: number) => MarkdownComp
     ? <MarkdownComp key={key}>{value}</MarkdownComp>
     : <Text key={key} style={[styles.fallbackText, { color: theme.colors.foreground }]}>{value}</Text>;
-  const content = RichMessageComp ? (
+  const content = RichMessageComp && !segments.length ? (
     <RichMessageComp agentId={agentId ?? undefined}>{text}</RichMessageComp>
   ) : segments.map((segment, index) => {
+    if (segment.kind === "app") {
+      if (Platform.OS !== "web") return renderMarkdown(segment.raw, index);
+      return (
+        <InlineAppBlock
+          key={`app-${index}`}
+          source={segment.source}
+          theme={theme}
+          fallback={renderMarkdown(segment.raw)}
+        />
+      );
+    }
+    // Empty, unfinished and quoted app fences must stay literal even on hosts with timeline transforms.
+    if (RichMessageComp && (segment.kind === "ui" || !appFence.test(segment.text))) {
+      return (
+        <RichMessageComp key={index} agentId={agentId ?? undefined}>
+          {segment.kind === "ui" ? segment.raw : segment.text}
+        </RichMessageComp>
+      );
+    }
     if (segment.kind === "ui") {
       return (
         <InlineGenUiBlock
@@ -531,22 +561,29 @@ function RightProgressMapPane({
   activeEntry,
   runningLeaderCount,
   onSelectWsId,
+  onError,
   onOpenWorkspace,
   onReviewed,
   onClose,
   fullWidth,
+  paneWidth,
   theme,
 }: {
   leaderRoster: readonly LeaderRosterEntry[];
   activeEntry: LeaderRosterEntry | null;
   runningLeaderCount: number;
+  onError: (message: string) => void;
   onSelectWsId: (wsId: string) => void;
   onOpenWorkspace: (wsId: string) => void;
   onReviewed: () => void;
   onClose?: () => void;
   fullWidth: boolean;
+  paneWidth: number;
   theme: PluginTheme;
 }) {
+  const [menu, setMenu] = useState<MenuTarget | null>(null);
+  const [editing, setEditing] = useState<PluginWorkspaceSnapshot | null>(null);
+  const closeMenu = useCallback(() => setMenu(null), []);
   const [hoveredWsId, setHoveredWsId] = useState<string | null>(null);
   const activeRunning = activeEntry?.liveState === "running";
   const plan = activeEntry?.plan ?? null;
@@ -557,7 +594,7 @@ function RightProgressMapPane({
       {...(Platform.OS === "web" ? { dataSet: { selectedWorkspaceId: activeEntry?.workspaceId ?? "" } } : {})}
       style={[
         styles.rightPane,
-        fullWidth && styles.fullWidthPane,
+        fullWidth ? styles.fullWidthPane : { width: paneWidth },
         fullWidth && { borderLeftWidth: 0 },
         { backgroundColor: theme.colors.surface0, borderLeftColor: theme.colors.border },
       ]}
@@ -591,6 +628,7 @@ function RightProgressMapPane({
 
       <ScrollView
         testID="secretary-leader-roster"
+        onScroll={menu ? closeMenu : undefined}
         style={[styles.rosterScroll, { borderBottomColor: theme.colors.border }]}
         contentContainerStyle={styles.rosterContent}
       >
@@ -611,6 +649,13 @@ function RightProgressMapPane({
           return (
             <View
               key={entry.workspaceId}
+              {...(Platform.OS === "web" && editing?.id !== entry.workspaceId ? {
+                onContextMenu: (event: React.MouseEvent) => {
+                  event.preventDefault();
+                  event.stopPropagation();
+                  setMenu({ id: entry.workspaceId, x: event.clientX, y: event.clientY });
+                },
+              } : {})}
               testID={`secretary-leader-row-${entry.workspaceId}`}
               {...(!fullWidth ? ({
                 onMouseEnter: () => setHoveredWsId(entry.workspaceId),
@@ -636,7 +681,7 @@ function RightProgressMapPane({
                     ? `${entry.workspaceTitle}，${entry.runningWorkerCount} 个活跃 Worker，${label}`
                     : undefined}
                   accessibilityState={{ selected: isSel }}
-                  onPress={select}
+                  onPress={editing?.id === entry.workspaceId ? undefined : select}
                   style={styles.rosterRowMainBtn}
                 >
                   {running ? (
@@ -650,18 +695,11 @@ function RightProgressMapPane({
                       )}
                     </View>
                   )}
-                  <Text
-                    numberOfLines={1}
-                    style={[
-                      styles.rosterTitle,
-                      {
-                        color: theme.colors.foreground,
-                        fontWeight: isSel ? "600" : "500",
-                      },
-                    ]}
-                  >
-                    {entry.workspaceTitle}
-                  </Text>
+                  {editing?.id === entry.workspaceId ? (
+                    <TaskRenameInput workspace={editing} theme={theme} onFinish={() => setEditing(null)} onError={onError} />
+                  ) : (
+                    <TaskTitle id={entry.workspaceId} fallback={entry.workspaceTitle} selected={isSel} theme={theme} />
+                  )}
                   <Text
                     testID={`secretary-leader-state-${entry.liveState}`}
                     numberOfLines={1}
@@ -719,6 +757,18 @@ function RightProgressMapPane({
           );
         })}
       </ScrollView>
+
+      {menu && leaderRoster.some((entry) => entry.workspaceId === menu.id) ? (
+        <SecretaryTaskContextMenu
+          key={`menu-${menu.id}`}
+          target={menu}
+          theme={theme}
+          onClose={closeMenu}
+          onRename={setEditing}
+          onOpen={onOpenWorkspace}
+          onError={onError}
+        />
+      ) : null}
 
       {!activeEntry || !plan ? (
         <View style={styles.rightPaneEmpty}>
@@ -1042,12 +1092,119 @@ function useLeaderFeedNavigation({
   };
 }
 
+const WIDTHS_KEY = "paseo-task-view.secretary.widths.v1";
+const webHost = globalThis as unknown as {
+  localStorage?: { getItem(key: string): string | null; setItem(key: string, value: string): void };
+  addEventListener(type: "blur", listener: () => void): void;
+  removeEventListener(type: "blur", listener: () => void): void;
+};
+
+function loadPaneWidths() {
+  if (Platform.OS !== "web") return DEFAULT_WIDTHS;
+  try {
+    return parseWidths(webHost.localStorage?.getItem(WIDTHS_KEY) ?? null);
+  } catch {
+    return DEFAULT_WIDTHS;
+  }
+}
+
+function PaneDivider({ side, width, accent, onResize, onReset, onCancel }: {
+  side: Side;
+  width: number;
+  accent: string;
+  onResize: (requested: number, commit: boolean) => void;
+  onReset: () => void;
+  onCancel: () => void;
+}) {
+  const [hovered, setHovered] = useState(false);
+  const [dragging, setDragging] = useState(false);
+  const drag = useRef<{ pointer: number; x: number; width: number; moved: boolean } | null>(null);
+  const direction = side === "left" ? 1 : -1;
+  const stop = useCallback(() => {
+    drag.current = null;
+    setDragging(false);
+    onCancel();
+  }, [onCancel]);
+  useEffect(() => onCancel, [onCancel]);
+  useEffect(() => {
+    if (!dragging) return;
+    webHost.addEventListener("blur", stop);
+    return () => webHost.removeEventListener("blur", stop);
+  }, [dragging, stop]);
+
+  function move(event: React.PointerEvent, commit: boolean) {
+    const start = drag.current;
+    if (!start || start.pointer !== event.pointerId) return;
+    const delta = event.clientX - start.x;
+    if (start.moved || Math.abs(delta) >= 2) {
+      start.moved = true;
+      onResize(start.width + direction * delta, commit);
+    }
+    if (commit) stop();
+  }
+
+  return (
+    <>
+      <div
+        data-testid={`secretary-divider-${side}`}
+        role="separator"
+        aria-orientation="vertical"
+        aria-label={side === "left" ? "调整今日与备忘宽度" : "调整进展图宽度"}
+        aria-valuemin={side === "left" ? 200 : 280}
+        aria-valuemax={side === "left" ? 640 : 960}
+        aria-valuenow={Math.round(width)}
+        aria-valuetext={`${Math.round(width)} 像素`}
+        title="拖动调整宽度，双击恢复默认"
+        tabIndex={0}
+        onPointerEnter={() => setHovered(true)}
+        onPointerLeave={() => setHovered(false)}
+        onPointerDown={(event) => {
+          if (event.button !== 0 || !event.isPrimary) return;
+          event.preventDefault();
+          const handle = event.currentTarget as unknown as { setPointerCapture(id: number): void };
+          handle.setPointerCapture(event.pointerId);
+          drag.current = { pointer: event.pointerId, x: event.clientX, width, moved: false };
+          setDragging(true);
+        }}
+        onPointerMove={(event) => move(event, false)}
+        onPointerUp={(event) => move(event, true)}
+        onPointerCancel={stop}
+        onLostPointerCapture={stop}
+        onDoubleClick={onReset}
+        onKeyDown={(event) => {
+          if (event.key === "Enter") onReset();
+          else if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
+            event.preventDefault();
+            onResize(width + direction * (event.key === "ArrowLeft" ? -16 : 16), true);
+          }
+        }}
+        style={{
+          position: "absolute", [side]: width - 4, top: 0, bottom: 0, width: 8, zIndex: 5,
+          cursor: "col-resize", touchAction: "none", userSelect: "none",
+        }}
+      >
+        <div style={{
+          marginLeft: 3, width: 2, height: "100%", background: accent,
+          opacity: dragging ? 1 : hovered ? 0.7 : 0, transition: "opacity 120ms ease",
+        }} />
+      </div>
+      {/* Keep the pointer over the host even when crossing an app iframe. */}
+      {dragging && <div style={{ position: "fixed", inset: 0, zIndex: 4, cursor: "col-resize", userSelect: "none" }} />}
+    </>
+  );
+}
+
 export function SecretaryScreen({ theme, navigation }: PluginScreenProps) {
   const { width: viewportWidth } = useWindowDimensions();
+  const [screenWidth, setScreenWidth] = useState(viewportWidth);
+  const [preferredWidths, setPreferredWidths] = useState(loadPaneWidths);
+  const [previewWidths, setPreviewWidths] = useState<Widths | null>(null);
+  const cancelResize = useCallback(() => setPreviewWidths(null), []);
   const isCompact = viewportWidth < 640;
   const leaderSlate = useMemo(() => leaderSlatePalette(theme.colors.surface0), [theme.colors.surface0]);
-  const useMobilePager = viewportWidth < 900;
-  const useTabletSplit = viewportWidth >= 900 && viewportWidth < 1024;
+  // The host sidebar can leave less room than the viewport breakpoints suggest.
+  const useMobilePager = viewportWidth < 900 || screenWidth < 520;
+  const useTabletSplit = !useMobilePager && (viewportWidth < 1024 || screenWidth < 800);
   const paseo = usePaseo();
   const fetchAgenda = useRpc(listAgendaRpc);
   const upsertAgenda = useRpc(upsertAgendaItemRpc);
@@ -1077,7 +1234,6 @@ export function SecretaryScreen({ theme, navigation }: PluginScreenProps) {
   const viewMode = useMobilePager
     ? secretaryPageModes[mobilePageIndex]
     : useTabletSplit ? tabletView : "feed";
-  const [screenWidth, setScreenWidth] = useState(viewportWidth);
   const pageWidth = screenWidth || viewportWidth;
   const pagerRef = useRef<ScrollView | null>(null);
   const requestedMobilePage = useRef<SecretaryPageIndex>(1);
@@ -1105,7 +1261,6 @@ export function SecretaryScreen({ theme, navigation }: PluginScreenProps) {
   const [memoDocs, setMemoDocs] = useState<MemoDocSummary[] | null>(null);
   const [memoEditing, setMemoEditing] = useState(false);
   const memoLibrary = useRef<MemoLibraryHandle>(null);
-  const agendaPaneWidth = useRef(new Animated.Value(264)).current;
   const [agendaClock, setAgendaClock] = useState(Date.now);
   const [todayDoneOpen, setTodayDoneOpen] = useState(false);
   const agendaBadgeScale = useRef(new Animated.Value(1)).current;
@@ -1376,18 +1531,6 @@ export function SecretaryScreen({ theme, navigation }: PluginScreenProps) {
     }, [updateAgenda]),
   );
 
-  useEffect(() => {
-    const target = memoEditing ? (viewportWidth < 1100 ? Math.min(480, viewportWidth - 360) : 520) : 264;
-    const animation = Animated.timing(agendaPaneWidth, {
-      toValue: Math.max(264, Math.min(target, screenWidth - 240)),
-      duration: 200,
-      easing: Easing.out(Easing.cubic),
-      useNativeDriver: false,
-    });
-    animation.start();
-    return () => animation.stop();
-  }, [agendaPaneWidth, memoEditing, screenWidth, viewportWidth]);
-
   const refreshFeed = useCallback(
     async (silent = false) => {
       const requestSequence = ++feedRequestSequence.current;
@@ -1496,6 +1639,33 @@ export function SecretaryScreen({ theme, navigation }: PluginScreenProps) {
   const showLeftAgenda = !useMobilePager && leftAgendaOpen;
   const showSplitMap = !useMobilePager && !useTabletSplit && rightMapOpen && mapRoster.length > 0 &&
     (!showLeftAgenda || !memoEditing || screenWidth >= 1240);
+  const layoutOptions: LayoutOptions = {
+    width: screenWidth, showLeft: showLeftAgenda, showRight: showSplitMap,
+    memoWidth: memoEditing ? (viewportWidth < 1100 ? 480 : 520) : 0,
+  };
+  const paneWidths = fitWidths(previewWidths ?? preferredWidths, layoutOptions);
+  function updateWidths(next: Widths, commit: boolean) {
+    if (!commit) {
+      setPreviewWidths(next);
+      return;
+    }
+    setPreferredWidths(next);
+    try {
+      webHost.localStorage?.setItem(WIDTHS_KEY, serializeWidths(next));
+    } catch {
+      // Storage can be blocked. Keep the in-memory layout for this screen.
+    }
+  }
+  const divider = (side: Side) => Platform.OS === "web" ? (
+    <PaneDivider
+      side={side}
+      width={paneWidths[side]}
+      accent={theme.colors.accent}
+      onResize={(requested, commit) => updateWidths(resizeSide(preferredWidths, side, requested, layoutOptions), commit)}
+      onReset={() => updateWidths(resetSide(preferredWidths, side), true)}
+      onCancel={cancelResize}
+    />
+  ) : null;
   // Scroll, shortcuts and map clicks share focusedMapWsId. A visible map also
   // has a rendered default selection before any of those interactions.
   const currentMentionWorkspaceId = showSplitMap || viewMode === "map"
@@ -2217,12 +2387,12 @@ export function SecretaryScreen({ theme, navigation }: PluginScreenProps) {
     setLeftAgendaOpen(false);
   };
   const agendaPanel = (
-    <Animated.View
+    <View
       testID="secretary-agenda-pane"
       style={[
         useMobilePager
           ? styles.fullWidthPane
-          : [styles.leftAgendaPane, { width: agendaPaneWidth }],
+          : [styles.leftAgendaPane, { width: paneWidths.left }],
         { backgroundColor: theme.colors.surface0, borderRightColor: theme.colors.border },
       ]}
     >
@@ -2737,7 +2907,7 @@ export function SecretaryScreen({ theme, navigation }: PluginScreenProps) {
           </ScrollView>
         </View>
       ) : null}
-    </Animated.View>
+    </View>
   );
 
   const mapPanel = (
@@ -2746,10 +2916,12 @@ export function SecretaryScreen({ theme, navigation }: PluginScreenProps) {
       activeEntry={activeMapEntry}
       runningLeaderCount={runningRosterCount}
       onSelectWsId={selectMapLeader}
+      onError={showToast}
       onOpenWorkspace={openWorkspaceById}
       onReviewed={() => void refreshFeed(true)}
       onClose={useMobilePager ? undefined : useTabletSplit ? () => setTabletView("feed") : () => setRightMapOpen(false)}
       fullWidth={useMobilePager || useTabletSplit}
+      paneWidth={paneWidths.right}
       theme={theme}
     />
   );
@@ -2783,6 +2955,8 @@ export function SecretaryScreen({ theme, navigation }: PluginScreenProps) {
       {showLeftAgenda ? agendaPanel : null}
       {chatPanel}
       {showSplitMap || viewMode === "map" ? mapPanel : null}
+      {showLeftAgenda && divider("left")}
+      {showSplitMap && divider("right")}
     </View>
   );
 
@@ -3236,100 +3410,11 @@ export function SecretaryScreen({ theme, navigation }: PluginScreenProps) {
                             </Text>
                           </View>
 
-                          {item.planProgress ? (
-                            <Text style={[styles.senderMeta, { color: theme.colors.foregroundMuted }]}>
-                              {item.planProgress}
-                            </Text>
-                          ) : null}
-
                           {timeStr ? (
                             <Text style={[styles.senderMeta, { color: theme.colors.foregroundMuted }]}>
                               {timeStr}
                             </Text>
                           ) : null}
-                        </View>
-                        <View style={styles.leaderHeaderActions}>
-                          {item.plan || rosterPlanIds.has(item.workspaceId) ? (
-                            <Pressable
-                              accessibilityRole="button"
-                              onPress={() => {
-                                selectMapLeader(item.workspaceId);
-                                if (useMobilePager) scrollToMobilePage(2);
-                                else if (useTabletSplit) setTabletView("map");
-                                else setRightMapOpen(true);
-                              }}
-                              style={[
-                                styles.inlineActionBtn,
-                                {
-                                  backgroundColor:
-                                    showSplitMap &&
-                                    activeMapEntry?.workspaceId === item.workspaceId
-                                      ? theme.colors.surface2
-                                      : "transparent",
-                                  borderColor:
-                                    showSplitMap &&
-                                    activeMapEntry?.workspaceId === item.workspaceId
-                                      ? theme.colors.accent
-                                      : theme.colors.border,
-                                },
-                              ]}
-                            >
-                              <Text
-                                style={[
-                                  styles.inlineActionText,
-                                  { color: theme.colors.foregroundMuted },
-                                ]}
-                              >
-                                进展图
-                              </Text>
-                            </Pressable>
-                          ) : null}
-
-                          {!item.unread ? (
-                            <Pressable
-                              accessibilityRole="button"
-                              onPress={() =>
-                                setExpandedReadWsIds((prev) =>
-                                  prev.filter((id) => id !== item.workspaceId),
-                                )
-                              }
-                              style={[styles.inlineActionBtn, { borderColor: theme.colors.border }]}
-                            >
-                              <Text
-                                style={[
-                                  styles.inlineActionText,
-                                  { color: theme.colors.foregroundMuted },
-                                ]}
-                              >
-                                收起
-                              </Text>
-                            </Pressable>
-                          ) : null}
-
-                          <Pressable
-                            accessibilityRole="button"
-                            onPress={() => void handleToggleRead(item)}
-                            style={[styles.inlineActionBtn, { borderColor: theme.colors.border }]}
-                          >
-                            <Text
-                              style={[
-                                styles.inlineActionText,
-                                { color: theme.colors.foregroundMuted },
-                              ]}
-                            >
-                              {item.unread ? "已读" : "标未读"}
-                            </Text>
-                          </Pressable>
-
-                          <Pressable
-                            accessibilityRole="button"
-                            onPress={() => openWorkspaceById(item.workspaceId)}
-                            style={styles.leaderSourceAction}
-                          >
-                            <Text style={[styles.inlineActionText, { color: leaderSlate.text }]}>
-                              原现场 →
-                            </Text>
-                          </Pressable>
                         </View>
                       </View>
                       {item.lastUserMessage || leaderReply ? (
@@ -3364,6 +3449,98 @@ export function SecretaryScreen({ theme, navigation }: PluginScreenProps) {
                         </View>
                       ) : null}
 
+                      <View
+                        testID="secretary-leader-footer"
+                        style={[styles.leaderFooter, { borderTopColor: leaderSlate.border }]}
+                      >
+                        {item.planProgress ? (
+                          <Text style={[styles.senderMeta, styles.leaderFooterProgress, { color: theme.colors.foregroundMuted }]}>
+                            {item.planProgress}
+                          </Text>
+                        ) : null}
+
+                        {item.plan || rosterPlanIds.has(item.workspaceId) ? (
+                          <Pressable
+                            accessibilityRole="button"
+                            onPress={() => {
+                              selectMapLeader(item.workspaceId);
+                              if (useMobilePager) scrollToMobilePage(2);
+                              else if (useTabletSplit) setTabletView("map");
+                              else setRightMapOpen(true);
+                            }}
+                            style={[
+                              styles.inlineActionBtn,
+                              {
+                                backgroundColor:
+                                  showSplitMap &&
+                                  activeMapEntry?.workspaceId === item.workspaceId
+                                    ? theme.colors.surface2
+                                    : "transparent",
+                                borderColor:
+                                  showSplitMap &&
+                                  activeMapEntry?.workspaceId === item.workspaceId
+                                    ? theme.colors.accent
+                                    : theme.colors.border,
+                              },
+                            ]}
+                          >
+                            <Text
+                              style={[
+                                styles.inlineActionText,
+                                { color: theme.colors.foregroundMuted },
+                              ]}
+                            >
+                              进展图
+                            </Text>
+                          </Pressable>
+                        ) : null}
+
+                        {!item.unread ? (
+                          <Pressable
+                            accessibilityRole="button"
+                            onPress={() =>
+                              setExpandedReadWsIds((prev) =>
+                                prev.filter((id) => id !== item.workspaceId),
+                              )
+                            }
+                            style={[styles.inlineActionBtn, { borderColor: theme.colors.border }]}
+                          >
+                            <Text
+                              style={[
+                                styles.inlineActionText,
+                                { color: theme.colors.foregroundMuted },
+                              ]}
+                            >
+                              收起
+                            </Text>
+                          </Pressable>
+                        ) : null}
+
+                        <Pressable
+                          accessibilityRole="button"
+                          onPress={() => void handleToggleRead(item)}
+                          style={[styles.inlineActionBtn, { borderColor: theme.colors.border }]}
+                        >
+                          <Text
+                            style={[
+                              styles.inlineActionText,
+                              { color: theme.colors.foregroundMuted },
+                            ]}
+                          >
+                            {item.unread ? "已读" : "标未读"}
+                          </Text>
+                        </Pressable>
+
+                        <Pressable
+                          accessibilityRole="button"
+                          onPress={() => openWorkspaceById(item.workspaceId)}
+                          style={styles.leaderSourceAction}
+                        >
+                          <Text style={[styles.inlineActionText, { color: leaderSlate.text }]}>
+                            原现场 →
+                          </Text>
+                        </Pressable>
+                      </View>
                       {leaderCardHighlight(item.workspaceId, true)}
                     </View>
                   );
@@ -4658,13 +4835,19 @@ const styles = StyleSheet.create({
   richScrollWrap: {
     width: "100%",
   },
-  leaderHeaderActions: {
+  leaderFooter: {
     flexDirection: "row",
     flexWrap: "wrap",
     alignItems: "center",
     justifyContent: "flex-end",
     gap: 6,
-    marginLeft: "auto",
+    marginHorizontal: 13,
+    paddingVertical: 7,
+    borderTopWidth: StyleSheet.hairlineWidth,
+  },
+  leaderFooterProgress: {
+    marginRight: "auto",
+    maxWidth: "100%",
   },
   leaderSourceAction: {
     justifyContent: "center",
@@ -5023,7 +5206,6 @@ const styles = StyleSheet.create({
   },
   // ─── Right Dedicated Progress Map Split Pane ──────────────────────────────
   rightPane: {
-    width: 356,
     borderLeftWidth: 1,
     minHeight: 0,
   },
@@ -5945,10 +6127,6 @@ const styles = StyleSheet.create({
     width: 6,
     height: 6,
     borderRadius: 999,
-  },
-  rosterTitle: {
-    fontSize: 12.5,
-    flexShrink: 1,
   },
   rosterMeta: {
     fontSize: 11,

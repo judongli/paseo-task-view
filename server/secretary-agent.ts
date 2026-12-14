@@ -17,7 +17,7 @@ import {
   selectSecretaryLeaders,
 } from "./secretary-directory";
 import { readTimelineMessages, truncateTimelineText, type TimelineMessage } from "./timeline-utils";
-import { summarizePlanProgress } from "../shared/plan-contracts";
+import { deliveryDirectory, summarizePlanProgress } from "../shared/plan-contracts";
 import {
   memoRevisionSchema,
   SECRETARY_ROLE_LABEL,
@@ -700,6 +700,7 @@ export function createSecretaryAgentTools(
           status: ws.status,
           planProgress: sum ? `${sum.done}/${sum.total}` : null,
           goalStatus: sum?.goalStatus ?? null,
+          ...(sum?.pendingReview ? { pendingReviewCount: sum.pendingReview } : {}),
           goalTitle: sum?.goalTitle ?? null,
         };
       };
@@ -772,14 +773,17 @@ export function createSecretaryAgentTools(
 
   const readTaskPlanTool = defineAgentTool({
     name: "secretary_read_task_plan",
-    description: "读取指定任务工作区的完整进展图，包括目标、方案概述、各路径节点的状态/分支/验收摘要以及最终目标验收报告摘要。",
+    description: "读取任务的交付目录与指定交付的进展、验收报告摘要。默认读取当前聚焦交付。",
     input: z.object({
       workspaceId: z.string().trim().min(1).describe("任务根工作区 ID 或其子工作区 ID"),
+      deliveryId: z.string().trim().min(1).optional(),
     }),
-    async execute({ workspaceId }, { paseo }) {
+    async execute({ workspaceId, deliveryId }, { paseo }) {
       const rootId = await resolveSecretaryTaskRoot(paseo, workspaceId);
       const plan = await planStore.getPlan(rootId);
-      if (!plan?.nodes.length) {
+      const selected = plan.deliveries.find(({ id }) => id === (deliveryId ?? plan.focusDeliveryId));
+      if (deliveryId && !selected) return { isError: true, text: "未找到指定交付。" };
+      if (!selected && !plan.nodes.length) {
         return { text: JSON.stringify({
           ok: true,
           workspaceId: rootId,
@@ -787,14 +791,18 @@ export function createSecretaryAgentTools(
           message: "该任务工作区暂无进展图。",
         }) };
       }
+      const detail = selected ?? plan;
       return { text: JSON.stringify({
         ok: true,
+        focusDeliveryId: plan.focusDeliveryId,
+        deliveryId: selected?.id,
+        deliveries: deliveryDirectory(plan),
         workspaceId: rootId,
-        title: plan.title,
-        summary: plan.summary,
+        title: detail.title,
+        summary: detail.summary,
         revision: plan.revision,
-        progress: summarizePlanProgress(plan.nodes),
-        nodes: plan.nodes.map((node) => ({
+        progress: summarizePlanProgress(detail.nodes),
+        nodes: detail.nodes.map((node) => ({
           id: node.id,
           title: node.title,
           role: node.role,

@@ -216,11 +216,11 @@ export function resolveTaskLiveState({ rawStatus, leader, isRunning, summary }: 
     requiresAttention?: boolean | null;
   } | null;
   isRunning: boolean;
-  summary?: { goalStatus?: string | null; failed?: number };
+  summary?: { goalStatus?: string | null; pendingReview?: number; failed?: number };
 }): LeaderRosterLiveState {
   if (rawStatus === "needs_input" || leader?.attentionReason === "permission") return "needs_input";
   if (isRunning) return "running";
-  if (summary?.goalStatus === "pending_review") return "pending_review";
+  if (summary?.goalStatus === "pending_review" || (summary?.pendingReview ?? 0) > 0) return "pending_review";
   if (rawStatus === "failed" || leader?.status === "error" || (summary?.failed ?? 0) > 0) return "failed";
   if (rawStatus === "attention" || leader?.requiresAttention) return "attention";
   return "idle";

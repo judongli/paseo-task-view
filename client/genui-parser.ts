@@ -9,13 +9,14 @@ const MAX_RENDER_TEXT = 96_000;
 
 export type GenUiSegment =
   | { kind: "markdown"; text: string }
-  | { kind: "ui"; source: string; raw: string };
+  | { kind: "ui"; source: string; raw: string }
+  | { kind: "app"; source: string; raw: string };
 
 export function splitMarkdownAndUiBlocks(content: string): GenUiSegment[] {
   const segments: GenUiSegment[] = [];
   let markdownStart = 0;
   let lineStart = 0;
-  let fence: { marker: string; start: number; body: number; ui: boolean } | undefined;
+  let fence: { marker: string; start: number; body: number; kind: "ui" | "app" | null } | undefined;
   for (const line of content.match(/[^\n]*\n|[^\n]+$/g) ?? []) {
     const next = lineStart + line.length;
     const match = /^ {0,3}(`{3,}|~{3,})([^\r\n]*)/.exec(line);
@@ -23,13 +24,14 @@ export function splitMarkdownAndUiBlocks(content: string): GenUiSegment[] {
       const [, marker, tail] = match;
       if (fence) {
         if (marker[0] === fence.marker[0] && marker.length >= fence.marker.length && !tail.trim()) {
-          if (fence.ui) {
+          const source = content.slice(fence.body, lineStart);
+          if (fence.kind && (fence.kind !== "app" || source.trim())) {
             if (fence.start > markdownStart) {
               segments.push({ kind: "markdown", text: content.slice(markdownStart, fence.start) });
             }
             segments.push({
-              kind: "ui",
-              source: content.slice(fence.body, lineStart),
+              kind: fence.kind,
+              source,
               raw: content.slice(fence.start, next),
             });
             markdownStart = next;
@@ -37,7 +39,9 @@ export function splitMarkdownAndUiBlocks(content: string): GenUiSegment[] {
           fence = undefined;
         }
       } else if (marker[0] !== "`" || !tail.includes("`")) {
-        fence = { marker, start: lineStart, body: next, ui: /^(?:ui|genui)$/i.test(tail.trim()) };
+        const language = tail.trim().toLowerCase();
+        const kind = language === "app" ? "app" : language === "ui" || language === "genui" ? "ui" : null;
+        fence = { marker, start: lineStart, body: next, kind };
       }
     }
     lineStart = next;

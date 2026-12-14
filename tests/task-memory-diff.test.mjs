@@ -243,3 +243,23 @@ test("when root summaries overflow the budget, only unsubmitted roots continue a
   assert.deepEqual(second.nextSnapshot, current);
   assert.equal(diffTaskMemory(second.nextSnapshot, current).hasChanges, false);
 });
+
+test("delivery-scoped node keys preserve legacy baselines and ignore focus-only switches", () => {
+  const first = node("goal", { role: "goal", status: "pending_review" });
+  const second = node("goal", { role: "goal", status: "in_progress" });
+  const original = snapshot([workspace()], [plan([first])]);
+  const multi = (focusDeliveryId, previous = first) => snapshot([workspace()], [
+    plan([focusDeliveryId === "legacy" ? previous : second], "wks_example", {
+      focusDeliveryId,
+      deliveries: [{ id: "legacy", nodes: [previous] }, { id: "next", nodes: [second] }],
+    }),
+  ]);
+  const added = diffTaskMemory(original, multi("next"));
+  assert.deepEqual(added.tasks[0].nodes.map((n) => [n.deliveryId, n.nodeId, n.change]), [["next", "goal", "added"]]);
+  const restored = taskMemorySnapshotSchema.parse(JSON.parse(JSON.stringify(added.nextSnapshot)));
+  assert.equal(diffTaskMemory(restored, multi("legacy")).hasChanges, false);
+  const approved = multi("next", { ...first, status: "done" });
+  const change = diffTaskMemory(restored, approved);
+  assert.deepEqual(change.tasks[0].nodes.map((n) => [n.deliveryId, n.oldStatus, n.newStatus]), [["legacy", "pending_review", "done"]]);
+  assert.equal(diffTaskMemory(change.nextSnapshot, approved).hasChanges, false);
+});

@@ -99,6 +99,8 @@ test("read plan resolves nested workspaces to the root and returns node verifica
       },
       {
         id: "goal", title: "Ship", role: "goal", status: "pending_review", dependsOn: ["path"],
+        reviewId: "review-7", goal: "Publish the feature",
+        acceptanceCriteria: [{ id: "preview", kind: "manual", text: "Review the feature", evidence: "See the report preview" }],
         report: { summary: report, screenshots: [{ path: "/tmp/review.png", caption: "data:image/png;base64,OMIT_IMAGE" }] },
         createdAt: at(1), updatedAt: at(3),
       },
@@ -140,4 +142,27 @@ test("read plan resolves nested workspaces to the root and returns node verifica
   });
   assert.deepEqual(reads, []);
   assert.deepEqual(workspaceLookups, ["root", "nested", "child", "root", "empty"]);
+});
+
+test("the Secretary can inspect a pending delivery without moving the working focus", async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "secretary-deliveries-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const store = new TaskPlanStore(dir);
+  const input = { title: "Export", goal: "Export to PDF", acceptanceCriteria: [{ id: "preview", text: "Check pages", kind: "manual" }] };
+  const first = await store.createDelivery("root", input);
+  const { gaps } = await store.submitReview("root", {
+    nodeId: "goal", criteriaResults: [{ id: "preview", passed: false, evidence: "Open the preview" }],
+    report: { summary: "Two pages" },
+  });
+  assert.deepEqual(gaps, []);
+  const next = await store.createDelivery("root", { ...input, title: "Print", parentDeliveryId: first.focusDeliveryId });
+  const { call } = setup({ workspaces: [workspace("root")], planStore: store });
+  const focused = await call(readPlan, { workspaceId: "root" });
+  assert.equal(focused.title, "Print");
+  assert.equal(focused.deliveries.find((entry) => entry.id === first.focusDeliveryId).pendingReviewCount, 1);
+  const earlier = await call(readPlan, { workspaceId: "root", deliveryId: first.focusDeliveryId });
+  assert.equal(earlier.nodes[0].reportSummary, "Two pages");
+  assert.equal(earlier.focusDeliveryId, next.focusDeliveryId);
+  assert.equal((await store.getPlan("root")).revision, next.revision);
+  assert.equal((await call(overview, {})).tasks[0].pendingReviewCount, 1);
 });

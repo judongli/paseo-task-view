@@ -1,3 +1,4 @@
+import { allDeliveriesDone } from "../shared/plan-contracts.ts";
 import assert from "node:assert/strict";
 import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
@@ -76,6 +77,7 @@ async function fixture(t, {
   const planStore = {
     listPlanSummaries: async () => plans.map((p) => ({
       taskRootWorkspaceId: p.taskRootWorkspaceId,
+      allDeliveriesDone: p.deliveries ? allDeliveriesDone(p) : undefined,
       goalStatus: p.nodes.find(({ role }) => role === "goal")?.status ?? null,
     })),
     getPlan: async (id) => plans.find((p) => p.taskRootWorkspaceId === id),
@@ -324,4 +326,37 @@ test("manual and due automatic Dream share the lock and retry the same pending t
   assert.equal(snapshot().recentMessages[0].text, "日常整理的新信息");
   assert.equal(snapshot().taskDelta.baseline, true);
   assert.ok(await store.readTaskSyncSnapshot());
+});
+
+test("Dream keeps other deliveries active and ignores changes to focus alone", async (t) => {
+  const live = { id: "a", title: "Search", nodes: [node("goal", { role: "goal", status: "in_progress" })], updatedAt: at(2) };
+  const done = { id: "b", title: "Print", nodes: [node("goal", { role: "goal", status: "done" })], updatedAt: at(3) };
+  const book = plan("first", done.nodes, { focusDeliveryId: done.id, deliveries: [live, done] });
+  const { dream, paseo, timelines, snapshot } = await fixture(t, { workspaces: [workspace("first", 5)], plans: [book] });
+  timelines["leader-first"] = [assistant("Working on search")];
+  await completed(dream, paseo);
+  const { taskPlans, leaderReports } = snapshot();
+  assert.equal(taskPlans[0].bucket, "active");
+  assert.equal(taskPlans[0].otherOpenDeliveries[0].deliveryId, live.id);
+  assert.equal(leaderReports[0].reports[0].text, "Working on search");
+  Object.assign(book, { focusDeliveryId: live.id, nodes: live.nodes, updatedAt: at(6), revision: 2 });
+  assert.equal((await dream.run(paseo)).status, "skipped");
+  live.nodes[0].status = "done";
+  live.updatedAt = at(7);
+  await completed(dream, paseo);
+  assert.equal(snapshot().taskPlans[0].bucket, "completed");
+});
+
+test("focus navigation cannot reorder the eight recent completions or change their workspace labels", async (t) => {
+  const books = Array.from({ length: 9 }, (_, i) => {
+    const nodes = [node("goal", { role: "goal", status: "done" })];
+    const deliveries = ["a", "b"].map((id) => ({ id, nodes, title: id, updatedAt: at(i + 1) }));
+    return plan("history-" + i, nodes, { deliveries, focusDeliveryId: "a", updatedAt: at(i + 1) });
+  });
+  const { dream, paseo } = await fixture(t, { plans: books });
+  await completed(dream, paseo);
+  for (const book of [books[0], books[8]]) {
+    Object.assign(book, { title: "b", focusDeliveryId: "b", revision: 2, updatedAt: at(21) });
+  }
+  assert.equal((await dream.run(paseo)).status, "skipped");
 });

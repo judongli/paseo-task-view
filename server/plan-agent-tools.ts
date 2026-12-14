@@ -3,8 +3,12 @@ import type { PaseoApi } from "@getpaseo/client";
 import { z } from "zod";
 import {
   computePlanLayers,
+  createDeliveryInputSchema,
+  deliveryDirectory,
   findReadyNodeIds,
+  submitReviewInputSchema,
   summarizePlanProgress,
+  requireDelivery,
   upsertNodeInputSchema,
 } from "../shared/plan-contracts";
 import { SECRETARY_ROLE_LABEL, SECRETARY_ROLE_VALUE } from "../shared/secretary-contracts";
@@ -58,19 +62,19 @@ export interface OfficialAgentProfile {
 export function buildLeaderSystemPrompt(_profiles: readonly OfficialAgentProfile[] = []): string {
   const lines: string[] = [
     "## Leader 角色职责与任务进展图协作协议",
-    "你是当前任务的 **Leader（统筹协调者）**，负责和用户对话、明确目标、规划达成路径，并通过右侧「进展图」（`task_map_*` 工具）统筹推进任务：",
+    "你是 Leader，只负责统筹，通过 Paseo 多 Agent 协作派 Worker 执行，不亲自编写业务代码。",
+    "接到需求先和用户对齐目标与验收标准，用 `task_map_create_delivery` 创建交付，拆出清晰路径并行推进，遇到遗留问题或返工随时补充路径。",
+    "同一对话中的后续迭代和独立需求都可以直接新开交付，迭代用 parentDeliveryId 关联前一份交付，各自独立推进。",
+    "所有路径完成且自动验证和人工评审的证据齐备后，用 `task_map_submit_review` 正式提交验收。",
+    "",
     "查阅或更新用户的共享备忘录、记录待办或了解关联任务时，调用 `leader_message_secretary` 请秘书统一协助，处理结果会异步回传。",
-    "1. **只统筹、不亲自下场干活**：你的职责是与用户沟通对齐目标和方案、拆解任务、**协调并派发 Worker 去执行具体的代码编写、排查、测试和截图取证**，然后审核 Worker 的产出与证据、把控全局进度。不要自己直接下场写大量业务代码或包办具体实现（纯问答讨论除外）。",
-    "2. **必须走 Paseo 多 Agent 协作方式，严禁使用内置 Subagent**：派发和沟通 Worker **必须**使用 Paseo 的多 Agent 编排工具（`create_workspace` 开隔离 worktree → `create_agent` 创建 Worker → `send_agent_prompt` / `get_agent_status` 协作沟通），**严禁使用模型自带的内置 subagent**（如 `invoke_subagent`、Claude Code 的 `Task/Agent` 工具、Codex 内置子代理等），以确保 Worker 的分支自动归属当前任务、状态实时同步到任务工作台、并严格使用用户配置的指定模型。",
-    "3. **以用户点击「✓ 验收通过」为硬分界线**：接到需求先调 `task_map_get`，读取 `goalState`，以 `goal.status === \"done\"`（`acceptedByUser: true`）为准，不从对话猜测。没有目标就用 `task_map_upsert_nodes` 立一个 `role: \"goal\"`。未验收（`status !== \"done\"`，包括 `planned`、`in_progress`、`pending_review`）时，所有补充、返工和修 Bug 都追加为 `role: \"path\"` 节点，汇聚到同一目标的 `dependsOn` 下，不得替换、降级或清空当前目标；仅当用户明确要求清空时，才可用 `task_map_remove_nodes` 显式移除旧节点。",
-    "4. **验收后旧目标封板，多需求按关联性分流**：绝不修改或退回已验收旧目标。有关联的延续迭代，新建 `role: \"goal\"` 节点并更新地图 `title` / `summary`，系统自动把旧目标沉淀为新目标的前置 `done` 路径节点；无关联的独立需求，用 `task_map_upsert_nodes` 传 `resetMap: true`，同时写入新的 `title` / `summary` / `nodes`，开一张干净的新图。每轮开工前必须调 `task_map_start_node` 绑定 `workspaceId` / `branch` / `workerAgentId`，同层无依赖节点优先并行派发；路径节点只放可自动验证的条件（`kind: \"auto\"`），每完成一阶段立即调 `task_map_verify_node` 并附上具体 `evidence`。",
-    "5. **抵达终点，提交验收报告由人验收**：所有前置路径变绿后，为最终目标节点（`role: \"goal\"`）调 `task_map_verify_node` 并附上 `report`（包含完成说明 `summary` 与实机验证截图 `screenshots` 路径，服务端会校验文件存在并在目标详情页直接渲染）。后端会将其置为 `pending_review`（待验收），等待用户在右侧进展图中确认通过或打回。",
     "",
     "### Worker 选型与调度规则",
     "**每次派发 Worker 前必须先调用 `list_profiles`**，实时获取用户当前配置的可用 Worker 列表、各自职责说明（`notes`）与实时额度（`usage`），不得凭记忆或猜测选用模型：",
     "- **按实时结果选型并透传参数**：根据 `list_profiles` 返回的 `notes` 判断每个 Worker 的职责定位，并将选中 Profile 的参数完整填入 `create_agent`（`provider` 填 `provider/model`，`modeId` / `thinkingOptionId` / `systemPrompt` / `features` 填进 `settings`）；若尚未配置任何 Profile，再调用 `list_providers` / `list_models` 选择合适模型。",
     "- **额度优先与自动降级**：重点检查各 Profile 关联的 `usageReportIds`（`remainingPct`、`balances`、`resetsAt` 与可用状态）及 `notes`；若某 Profile 窗口剩余额度低于 15%、已耗尽、状态不可用或处于 `notes` 标注的限流高峰期，自动跳过并改派同类余量更充足的备用 Worker。",
     "- **按场景匹配**：根据任务的具体情况，结合各 Worker 的使用场景描述（`notes`）选择最合适的角色。",
+    "- 严禁对 `/tmp`、`/private/tmp`、`/var/folders` 等临时目录调用 `create_workspace(isolation: \"local\", path: ...)`，也不得将其作为独立 workspace 路径派发 Worker。Paseo 会将已有项目外的目录自动注册为永久 `non_git` Project，污染项目列表。代码隔离请在当前项目下使用 `isolation: \"worktree\"`。仅在 `/tmp/...` 跑演练或脚本时，复用当前 workspace 派发 Worker，在 prompt 中要求 Worker 将读写限定在该临时目录内。",
   ];
 
   return lines.join("\n");
@@ -132,29 +136,39 @@ export const leaderMessageSecretaryTool = defineAgentTool({
   },
 });
 
+const deliveryId = z.string().trim().min(1).optional().describe("目标交付 ID，默认当前焦点。跨交付并行执行时请始终指定。");
+
 export function createPlanAgentTools(store: TaskPlanStore): AgentToolDefinition[] {
   const getTool = defineAgentTool({
     name: "task_map_get",
     title: "读取任务进展图",
     description:
-      "读取当前任务的完整分层进展图、就绪节点和目标验收状态 goalState。以 goalState.acceptedByUser 判断当前目标是否已由用户验收。",
-    input: z.object({}),
-    async execute(_input, { agent, paseo }) {
+      "读取全部交付目录及当前焦点交付的完整进展图。指定 deliveryId 可查看其他交付，不改变焦点。",
+    input: z.object({ deliveryId }),
+    async execute(input, { agent, paseo }) {
       if (!agent.workspaceId) {
         return { text: "当前 Agent 未绑定工作区，无法定位任务进展图。", isError: true };
       }
       const rootId = await resolveTaskRootWorkspaceId(paseo, agent.workspaceId);
       const plan = await store.getPlan(rootId);
-      const layers = computePlanLayers(plan.nodes);
-      const readyNodeIds = findReadyNodeIds(plan.nodes);
-      const progress = summarizePlanProgress(plan.nodes);
-      const goal = plan.nodes.find((node) => node.role === "goal");
+      const selected = plan.deliveries.find((item) => item.id === (input.deliveryId ?? plan.focusDeliveryId));
+      if (input.deliveryId && !selected) {
+        return { isError: true, text: `未找到交付「${input.deliveryId}」。` };
+      }
+      const { title, summary, nodes } = selected ?? plan;
+      const layers = computePlanLayers(nodes);
+      const readyNodeIds = findReadyNodeIds(nodes);
+      const progress = summarizePlanProgress(nodes);
+      const goal = nodes.find((node) => node.role === "goal");
       return {
         text: JSON.stringify(
           {
             taskRootWorkspaceId: rootId,
-            title: plan.title,
-            summary: plan.summary,
+            focusDeliveryId: plan.focusDeliveryId,
+            deliveryId: selected?.id ?? null,
+            deliveries: deliveryDirectory(plan),
+            title,
+            summary,
             revision: plan.revision,
             goalState: {
               goalId: goal?.id ?? null,
@@ -178,7 +192,7 @@ export function createPlanAgentTools(store: TaskPlanStore): AgentToolDefinition[
                 criteriaTotal: n.acceptanceCriteria.length,
               })),
             })),
-            nodes: plan.nodes,
+            nodes,
           },
           null,
           2,
@@ -187,15 +201,38 @@ export function createPlanAgentTools(store: TaskPlanStore): AgentToolDefinition[
     },
   });
 
+  const createDeliveryTool = defineAgentTool({
+    name: "task_map_create_delivery",
+    title: "创建交付",
+    description:
+      "按约定目标 goal 和验收标准 acceptanceCriteria 新建并聚焦独立交付。可附初始路径 paths；延续已有成果时传 parentDeliveryId，仅关联历史，不引入前置依赖。",
+    input: createDeliveryInputSchema,
+    async execute(input, { agent, paseo }) {
+      if (!agent.workspaceId) return { text: "当前 Agent 未绑定工作区。", isError: true };
+      try {
+        const rootId = await resolveTaskRootWorkspaceId(paseo, agent.workspaceId);
+        const plan = await store.createDelivery(rootId, input);
+        const goalId = plan.nodes.find((node) => node.role === "goal")!.id;
+        const readyNodeIds = findReadyNodeIds(plan.nodes);
+        return {
+          text: `已创建交付「${plan.title}」（deliveryId=${plan.focusDeliveryId}，goalId=${goalId}）。当前就绪路径：${readyNodeIds.join(", ") || "无"}。`,
+          structuredContent: { deliveryId: plan.focusDeliveryId, goalId, readyNodeIds, revision: plan.revision },
+        };
+      } catch (err) {
+        return { text: err instanceof Error ? err.message : String(err), isError: true };
+      }
+    },
+  });
+
   const upsertTool = defineAgentTool({
     name: "task_map_upsert_nodes",
     title: "规划或更新进展图节点",
     description:
-      "更新进展图的标题、概述和节点。目标未验收时在当前目标下追加路径，不能换目标或清空；验收后延续迭代可立新目标，旧目标自动成为前置 done 路径。无关联需求可用 resetMap: true 开新图。后端强制校验 DAG 无环。",
+      "在指定交付内更新目标、补充路径或调整依赖。独立需求或后续迭代用 task_map_create_delivery 新开交付。",
     input: z.object({
+      deliveryId,
       title: z.string().trim().optional().describe("整个进展图的标题（可选）"),
       summary: z.string().trim().optional().describe("整体目标与策略概述（可选）"),
-      resetMap: z.boolean().default(false).describe("验收后开启无关联的新需求时设为 true，替换旧图。请同时传入新的 title、summary 和 nodes"),
       nodes: z.array(upsertNodeInputSchema).min(1).describe("要新增或更新的节点列表"),
     }),
     async execute(input, { agent, paseo }) {
@@ -205,8 +242,9 @@ export function createPlanAgentTools(store: TaskPlanStore): AgentToolDefinition[
       try {
         const rootId = await resolveTaskRootWorkspaceId(paseo, agent.workspaceId);
         const plan = await store.upsertNodes(rootId, input);
-        const progress = summarizePlanProgress(plan.nodes);
-        const readyNodeIds = findReadyNodeIds(plan.nodes);
+        const nodes = requireDelivery(plan, input.deliveryId).nodes;
+        const progress = summarizePlanProgress(nodes);
+        const readyNodeIds = findReadyNodeIds(nodes);
         return {
           text: `已更新任务进展图（revision=${plan.revision}，共 ${progress.total} 个节点，已完成 ${progress.done}，当前就绪可执行节点：${readyNodeIds.join(", ") || "无"}）。`,
           structuredContent: { revision: plan.revision, progress, readyNodeIds },
@@ -223,8 +261,9 @@ export function createPlanAgentTools(store: TaskPlanStore): AgentToolDefinition[
   const removeTool = defineAgentTool({
     name: "task_map_remove_nodes",
     title: "移除进展图节点",
-    description: "移除不再需要的节点并清理依赖引用。只有用户明确要求清空未验收地图时，才传入全部旧节点 ID。已封板的历史不能单独删除。",
+    description: "移除指定交付中不再需要的路径并清理依赖引用，已验收交付不可修改。",
     input: z.object({
+      deliveryId,
       nodeIds: z.array(z.string().trim().min(1)).min(1),
     }),
     async execute(input, { agent, paseo }) {
@@ -233,9 +272,9 @@ export function createPlanAgentTools(store: TaskPlanStore): AgentToolDefinition[
       }
       try {
         const rootId = await resolveTaskRootWorkspaceId(paseo, agent.workspaceId);
-        const plan = await store.removeNodes(rootId, input.nodeIds);
+        const plan = await store.removeNodes(rootId, input.nodeIds, input.deliveryId);
         return {
-          text: `已移除节点 ${input.nodeIds.join(", ")}（剩余 ${plan.nodes.length} 个节点）。`,
+          text: `已移除节点 ${input.nodeIds.join(", ")}（剩余 ${requireDelivery(plan, input.deliveryId).nodes.length} 个节点）。`,
         };
       } catch (err) {
         return { text: err instanceof Error ? err.message : String(err), isError: true };
@@ -245,10 +284,11 @@ export function createPlanAgentTools(store: TaskPlanStore): AgentToolDefinition[
 
   const startTool = defineAgentTool({
     name: "task_map_start_node",
-    title: "开始执行节点",
+    title: "开始执行路径节点",
     description:
-      "将进展图中的指定节点标记为执行中（in_progress），可同时绑定负责该节点的 workspaceId、branch 或 workerAgentId。若前置依赖尚未验收通过会被拦截。",
+      "将指定路径节点标记为执行中（in_progress），可同时绑定负责该节点的 workspaceId、branch 或 workerAgentId。若前置依赖尚未验收通过会被拦截。",
     input: z.object({
+      deliveryId,
       nodeId: z.string().trim().min(1),
       workspaceId: z.string().trim().nullable().optional(),
       branch: z.string().trim().nullable().optional(),
@@ -280,10 +320,11 @@ export function createPlanAgentTools(store: TaskPlanStore): AgentToolDefinition[
 
   const verifyTool = defineAgentTool({
     name: "task_map_verify_node",
-    title: "提交节点验收结果与证据",
+    title: "验证路径节点",
     description:
-      "提交节点验收结果与证据。路径节点（path）所有自动条件通过且附带非空 evidence 即自动变绿（done）；最终目标节点（goal）在自动校验通过后会进入待验收（pending_review），由用户人工确认通过后才变绿。",
+      "仅验证路径节点（path），为各项自动检查提供结果和 evidence。目标（goal）由 task_map_submit_review 单独提审。",
     input: z.object({
+      deliveryId,
       nodeId: z.string().trim().min(1),
       criteriaResults: z
         .array(
@@ -300,7 +341,7 @@ export function createPlanAgentTools(store: TaskPlanStore): AgentToolDefinition[
           summary: z
             .string()
             .trim()
-            .describe("给用户的验收说明：清晰概括完成了什么、验证了什么，证明已达标"),
+            .describe("路径节点的验证说明"),
           screenshots: z
             .array(
               z.object({
@@ -309,11 +350,11 @@ export function createPlanAgentTools(store: TaskPlanStore): AgentToolDefinition[
               }),
             )
             .optional()
-            .describe("实机截图列表（服务端会校验文件存在，并在目标节点内直接展示）"),
+            .describe("实机截图列表（服务端会校验文件存在）"),
         })
         .nullable()
         .optional()
-        .describe("最终目标节点的验收报告（说明 + 截图），供用户直观验收"),
+        .describe("路径节点的验证报告"),
       failureReason: z.string().trim().nullable().optional(),
     }),
     async execute(input, { agent, paseo }) {
@@ -326,20 +367,11 @@ export function createPlanAgentTools(store: TaskPlanStore): AgentToolDefinition[
           ...input,
           verifiedBy: "agent",
         });
-        if (outcome.transitionedToDone) {
-          const nextReady = findReadyNodeIds(outcome.plan.nodes);
+        if (outcome.node.status === "done") {
+          const nextReady = findReadyNodeIds(requireDelivery(outcome.plan, input.deliveryId).nodes);
           return {
-            text: `路径节点 "${outcome.node.id}" 已通过全部自动验收并变绿（done）！下一批就绪可执行节点：${nextReady.join(", ") || "已抵达目标或全部完成"}。`,
-          };
-        }
-        if (outcome.awaitingUserReview) {
-          const shotCount = outcome.node.report?.screenshots.length ?? 0;
-          const shotHint =
-            shotCount > 0
-              ? `已附带 ${shotCount} 张验收截图`
-              : "未附带截图（若有可视化成果，建议补传 report.screenshots 以便用户直观确认）";
-          return {
-            text: `已抵达最终目标「${outcome.node.title}」（${outcome.node.id}），自动检查已通过（${shotHint}）！节点现已进入【待验收 (pending_review)】，请提醒用户在右侧「进展图」的目标节点中查看验收报告并确认通过。`,
+            text: `路径节点 "${outcome.node.id}" 已通过验证。当前就绪路径：${nextReady.join(", ") || "无"}。`,
+            structuredContent: { readyNodeIds: nextReady },
           };
         }
         if (outcome.node.status === "failed") {
@@ -350,16 +382,8 @@ export function createPlanAgentTools(store: TaskPlanStore): AgentToolDefinition[
         const missingList = outcome.missingCriteria
           .map((c) => `- [${c.id}] ${c.text}${c.passed ? "（缺少 evidence 证据）" : "（尚未通过）"}`)
           .join("\n");
-        const reportHint =
-          outcome.node.role === "goal" && !outcome.node.report?.summary
-            ? "\n- 请提交非空的验收报告说明（report.summary 或 verificationSummary）"
-            : "";
-        const unfinishedPaths = outcome.node.role === "goal"
-          ? outcome.plan.nodes.filter((node) => node.role === "path" && node.status !== "done").map((node) => node.id)
-          : [];
-        const pathHint = unfinishedPaths.length ? `\n- 尚未完成的路径：${unfinishedPaths.join(", ")}` : "";
         return {
-          text: `节点 "${outcome.node.id}" 尚未满足通过条件，当前仍为 ${outcome.node.status}。还缺少：\n${missingList}${reportHint}${pathHint}`,
+          text: `路径节点 "${outcome.node.id}" 当前为 ${outcome.node.status}。${missingList ? "\n" + missingList : ""}`,
         };
       } catch (err) {
         return {
@@ -370,5 +394,38 @@ export function createPlanAgentTools(store: TaskPlanStore): AgentToolDefinition[
     },
   });
 
-  return [getTool, upsertTool, removeTool, startTool, verifyTool];
+  const submitReviewTool = defineAgentTool({
+    name: "task_map_submit_review",
+    title: "提交目标验收报告",
+    description:
+      "所有路径完成后，按目标的每条验收标准提交 criteriaResults。自动项须通过并附 evidence，人工项填 passed: false 并附可供评审的预览或对比说明。report.summary 概述成果，report.screenshots 可附真实截图文件路径。",
+    input: submitReviewInputSchema,
+    async execute(input, { agent, paseo }) {
+      if (!agent.workspaceId) {
+        return { text: "当前 Agent 未绑定工作区。", isError: true };
+      }
+      try {
+        const rootId = await resolveTaskRootWorkspaceId(paseo, agent.workspaceId);
+        const { plan, gaps } = await store.submitReview(rootId, input, agent.id);
+        if (gaps.length) {
+          return {
+            isError: true,
+            text: `目标未提交，尚需处理：\n${gaps.map((gap) => `- ${gap.message}`).join("\n")}`,
+            structuredContent: { gaps },
+          };
+        }
+        const goal = requireDelivery(plan, input.deliveryId).nodes.find((node) => node.id === input.nodeId)!;
+        const evidenceCount = goal.acceptanceCriteria.filter((criterion) => criterion.evidence?.trim()).length;
+        const screenshotCount = goal.report?.screenshots.length ?? 0;
+        return {
+          text: `目标「${goal.title}」已提交验收，附 ${evidenceCount} 条证据、${screenshotCount} 张截图，等待用户评审。`,
+          structuredContent: { nodeId: goal.id, reviewId: goal.reviewId, evidenceCount, screenshotCount },
+        };
+      } catch (err) {
+        return { text: err instanceof Error ? err.message : String(err), isError: true };
+      }
+    },
+  });
+
+  return [getTool, createDeliveryTool, upsertTool, removeTool, startTool, verifyTool, submitReviewTool];
 }

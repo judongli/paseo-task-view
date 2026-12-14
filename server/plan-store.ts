@@ -1,99 +1,122 @@
-import { mkdir, readdir, readFile, stat, writeFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { mkdir, readdir, readFile, rename, stat, unlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import {
   acceptedHistoryIds,
+  allDeliveriesDone,
   collectPrerequisiteIds,
+  createDeliveryInputSchema,
+  type CreateDeliveryInput,
+  type Delivery,
+  deliveryDirectory,
+  type PlanBook,
+  projectPlan,
+  requireDelivery,
   type AcceptanceCriterion,
   type AcceptanceReport,
   type PlanNode,
   type PlanNodeStatus,
+  type ReviewGap,
+  type ReviewImage,
+  type SubmitReviewInput,
   summarizePlanProgress,
   type TaskPlan,
   taskPlanSchema,
   type TaskPlanSummary,
   type UpsertNodeInput,
+  upsertNodeInputSchema,
   validateDagNoCycles,
 } from "../shared/plan-contracts";
+import { withReviewAttachments } from "./review-attachments";
 
 const ALLOWED_IMAGE_EXTS = new Set([".png", ".jpg", ".jpeg", ".webp", ".gif"]);
 
-/**
- * An unaccepted goal cannot remain in `pending_review` or `failed`
- * while any path node is still unfinished (`!== "done"`).
- * Whenever new incomplete work is added or in progress, the goal cleanly reverts to `planned`.
- */
-function reconcileGoalStatus(plan: TaskPlan): TaskPlan {
-  const goalIdx = plan.nodes.findIndex((n) => n.role === "goal");
-  if (goalIdx < 0) return plan;
-  const goal = plan.nodes[goalIdx]!;
-  if (goal.status !== "pending_review" && goal.status !== "failed") {
-    return plan;
-  }
-  const hasUnfinishedPath = plan.nodes.some(
-    (n) => n.id !== goal.id && n.status !== "done",
-  );
-  if (!hasUnfinishedPath) return plan;
+// A pending review covers all paths, including paths outside the goal's direct dependencies.
+function reconcileGoalStatus(plan: Delivery, previous?: Delivery): Delivery {
+  const goal = plan.nodes.find((n) => n.role === "goal");
+  if (!goal || goal.status === "done") return plan;
 
-  const nextNodes = plan.nodes.map((n, idx) =>
-    idx === goalIdx
-      ? {
-          ...n,
-          status: "planned" as const,
-          failureReason: null,
-        }
-      : n,
+  const pending = goal.status === "pending_review";
+  const unfinished = plan.nodes.some((n) => n.role === "path" && n.status !== "done");
+  const pathsChanged = pending && previous && (
+    previous.nodes.length !== plan.nodes.length ||
+    plan.nodes.some((node, index) => {
+      const old = previous.nodes[index];
+      if (node.role !== "path" || old === node) return false;
+      // Administrative edits alone don't invalidate the submission.
+      return node.id !== old.id || node.title !== old.title || node.goal !== old.goal ||
+        node.method !== old.method || node.verificationSummary !== old.verificationSummary ||
+        !isDeepStrictEqual(node.dependsOn, old.dependsOn) ||
+        !isDeepStrictEqual(node.acceptanceCriteria, old.acceptanceCriteria) ||
+        !isDeepStrictEqual(node.report, old.report);
+    })
   );
-  return { ...plan, nodes: nextNodes };
+  // Legacy pending goals have no versioned submission. Keep their evidence for resubmission.
+  const reset = (pending && (!goal.reviewId || pathsChanged || unfinished)) ||
+    (goal.status === "failed" && unfinished);
+  if (!reset && (pending || !goal.reviewId)) return plan;
+
+  const updated: PlanNode = {
+    ...goal,
+    status: reset ? "planned" : goal.status,
+    reviewId: null,
+    failureReason: reset ? null : goal.failureReason,
+  };
+  return { ...plan, nodes: plan.nodes.map((n) => n === goal ? updated : n) };
 }
 
 function assertNotInAcceptedHistory(acceptedIds: ReadonlySet<string>, nodeId: string) {
   if (acceptedIds.has(nodeId)) {
-    throw new Error(`节点 "${nodeId}" 属于已验收封板的目标或其前置路径，不能修改或退回。请在新目标下追加路径。`);
+    throw new Error(`节点 "${nodeId}" 属于已验收封板的目标或其前置路径，不能修改或退回。请创建新的交付。`);
   }
 }
 
-async function validateReportScreenshots(
-  screenshots: readonly { path: string; caption?: string | null }[],
-): Promise<{ path: string; caption: string }[]> {
-  const result: { path: string; caption: string }[] = [];
-  for (const item of screenshots) {
-    const absPath = path.resolve(item.path.trim());
-    const ext = path.extname(absPath).toLowerCase();
-    if (!ALLOWED_IMAGE_EXTS.has(ext)) {
-      throw new Error(`验收报告截图仅支持 png/jpg/webp/gif 格式：${absPath}`);
-    }
-    try {
-      const info = await stat(absPath);
-      if (!info.isFile()) {
-        throw new Error(`验收报告截图不是有效文件：${absPath}`);
-      }
-    } catch (err) {
-      if (err instanceof Error && err.message.startsWith("验收报告截图")) throw err;
-      throw new Error(`验收报告中的截图文件不存在：${absPath}`);
-    }
-    result.push({
-      path: absPath,
-      caption: item.caption?.trim() ?? "",
-    });
+function assertCurrentReview(target: PlanNode, reviewId?: string) {
+  if (target.status !== "pending_review" || !target.reviewId || target.reviewId !== reviewId) {
+    throw new Error("提审版本（reviewId）缺失或已过期，请查看最新的验收报告。");
   }
-  return result;
+}
+
+async function validateReportScreenshot(
+  item: { path: string; caption?: string | null },
+): Promise<{ path: string; caption: string }> {
+  const absPath = path.resolve(item.path.trim());
+  if (!ALLOWED_IMAGE_EXTS.has(path.extname(absPath).toLowerCase())) {
+    throw new Error(`验收报告截图仅支持 png/jpg/webp/gif 格式：${absPath}`);
+  }
+  const info = await stat(absPath).catch(() => null);
+  if (!info) throw new Error(`验收报告中的截图文件不存在：${absPath}`);
+  if (!info.isFile()) throw new Error(`验收报告截图不是有效文件：${absPath}`);
+  return { path: absPath, caption: item.caption?.trim() ?? "" };
 }
 
 function sanitizeFileKey(id: string): string {
   return id.replace(/[^a-zA-Z0-9_-]+/g, "_");
 }
 
+function parsePlan(raw: string): TaskPlan {
+  const plan = taskPlanSchema.parse(JSON.parse(raw));
+  return projectPlan({ ...plan, deliveries: plan.deliveries.map((d) => reconcileGoalStatus(d)) });
+}
+
 function createEmptyPlan(taskRootWorkspaceId: string): TaskPlan {
-  return {
+  return projectPlan({
     taskRootWorkspaceId,
-    title: "",
-    summary: "",
     revision: 0,
     updatedAt: new Date().toISOString(),
-    nodes: [],
-  };
+    deliveries: [],
+    focusDeliveryId: null,
+  });
 }
+
+type UpsertNodesInput = {
+  deliveryId?: string;
+  title?: string;
+  summary?: string;
+  nodes: readonly UpsertNodeInput[];
+};
 
 function collectDownstreamIds(nodes: readonly PlanNode[], rootId: string): Set<string> {
   const downstream = new Set<string>();
@@ -165,6 +188,7 @@ function normalizeCriteria(
 }
 
 export interface VerifyNodeInput {
+  deliveryId?: string;
   nodeId: string;
   criteriaResults?: readonly {
     id: string;
@@ -187,20 +211,21 @@ export interface VerifyNodeOutcome {
   plan: TaskPlan;
   node: PlanNode;
   transitionedToDone: boolean;
-  awaitingUserReview: boolean;
   missingCriteria: readonly AcceptanceCriterion[];
 }
 
 export class TaskPlanStore {
   private readonly baseDir: string;
+  private readonly attachmentDir: string;
   private readonly cache = new Map<string, TaskPlan>();
   private readonly listeners = new Map<string, Set<(plan: TaskPlan) => void>>();
   private readonly allListeners = new Set<() => void>();
   private readonly writeLocks = new Map<string, Promise<unknown>>();
 
   constructor(baseDir?: string) {
-    this.baseDir =
-      baseDir ?? path.join(os.homedir(), ".paseo", "plugin-data", "paseo-task-view", "plans");
+    const root = baseDir ?? path.join(os.homedir(), ".paseo", "plugin-data", "paseo-task-view");
+    this.baseDir = baseDir ?? path.join(root, "plans");
+    this.attachmentDir = path.resolve(root, "review-attachments");
   }
 
   private filePathFor(taskRootWorkspaceId: string): string {
@@ -247,10 +272,11 @@ export class TaskPlanStore {
       title: plan.title,
       goalTitle: goalNode?.title ?? null,
       goalStatus: goalNode?.status ?? null,
+      allDeliveriesDone: allDeliveriesDone(plan),
       total: progress.total,
       done: progress.done,
       inProgress: progress.inProgress,
-      pendingReview: progress.pendingReview,
+      pendingReview: deliveryDirectory(plan).reduce((count, entry) => count + entry.pendingReviewCount, 0),
       failed: progress.failed,
     };
   }
@@ -263,7 +289,7 @@ export class TaskPlanStore {
         const full = path.join(this.baseDir, file);
         try {
           const raw = await readFile(full, "utf-8");
-          const parsed = reconcileGoalStatus(taskPlanSchema.parse(JSON.parse(raw)));
+          const parsed = parsePlan(raw);
           if (!this.cache.has(parsed.taskRootWorkspaceId)) {
             this.cache.set(parsed.taskRootWorkspaceId, parsed);
           }
@@ -275,7 +301,7 @@ export class TaskPlanStore {
       // Directory may not exist yet
     }
     return [...this.cache.values()]
-      .filter((plan) => plan.nodes.length > 0)
+      .filter((plan) => plan.deliveries.some((d) => d.nodes.length > 0))
       .map((plan) => this.toSummary(plan));
   }
 
@@ -304,73 +330,122 @@ export class TaskPlanStore {
     if (cached) return cached;
     try {
       const raw = await readFile(this.filePathFor(taskRootWorkspaceId), "utf-8");
-      const parsed = reconcileGoalStatus(taskPlanSchema.parse(JSON.parse(raw)));
+      const parsed = parsePlan(raw);
       this.cache.set(taskRootWorkspaceId, parsed);
       return parsed;
-    } catch {
+    } catch (error) {
+      // Never overwrite an unreadable history with a new map.
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
       const empty = createEmptyPlan(taskRootWorkspaceId);
       this.cache.set(taskRootWorkspaceId, empty);
       return empty;
     }
   }
 
-  private async persist(plan: TaskPlan): Promise<TaskPlan> {
-    const reconciled = reconcileGoalStatus(plan);
+  private async persist(
+    plan: TaskPlan,
+    deliveries: Delivery[],
+    focusDeliveryId: string,
+  ): Promise<TaskPlan> {
+    const book: PlanBook = {
+      taskRootWorkspaceId: plan.taskRootWorkspaceId,
+      revision: plan.revision + 1,
+      updatedAt: new Date().toISOString(),
+      deliveries,
+      focusDeliveryId,
+    };
     await mkdir(this.baseDir, { recursive: true });
-    await writeFile(
-      this.filePathFor(reconciled.taskRootWorkspaceId),
-      `${JSON.stringify(reconciled, null, 2)}\n`,
-      "utf-8",
-    );
-    this.cache.set(reconciled.taskRootWorkspaceId, reconciled);
-    this.emit(reconciled);
-    return reconciled;
+    // Replace the entire book only after its new contents have been written.
+    const destination = this.filePathFor(book.taskRootWorkspaceId);
+    const temporary = `${destination}.${randomUUID()}.tmp`;
+    try {
+      await writeFile(temporary, `${JSON.stringify(book, null, 2)}\n`, { mode: 0o600, flag: "wx" });
+      await rename(temporary, destination);
+    } catch (error) {
+      await unlink(temporary).catch(() => {});
+      throw error;
+    }
+    const next = projectPlan(book);
+    this.cache.set(next.taskRootWorkspaceId, next);
+    this.emit(next);
+    return next;
   }
 
-  async upsertNodes(
+  private saveDelivery(book: TaskPlan, delivery: Delivery): Promise<TaskPlan> {
+    const previous = book.deliveries.find((d) => d.id === delivery.id);
+    const next = reconcileGoalStatus(delivery, previous);
+    if (!previous) return this.persist(book, [...book.deliveries, next], next.id);
+    const deliveries = book.deliveries.map((d) => d === previous ? next : d);
+    return this.persist(book, deliveries, book.focusDeliveryId ?? next.id);
+  }
+
+  async focusDelivery(taskRootWorkspaceId: string, deliveryId: string): Promise<TaskPlan> {
+    return this.enqueue(taskRootWorkspaceId, async () => {
+      const book = await this.getPlan(taskRootWorkspaceId);
+      requireDelivery(book, deliveryId);
+      if (book.focusDeliveryId === deliveryId) return book;
+      return this.persist(book, book.deliveries, deliveryId);
+    });
+  }
+
+  async createDelivery(taskRootWorkspaceId: string, input: CreateDeliveryInput): Promise<TaskPlan> {
+    const { title, summary, parentDeliveryId, goal, acceptanceCriteria, paths } = createDeliveryInputSchema.parse(input);
+    return this.writeNodes(taskRootWorkspaceId, {
+      title, summary,
+      nodes: [...(paths ?? []), { id: "goal", role: "goal", title, goal, acceptanceCriteria }],
+    }, { parentDeliveryId: parentDeliveryId ?? null });
+  }
+
+  async upsertNodes(taskRootWorkspaceId: string, input: UpsertNodesInput): Promise<TaskPlan> {
+    return this.writeNodes(taskRootWorkspaceId, input);
+  }
+
+  private writeNodes(
     taskRootWorkspaceId: string,
-    input: {
-      title?: string;
-      summary?: string;
-      resetMap?: boolean;
-      nodes: readonly UpsertNodeInput[];
-    },
+    input: UpsertNodesInput,
+    create?: { parentDeliveryId: string | null },
   ): Promise<TaskPlan> {
     return this.enqueue(taskRootWorkspaceId, async () => {
-      const current = await this.getPlan(taskRootWorkspaceId);
+      const patches = input.nodes.map((node) => upsertNodeInputSchema.parse(node));
+      const book = await this.getPlan(taskRootWorkspaceId);
+      if (create?.parentDeliveryId) requireDelivery(book, create.parentDeliveryId);
       const now = new Date().toISOString();
+      const current: Delivery = create || (book.deliveries.length === 0 && input.deliveryId === undefined)
+        ? {
+            id: randomUUID(),
+            title: input.title ?? patches.find((node) => node.role === "goal")?.title ?? patches[0]?.title ?? "",
+            summary: input.summary ?? "",
+            parentDeliveryId: create?.parentDeliveryId ?? null,
+            createdAt: now,
+            updatedAt: now,
+            nodes: [],
+          }
+        : requireDelivery(book, input.deliveryId);
       const currentGoal = current.nodes.find((node) => node.role === "goal");
-      const reset = input.resetMap === true;
-      if (reset && currentGoal && currentGoal.status !== "done") {
-        throw new Error("当前目标尚未验收通过，不能直接 resetMap 清空。请先在当前目标下补充路径，或等待用户验收通过后再开新图。若用户明确要求清空，可用 task_map_remove_nodes 移除旧节点。");
-      }
-      const nextNodes = reset ? [] : [...current.nodes];
+      if (currentGoal?.status === "done") throw new Error("该交付已经验收，不能修改。请创建新的交付。");
+      const nextNodes = [...current.nodes];
       const indexById = new Map(nextNodes.map((n, idx) => [n.id, idx]));
 
-      if (new Set(input.nodes.map((node) => node.id)).size !== input.nodes.length) {
+      if (new Set(patches.map((node) => node.id)).size !== patches.length) {
         throw new Error("同一次更新不能重复指定同一个节点 ID。");
       }
-      const incomingGoals = input.nodes.filter((n) => n.role === "goal");
+      const incomingGoals = patches.filter((n) => n.role === "goal");
       if (incomingGoals.length > 1) {
         throw new Error(
           "同一时刻只能有一个当前最终目标节点（role: 'goal'），请只指定一个目标节点。",
         );
       }
       const nextGoalId = incomingGoals[0]?.id ?? null;
-      const accepted = !reset && currentGoal?.status === "done" ? currentGoal : null;
-      if (accepted && (!nextGoalId || indexById.has(nextGoalId))) {
-        throw new Error("当前目标已验收封板。延续迭代请新建 role: 'goal' 节点，无关联的新需求请使用 resetMap: true。");
-      }
-      if (!reset && currentGoal && currentGoal.status !== "done" && (
+      if (currentGoal && (
         (nextGoalId && nextGoalId !== currentGoal.id) ||
-        input.nodes.some((patch) => patch.id === currentGoal.id && patch.role === "path")
+        patches.some((patch) => patch.id === currentGoal.id && patch.role === "path")
       )) {
-        throw new Error("当前目标尚未验收通过，不能替换或降级。请把新增路径挂到当前目标的 dependsOn 下。");
+        throw new Error("同一交付不能替换或降级目标。新需求请创建新的交付。");
       }
-      const acceptedIds = reset ? new Set<string>() : acceptedHistoryIds(current.nodes);
+      const acceptedIds = acceptedHistoryIds(current.nodes);
       const addedPaths = new Set<string>();
 
-      for (const patch of input.nodes) {
+      for (const patch of patches) {
         assertNotInAcceptedHistory(acceptedIds, patch.id);
         const existingIdx = indexById.get(patch.id);
         const existing = existingIdx !== undefined ? nextNodes[existingIdx] : undefined;
@@ -403,11 +478,19 @@ export class TaskPlanStore {
               : (existing?.workerAgentId ?? null),
           verificationSummary: existing?.verificationSummary ?? null,
           report: existing?.report ?? null,
+          reviewId: existing?.reviewId ?? null,
+          ...(existing?.reviewAgentId && { reviewAgentId: existing.reviewAgentId }),
+          ...(existing?.rejectionImagePaths && { rejectionImagePaths: existing.rejectionImagePaths }),
           failureReason: existing?.failureReason ?? null,
           notes: patch.notes !== undefined ? patch.notes : (existing?.notes ?? null),
           createdAt: existing?.createdAt ?? now,
           updatedAt: now,
         };
+
+        // A patch without a role can still edit an existing goal.
+        if (resolvedRole === "goal" && (!nextNode.goal.trim() || !nextNode.acceptanceCriteria.length)) {
+          throw new Error("目标必须提供非空 goal 意图说明和至少一条验收标准（acceptanceCriteria）。");
+        }
 
         if (existing?.role === "goal" && existing.status === "pending_review" && (
           nextNode.title !== existing.title ||
@@ -418,6 +501,7 @@ export class TaskPlanStore {
         )) {
           // A review must cover the current goal and acceptance criteria.
           nextNode.status = "planned";
+          nextNode.reviewId = null;
           nextNode.report = null;
           nextNode.verificationSummary = null;
           nextNode.failureReason = null;
@@ -432,14 +516,10 @@ export class TaskPlanStore {
         }
       }
 
-      if (accepted) {
-        nextNodes[indexById.get(accepted.id)!] = { ...accepted, role: "path", acceptedAsGoal: true };
-      }
       const goalIdx = nextNodes.findIndex((node) => node.role === "goal");
       if (goalIdx >= 0) {
         const goal = nextNodes[goalIdx]!;
         const deps = new Set(goal.dependsOn);
-        if (accepted) deps.add(accepted.id);
         const alreadyAttached = collectPrerequisiteIds(nextNodes, [...deps]);
         const unattachedPaths = new Set([...addedPaths].filter((id) => !alreadyAttached.has(id)));
         const intermediatePaths = new Set(nextNodes
@@ -469,32 +549,27 @@ export class TaskPlanStore {
         throw new Error(`检测到循环依赖，已拒绝更新：${cycle}`);
       }
 
-      return this.persist({
+      return this.saveDelivery(book, {
         ...current,
-        title: input.title ?? (reset ? "" : current.title),
-        summary: input.summary ?? (reset ? "" : current.summary),
-        revision: current.revision + 1,
+        title: input.title ?? current.title,
+        summary: input.summary ?? current.summary,
         updatedAt: now,
         nodes: nextNodes,
       });
     });
   }
 
-  async removeNodes(taskRootWorkspaceId: string, nodeIds: readonly string[]): Promise<TaskPlan> {
+  async removeNodes(taskRootWorkspaceId: string, nodeIds: readonly string[], deliveryId?: string): Promise<TaskPlan> {
     return this.enqueue(taskRootWorkspaceId, async () => {
-      const current = await this.getPlan(taskRootWorkspaceId);
+      const book = await this.getPlan(taskRootWorkspaceId);
+      const current = requireDelivery(book, deliveryId);
       const removeSet = new Set(nodeIds);
       const currentGoal = current.nodes.find((node) => node.role === "goal");
-      // An explicit removal of all nodes is the escape hatch for an unaccepted map.
-      const clearingUnacceptedMap = currentGoal?.status !== "done" &&
-        current.nodes.every((node) => removeSet.has(node.id));
-      if (!clearingUnacceptedMap) {
-        if (currentGoal && currentGoal.status !== "done" && removeSet.has(currentGoal.id)) {
-          throw new Error("当前目标尚未验收通过，不能单独移除。若用户明确要求清空，请传入全部旧节点 ID。");
-        }
-        const acceptedIds = acceptedHistoryIds(current.nodes);
-        for (const id of removeSet) assertNotInAcceptedHistory(acceptedIds, id);
+      if (currentGoal && removeSet.has(currentGoal.id)) {
+        throw new Error("不能移除交付目标。新需求请创建新的交付。");
       }
+      const acceptedIds = acceptedHistoryIds(current.nodes);
+      for (const id of removeSet) assertNotInAcceptedHistory(acceptedIds, id);
       const now = new Date().toISOString();
       const nextNodes = current.nodes
         .filter((n) => !removeSet.has(n.id))
@@ -505,9 +580,8 @@ export class TaskPlanStore {
             : { ...n, dependsOn: filteredDeps, updatedAt: now };
         });
 
-      return this.persist({
+      return this.saveDelivery(book, {
         ...current,
-        revision: current.revision + 1,
         updatedAt: now,
         nodes: nextNodes,
       });
@@ -517,6 +591,7 @@ export class TaskPlanStore {
   async startNode(
     taskRootWorkspaceId: string,
     input: {
+      deliveryId?: string;
       nodeId: string;
       workspaceId?: string | null;
       branch?: string | null;
@@ -525,7 +600,8 @@ export class TaskPlanStore {
     },
   ): Promise<{ plan: TaskPlan; node: PlanNode; unmetDependencies: readonly string[] }> {
     return this.enqueue(taskRootWorkspaceId, async () => {
-      const current = await this.getPlan(taskRootWorkspaceId);
+      const book = await this.getPlan(taskRootWorkspaceId);
+      const current = requireDelivery(book, input.deliveryId);
       const idx = current.nodes.findIndex((n) => n.id === input.nodeId);
       if (idx === -1) {
         throw new Error(`未找到节点 "${input.nodeId}"。`);
@@ -533,6 +609,7 @@ export class TaskPlanStore {
 
       const target = current.nodes[idx];
       assertNotInAcceptedHistory(acceptedHistoryIds(current.nodes), target.id);
+      if (target.role !== "path") throw new Error("仅路径节点可以启动执行，目标请用 task_map_submit_review 提交评审。");
       const byId = new Map(current.nodes.map((n) => [n.id, n]));
       const unmetDependencies = target.dependsOn.filter((depId) => byId.get(depId)?.status !== "done");
       if (unmetDependencies.length > 0 && !input.force) {
@@ -559,13 +636,12 @@ export class TaskPlanStore {
         nextNodes = cascadeDownstreamReverify(nextNodes, updatedNode.id);
       }
 
-      const plan = await this.persist({
+      const plan = await this.saveDelivery(book, {
         ...current,
-        revision: current.revision + 1,
         updatedAt: now,
         nodes: nextNodes,
       });
-      return { plan, node: updatedNode, unmetDependencies };
+      return { plan, node: requireDelivery(plan, current.id).nodes[idx]!, unmetDependencies };
     });
   }
 
@@ -574,34 +650,26 @@ export class TaskPlanStore {
     input: VerifyNodeInput,
   ): Promise<VerifyNodeOutcome> {
     return this.enqueue(taskRootWorkspaceId, async () => {
-      const current = await this.getPlan(taskRootWorkspaceId);
+      const book = await this.getPlan(taskRootWorkspaceId);
+      const current = requireDelivery(book, input.deliveryId);
       const idx = current.nodes.findIndex((n) => n.id === input.nodeId);
       if (idx === -1) {
         throw new Error(`未找到节点 "${input.nodeId}"。`);
       }
 
       const target = current.nodes[idx];
+      if (target.role !== "path") {
+        throw new Error("task_map_verify_node 仅用于路径节点，目标请使用 task_map_submit_review 提交评审。");
+      }
       assertNotInAcceptedHistory(acceptedHistoryIds(current.nodes), target.id);
       const now = new Date().toISOString();
       const byId = new Map((input.criteriaResults ?? []).map((r) => [r.id, r]));
       const verifier = input.verifiedBy ?? "agent";
 
-      const isGoalNode = target.role === "goal";
       const nextCriteria = target.acceptanceCriteria.map((criterion) => {
         const res = byId.get(criterion.id);
         if (!res) return criterion;
         const cleanEvidence = res.evidence?.trim() || null;
-
-        // Hard gate: on the Goal node, Agents cannot self-approve manual acceptance items.
-        // We preserve any evidence/preview notes the Agent provides for human review,
-        // while keeping passed=false until the human approves.
-        if (isGoalNode && verifier === "agent" && criterion.kind === "manual" && res.passed) {
-          return {
-            ...criterion,
-            passed: false,
-            evidence: cleanEvidence ?? criterion.evidence,
-          };
-        }
 
         return {
           ...criterion,
@@ -619,7 +687,7 @@ export class TaskPlanStore {
       let nextReport: AcceptanceReport | null = target.report ?? null;
       if (input.report) {
         const validatedScreenshots = input.report.screenshots
-          ? await validateReportScreenshots(input.report.screenshots)
+          ? await Promise.all(input.report.screenshots.map(validateReportScreenshot))
           : (target.report?.screenshots ?? []);
         nextReport = {
           summary: reportSummary || summary || target.report?.summary || "",
@@ -627,86 +695,14 @@ export class TaskPlanStore {
         };
       }
 
-      let nextStatus: PlanNodeStatus = target.status;
-      let transitionedToDone = false;
-      let awaitingUserReview = false;
+      const missingCriteria = nextCriteria.filter((c) => !c.passed || !c.evidence?.trim());
+      let nextStatus: PlanNodeStatus = "in_progress";
       let failureReason = input.failureReason?.trim() || null;
-      let missingCriteria: AcceptanceCriterion[] = [];
-
-      if (isGoalNode && verifier === "agent") {
-        // Goal node submitted by Agent: check all AUTO criteria.
-        // Never allow Agent to directly mark Goal as "done"; once auto checks pass
-        // AND an acceptance report explanation is provided, transition to "pending_review".
-        const autoCriteria = nextCriteria.filter((c) => c.kind !== "manual");
-        missingCriteria = autoCriteria.filter(
-          (c) => !c.passed || !c.evidence || c.evidence.trim().length === 0,
-        );
-        const hasReportSummary = Boolean(nextReport?.summary.trim() || summary?.trim());
-
-        if (hasFailed || failureReason) {
-          nextStatus = "failed";
-          failureReason =
-            failureReason ||
-            `验收未通过：${nextCriteria
-              .filter((c) => !c.passed)
-              .map((c) => c.text)
-              .join("；")}`;
-        } else if (missingCriteria.length === 0 && hasReportSummary) {
-          nextStatus = "pending_review";
-          awaitingUserReview = true;
-          failureReason = null;
-          if (!nextReport) {
-            nextReport = {
-              summary: summary!.trim(),
-              screenshots: [],
-            };
-          }
-        } else {
-          nextStatus = "in_progress";
-        }
-      } else {
-        missingCriteria = nextCriteria.filter(
-          (c) => !c.passed || !c.evidence || c.evidence.trim().length === 0,
-        );
-
-        if (hasFailed || failureReason) {
-          nextStatus = "failed";
-          failureReason =
-            failureReason ||
-            `验收未通过：${nextCriteria
-              .filter((c) => !c.passed)
-              .map((c) => c.text)
-              .join("；")}`;
-        } else if (nextCriteria.length === 0) {
-          if (summary && summary.length > 0) {
-            nextStatus = "done";
-            transitionedToDone = true;
-            failureReason = null;
-          } else {
-            nextStatus = isGoalNode ? "pending_review" : "in_progress";
-            awaitingUserReview = isGoalNode;
-          }
-        } else if (missingCriteria.length === 0) {
-          nextStatus = "done";
-          transitionedToDone = true;
-          failureReason = null;
-        } else if (isGoalNode && verifier === "user") {
-          // User unchecked a criterion on Goal: stay in pending_review if auto checks are still green
-          const autoAllGood = nextCriteria
-            .filter((c) => c.kind !== "manual")
-            .every((c) => c.passed && c.evidence && c.evidence.trim().length > 0);
-          nextStatus = autoAllGood ? "pending_review" : "in_progress";
-          awaitingUserReview = autoAllGood;
-        } else {
-          nextStatus = "in_progress";
-        }
-      }
-
-      // Goal completion is reserved for the explicit user review action.
-      if (isGoalNode && nextStatus === "done") {
-        nextStatus = "pending_review";
-        transitionedToDone = false;
-        awaitingUserReview = true;
+      if (hasFailed || failureReason) {
+        nextStatus = "failed";
+        failureReason ||= `验收未通过：${nextCriteria.filter((c) => !c.passed).map((c) => c.text).join("；")}`;
+      } else if (nextCriteria.length ? !missingCriteria.length : summary?.trim()) {
+        nextStatus = "done";
       }
 
       const updatedNode: PlanNode = {
@@ -724,35 +720,116 @@ export class TaskPlanStore {
         nextNodes = cascadeDownstreamReverify(nextNodes, updatedNode.id);
       }
 
-      const plan = await this.persist({
+      const plan = await this.saveDelivery(book, {
         ...current,
-        revision: current.revision + 1,
         updatedAt: now,
         nodes: nextNodes,
       });
 
-      const node = plan.nodes[idx]!;
+      const node = requireDelivery(plan, current.id).nodes[idx]!;
       return {
         plan,
         node,
-        transitionedToDone,
-        awaitingUserReview: awaitingUserReview && node.status === "pending_review",
+        transitionedToDone: node.status === "done" && target.status !== "done",
         missingCriteria,
       };
+    });
+  }
+
+  async submitReview(
+    taskRootWorkspaceId: string,
+    input: SubmitReviewInput,
+    reviewAgentId?: string,
+  ): Promise<{ plan: TaskPlan; gaps: ReviewGap[] }> {
+    return this.enqueue(taskRootWorkspaceId, async () => {
+      const book = await this.getPlan(taskRootWorkspaceId);
+      const current = requireDelivery(book, input.deliveryId);
+      const target = current.nodes.find((n) => n.id === input.nodeId);
+      if (target?.role !== "goal") {
+        throw new Error("task_map_submit_review 只能提交当前目标（goal）。");
+      }
+      assertNotInAcceptedHistory(acceptedHistoryIds(current.nodes), target.id);
+
+      const gaps: ReviewGap[] = [];
+      if (!target.goal.trim() || !target.acceptanceCriteria.length) {
+        gaps.push({ code: "goal", message: "请补全目标意图（goal）和至少一条验收标准。" });
+      }
+      for (const node of current.nodes) {
+        if (node.role === "path" && node.status !== "done") {
+          gaps.push({ code: "unfinished_path", nodeId: node.id, message: `尚未完成的路径：${node.title}（${node.status}）` });
+        }
+      }
+
+      // Each submission must stand on its own; never reuse evidence from an earlier review.
+      const byId = new Map<string, SubmitReviewInput["criteriaResults"][number]>();
+      const expectedIds = new Set(target.acceptanceCriteria.map((c) => c.id));
+      for (const result of input.criteriaResults ?? []) {
+        if (!expectedIds.has(result.id) || byId.has(result.id)) {
+          gaps.push({ code: "invalid_result", criterionId: result.id, message: `未知或重复的验收项：${result.id}` });
+        }
+        byId.set(result.id, result);
+      }
+      const now = new Date().toISOString();
+      const criteria = target.acceptanceCriteria.map((criterion): AcceptanceCriterion => {
+        const result = byId.get(criterion.id);
+        const evidence = result?.evidence?.trim() || null;
+        const auto = criterion.kind === "auto";
+        const passed = auto && result?.passed === true;
+        if (auto && (!passed || !evidence)) {
+          gaps.push({ code: "auto", criterionId: criterion.id, message: `自动验收项未通过或缺少证据（evidence）：${criterion.text}` });
+        } else if (!auto && !evidence) {
+          gaps.push({ code: "manual", criterionId: criterion.id, message: `人工验收项缺少评审证据（evidence）：${criterion.text}` });
+        }
+        return { ...criterion, passed, evidence, verifiedBy: passed ? "agent" : null, verifiedAt: passed ? now : null };
+      });
+
+      const summary = input.report?.summary?.trim() ?? "";
+      if (!summary) gaps.push({ code: "summary", message: "验收报告摘要（report.summary）不能为空。" });
+      const screenshots: AcceptanceReport["screenshots"] = [];
+      for (const shot of input.report?.screenshots ?? []) {
+        try {
+          screenshots.push(await validateReportScreenshot(shot));
+        } catch (error) {
+          gaps.push({ code: "screenshot", message: error instanceof Error ? error.message : String(error) });
+        }
+      }
+      if (gaps.length) return { plan: book, gaps };
+
+      const submitted: PlanNode = {
+        ...target,
+        status: "pending_review",
+        reviewId: randomUUID(),
+        reviewAgentId: reviewAgentId ?? null,
+        rejectionImagePaths: [],
+        acceptanceCriteria: criteria,
+        verificationSummary: summary,
+        report: { summary, screenshots },
+        failureReason: null,
+        updatedAt: now,
+      };
+      const plan = await this.saveDelivery(book, {
+        ...current,
+        updatedAt: now,
+        nodes: current.nodes.map((node) => node === target ? submitted : node),
+      });
+      return { plan, gaps };
     });
   }
 
   async toggleCriterion(
     taskRootWorkspaceId: string,
     input: {
+      deliveryId?: string;
       nodeId: string;
       criterionId: string;
+      reviewId?: string;
       passed: boolean;
       evidence?: string | null;
     },
   ): Promise<TaskPlan> {
     return this.enqueue(taskRootWorkspaceId, async () => {
-      const current = await this.getPlan(taskRootWorkspaceId);
+      const book = await this.getPlan(taskRootWorkspaceId);
+      const current = requireDelivery(book, input.deliveryId);
       const idx = current.nodes.findIndex((n) => n.id === input.nodeId);
       if (idx === -1) {
         throw new Error(`未找到节点 "${input.nodeId}"。`);
@@ -760,6 +837,14 @@ export class TaskPlanStore {
 
       const target = current.nodes[idx];
       assertNotInAcceptedHistory(acceptedHistoryIds(current.nodes), target.id);
+      const criterion = target.acceptanceCriteria.find((c) => c.id === input.criterionId);
+      if (!criterion) throw new Error(`未找到验收标准 "${input.criterionId}"。`);
+      if (target.role === "goal" && criterion.kind === "auto") {
+        throw new Error("目标的自动验收项必须由 task_map_submit_review 提交验证结果及证据。");
+      }
+      if (input.reviewId || (target.role === "goal" && target.status === "pending_review")) {
+        assertCurrentReview(target, input.reviewId);
+      }
       const now = new Date().toISOString();
       const nextCriteria = target.acceptanceCriteria.map((c) => {
         if (c.id !== input.criterionId) return c;
@@ -767,7 +852,7 @@ export class TaskPlanStore {
           return {
             ...c,
             passed: true,
-            evidence: input.evidence?.trim() || c.evidence || "用户验收确认通过",
+            evidence: target.role === "goal" ? c.evidence : input.evidence?.trim() || c.evidence || "用户验收确认通过",
             verifiedBy: "user" as const,
             verifiedAt: now,
           };
@@ -783,17 +868,11 @@ export class TaskPlanStore {
       const allPassed =
         nextCriteria.length > 0 &&
         nextCriteria.every((c) => c.passed && c.evidence && c.evidence.trim().length > 0);
-      const autoAllPassed = nextCriteria
-        .filter((c) => c.kind !== "manual")
-        .every((c) => c.passed && c.evidence && c.evidence.trim().length > 0);
 
       let nextStatus: PlanNodeStatus = target.status;
-      if (target.role === "goal" && autoAllPassed) {
-        if (target.status === "pending_review" || allPassed) nextStatus = "pending_review";
-      } else if (allPassed) {
-        nextStatus = "done";
-      } else if (target.status === "done" || target.status === "pending_review") {
-        nextStatus = "in_progress";
+      if (target.role === "path") {
+        if (allPassed) nextStatus = "done";
+        else if (target.status === "done" || target.status === "pending_review") nextStatus = "in_progress";
       }
 
       const updatedNode: PlanNode = {
@@ -809,9 +888,8 @@ export class TaskPlanStore {
         nextNodes = cascadeDownstreamReverify(nextNodes, updatedNode.id);
       }
 
-      return this.persist({
+      return this.saveDelivery(book, {
         ...current,
-        revision: current.revision + 1,
         updatedAt: now,
         nodes: nextNodes,
       });
@@ -821,13 +899,17 @@ export class TaskPlanStore {
   async reviewGoal(
     taskRootWorkspaceId: string,
     input: {
+      deliveryId?: string;
       nodeId: string;
+      reviewId: string;
       approved: boolean;
       comment?: string | null;
+      images?: ReviewImage[];
     },
   ): Promise<TaskPlan> {
     return this.enqueue(taskRootWorkspaceId, async () => {
-      const current = await this.getPlan(taskRootWorkspaceId);
+      const book = await this.getPlan(taskRootWorkspaceId);
+      const current = requireDelivery(book, input.deliveryId);
       const idx = current.nodes.findIndex((n) => n.id === input.nodeId);
       if (idx === -1) {
         throw new Error(`未找到节点 "${input.nodeId}"。`);
@@ -837,58 +919,63 @@ export class TaskPlanStore {
       if (target.role !== "goal" || target.status !== "pending_review") {
         throw new Error("只能验收当前待验收目标（pending_review）；已验收目标不能退回。");
       }
+      assertCurrentReview(target, input.reviewId);
       const now = new Date().toISOString();
       const cleanComment = input.comment?.trim() || null;
 
-      let updatedNode: PlanNode;
+      const save = (updatedNode: PlanNode) => this.saveDelivery(book, {
+        ...current,
+        updatedAt: now,
+        nodes: current.nodes.map((n, i) => (i === idx ? updatedNode : n)),
+      });
       if (input.approved) {
+        if (input.images?.length) throw new Error("验收通过时不能附带打回图片。");
+        const invalidAuto = target.acceptanceCriteria.filter((c) => c.kind === "auto" && (!c.passed || !c.evidence?.trim()));
+        if (invalidAuto.length) {
+          throw new Error(`自动验收项未通过或缺少证据（evidence）：${invalidAuto.map((c) => c.text).join("；")}`);
+        }
         const nextCriteria = target.acceptanceCriteria.map((c) =>
-          c.passed
+          c.kind !== "manual"
             ? c
             : {
                 ...c,
                 passed: true,
-                evidence: c.evidence?.trim() || cleanComment || "用户最终验收通过",
                 verifiedBy: "user" as const,
                 verifiedAt: now,
               },
         );
-        updatedNode = {
+        return save({
           ...target,
           status: "done",
           acceptanceCriteria: nextCriteria,
           verificationSummary: cleanComment || target.verificationSummary || "用户最终验收通过",
           failureReason: null,
           updatedAt: now,
-        };
-      } else {
-        updatedNode = {
-          ...target,
-          status: "failed",
-          failureReason: cleanComment || "用户打回修改",
-          updatedAt: now,
-        };
+        });
       }
 
-      return this.persist({
-        ...current,
-        revision: current.revision + 1,
+      return withReviewAttachments(this.attachmentDir, input.images ?? [], (paths) => save({
+        ...target,
+        status: "failed",
+        rejectionImagePaths: paths,
+        failureReason: [cleanComment || "用户打回修改", ...paths].join("\n"),
         updatedAt: now,
-        nodes: current.nodes.map((n, i) => (i === idx ? updatedNode : n)),
-      });
+      }));
     });
   }
 
   async updateNodeStatus(
     taskRootWorkspaceId: string,
     input: {
+      deliveryId?: string;
       nodeId: string;
       status: PlanNodeStatus;
       reason?: string | null;
     },
   ): Promise<TaskPlan> {
     return this.enqueue(taskRootWorkspaceId, async () => {
-      const current = await this.getPlan(taskRootWorkspaceId);
+      const book = await this.getPlan(taskRootWorkspaceId);
+      const current = requireDelivery(book, input.deliveryId);
       const idx = current.nodes.findIndex((n) => n.id === input.nodeId);
       if (idx === -1) {
         throw new Error(`未找到节点 "${input.nodeId}"。`);
@@ -896,6 +983,9 @@ export class TaskPlanStore {
 
       const target = current.nodes[idx];
       assertNotInAcceptedHistory(acceptedHistoryIds(current.nodes), target.id);
+      if (target.role === "goal" && input.status === "pending_review") {
+        throw new Error("目标只能通过 task_map_submit_review 进入 pending_review。");
+      }
       if (target.role === "goal" && input.status === "done") {
         throw new Error("目标必须由用户点击「✓ 验收通过」后才能标为 done。");
       }
@@ -915,9 +1005,8 @@ export class TaskPlanStore {
         nextNodes = cascadeDownstreamReverify(nextNodes, updatedNode.id);
       }
 
-      return this.persist({
+      return this.saveDelivery(book, {
         ...current,
-        revision: current.revision + 1,
         updatedAt: now,
         nodes: nextNodes,
       });

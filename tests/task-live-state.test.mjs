@@ -52,6 +52,7 @@ for (const status of ["running", "initializing"]) {
 test("stale root running status leaves review, failure and attention visible", () => {
   const base = { rawStatus: "running", isRunning: false };
 
+  assert.equal(resolveTaskLiveState({ ...base, summary: { goalStatus: "done", pendingReview: 1 } }), "pending_review");
   assert.equal(resolveTaskLiveState({ ...base, summary: { goalStatus: "pending_review" } }), "pending_review");
   assert.equal(resolveTaskLiveState({ ...base, leader: { status: "error" } }), "failed");
   assert.equal(resolveTaskLiveState({ ...base, summary: { failed: 1 } }), "failed");

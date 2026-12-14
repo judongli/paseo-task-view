@@ -123,7 +123,7 @@ function styleTaskLiveState(liveState: LeaderRosterLiveState, theme: PluginTheme
 function quickPriority(ws: PluginWorkspaceSnapshot, planSummary?: TaskPlanSummary): number {
   if (ws.indicator === "needs_input") return 0;
   if (ws.indicator === "running") return 4;
-  if (planSummary?.goalStatus === "pending_review") return 1;
+  if (planSummary?.goalStatus === "pending_review" || (planSummary?.pendingReview ?? 0) > 0) return 1;
   if (ws.indicator === "failed" || (planSummary?.failed ?? 0) > 0) return 2;
   if (ws.indicator === "attention") return 3;
   return 5;
@@ -135,7 +135,7 @@ function isWorkspacePending(ws: PluginWorkspaceSnapshot, planSummary?: TaskPlanS
   return (
     ws.indicator === "failed" ||
     ws.indicator === "attention" ||
-    planSummary?.goalStatus === "pending_review" ||
+    planSummary?.goalStatus === "pending_review" || (planSummary?.pendingReview ?? 0) > 0 ||
     (planSummary?.failed ?? 0) > 0
   );
 }
@@ -781,7 +781,7 @@ export function TaskSidebarView({
     const currentIdx = pendingRefs.findIndex((r) => r.id === activeWorkspaceId);
     const nextRef = pendingRefs[(currentIdx + 1) % pendingRefs.length];
     const summary = summaryByRoot.get(nextRef.id);
-    if (summary?.goalStatus === "pending_review") {
+    if (summary?.goalStatus === "pending_review" || (summary?.pendingReview ?? 0) > 0) {
       handleOpenProgressMap(nextRef.id, nextRef);
     } else {
       handleOpenWorkspace(nextRef);
