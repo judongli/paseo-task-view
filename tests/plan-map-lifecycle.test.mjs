@@ -392,6 +392,9 @@ test("the four-sentence Leader prompt covers alignment, delegation, delivery and
   assert.match(protocol, /task_map_create_delivery/);
   assert.match(protocol, /parentDeliveryId/);
   assert.match(protocol, /证据.*task_map_submit_review/);
+  assert.match(prompt, /盯到闭环.*Worker 回报.*未闭环事项.*已获授权且不受阻的先推进/);
+  assert.match(prompt, /还差什么.*下一步.*用户做什么.*只追问剩下的未决项.*别把建议或沉默当成同意.*暂缓.*别再催/);
+  assert.match(prompt, /每次回复末尾都写「待你处理」.*连续漏答.*什么事、已做到哪、已知依据.*请你做什么.*重列选项、利弊和建议.*重附成果预览.*验证证据.*验收要点.*卡点和步骤.*宁可重复.*别把推测当事实.*别添新门槛/);
   assert.match(prompt, /leader_message_secretary/);
   assert.doesNotMatch(prompt, /请提醒用户|dependsOn|pending_review|resetMap|acceptedByUser|acceptedAsGoal/);
   assert.match(prompt, /list_profiles/);
