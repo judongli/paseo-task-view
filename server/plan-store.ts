@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { mkdir, readdir, readFile, rename, stat, unlink, writeFile } from "node:fs/promises";
+import { mkdir, open, readdir, readFile, rename, stat, unlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
@@ -18,8 +18,10 @@ import {
   type AcceptanceReport,
   type PlanNode,
   type PlanNodeStatus,
+  type ReportScreenshot,
   type ReviewGap,
   type ReviewImage,
+  type ScreenshotFocus,
   type SubmitReviewInput,
   summarizePlanProgress,
   type TaskPlan,
@@ -79,17 +81,196 @@ function assertCurrentReview(target: PlanNode, reviewId?: string) {
   }
 }
 
+const MIN_FOCUS_SIZE = 0.005;
+const WIDE_FOCUS_WIDTH = 0.6;
+const WIDE_FOCUS_PX_THRESHOLD = 600;
+const IMAGE_HEADER_READ_BYTES = 65536;
+
+function parseImageWidth(buf: Buffer): number | null {
+  // PNG: 8-byte signature + IHDR chunk (width at offset 16, UInt32BE)
+  if (
+    buf.length >= 24 &&
+    buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47 &&
+    buf[4] === 0x0d && buf[5] === 0x0a && buf[6] === 0x1a && buf[7] === 0x0a &&
+    buf.toString("ascii", 12, 16) === "IHDR"
+  ) {
+    const w = buf.readUInt32BE(16);
+    return w > 0 ? w : null;
+  }
+
+  // GIF: "GIF87a" or "GIF89a" (width at offset 6, UInt16LE)
+  if (
+    buf.length >= 10 &&
+    (buf.toString("ascii", 0, 6) === "GIF87a" || buf.toString("ascii", 0, 6) === "GIF89a")
+  ) {
+    const w = buf.readUInt16LE(6);
+    return w > 0 ? w : null;
+  }
+
+  // WebP: "RIFF" + size + "WEBP" + VP8/VP8L/VP8X chunk
+  if (
+    buf.length >= 30 &&
+    buf.toString("ascii", 0, 4) === "RIFF" &&
+    buf.toString("ascii", 8, 12) === "WEBP"
+  ) {
+    const chunk = buf.toString("ascii", 12, 16);
+    if (chunk === "VP8 " && buf[23] === 0x9d && buf[24] === 0x01 && buf[25] === 0x2a) {
+      const w = buf.readUInt16LE(26) & 0x3fff;
+      return w > 0 ? w : null;
+    }
+    if (chunk === "VP8L" && buf[20] === 0x2f) {
+      const w = (buf.readUInt32LE(21) & 0x3fff) + 1;
+      return w > 0 ? w : null;
+    }
+    if (chunk === "VP8X") {
+      const w = (buf[24]! | (buf[25]! << 8) | (buf[26]! << 16)) + 1;
+      return w > 0 ? w : null;
+    }
+  }
+
+  // JPEG: SOI (FF D8) followed by marker segments until SOF0..SOF15 (excluding DHT/DAC/JPG)
+  if (buf.length >= 4 && buf[0] === 0xff && buf[1] === 0xd8) {
+    let offset = 2;
+    while (offset < buf.length - 1) {
+      if (buf[offset] !== 0xff) return null;
+      while (offset < buf.length && buf[offset] === 0xff) offset++;
+      if (offset >= buf.length) return null;
+      const marker = buf[offset++]!;
+      if (marker === 0xd9 || marker === 0xda) return null; // EOI / SOS
+      if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd8)) continue;
+      if (offset + 2 > buf.length) return null;
+      const segLen = buf.readUInt16BE(offset);
+      if (segLen < 2) return null;
+      const isSof =
+        (marker >= 0xc0 && marker <= 0xc3) ||
+        (marker >= 0xc5 && marker <= 0xc7) ||
+        (marker >= 0xc9 && marker <= 0xcb) ||
+        (marker >= 0xcd && marker <= 0xcf);
+      if (isSof) {
+        if (offset + 7 > buf.length) return null;
+        const w = buf.readUInt16BE(offset + 5);
+        return w > 0 ? w : null;
+      }
+      offset += segLen;
+    }
+  }
+
+  return null;
+}
+
+async function readImageWidth(filePath: string): Promise<number | null> {
+  let handle: Awaited<ReturnType<typeof open>> | null = null;
+  try {
+    handle = await open(filePath, "r");
+    const buf = Buffer.alloc(IMAGE_HEADER_READ_BYTES);
+    const { bytesRead } = await handle.read(buf, 0, IMAGE_HEADER_READ_BYTES, 0);
+    return parseImageWidth(buf.subarray(0, bytesRead));
+  } catch {
+    return null;
+  } finally {
+    await handle?.close().catch(() => {});
+  }
+}
+
+interface ScreenshotInput {
+  path: string;
+  caption?: string | null;
+  criterionIds?: readonly string[];
+  focus?: ScreenshotFocus | null;
+}
+
+function normalizeStringList(items?: readonly string[]): string[] {
+  if (!items?.length) return [];
+  return items.map((item) => item.trim()).filter((item) => item.length > 0);
+}
+
+function normalizeScreenshotCriterionIds(
+  rawIds: readonly string[] | undefined,
+  validCriterionIds: ReadonlySet<string>,
+  label: string,
+  warnings: string[],
+): string[] {
+  if (!rawIds?.length) return [];
+  const kept: string[] = [];
+  const seen = new Set<string>();
+  const unknown: string[] = [];
+  for (const raw of rawIds) {
+    const id = raw.trim();
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    if (validCriterionIds.has(id)) {
+      kept.push(id);
+    } else {
+      unknown.push(id);
+    }
+  }
+  if (unknown.length > 0) {
+    warnings.push(
+      `截图「${label}」包含不存在于该节点验收标准的 criterionIds：${unknown.join(", ")}，已丢弃。`,
+    );
+  }
+  return kept;
+}
+
+function normalizeScreenshotFocus(
+  focus: ScreenshotFocus | null | undefined,
+  label: string,
+  warnings: string[],
+  imgPxW: number | null = null,
+): ScreenshotFocus | null {
+  if (focus == null) return null;
+  const { x: rawX, y: rawY, w: rawW, h: rawH } = focus;
+  if (
+    !Number.isFinite(rawX) ||
+    !Number.isFinite(rawY) ||
+    !Number.isFinite(rawW) ||
+    !Number.isFinite(rawH)
+  ) {
+    warnings.push(`截图「${label}」的 focus 包含非有限数值，已忽略并置为 null。`);
+    return null;
+  }
+  const clamp01 = (v: number) => Math.min(1, Math.max(0, v));
+  const x = clamp01(rawX);
+  const y = clamp01(rawY);
+  let w = clamp01(rawW);
+  let h = clamp01(rawH);
+  if (x + w > 1) w = Math.max(0, 1 - x);
+  if (y + h > 1) h = Math.max(0, 1 - y);
+  if (w <= MIN_FOCUS_SIZE || h <= MIN_FOCUS_SIZE) {
+    warnings.push(`截图「${label}」的 focus 宽高过小（≤ ${MIN_FOCUS_SIZE}）或无效，已忽略并置为 null。`);
+    return null;
+  }
+  if (x !== rawX || y !== rawY || w !== rawW || h !== rawH) {
+    warnings.push(
+      `截图「${label}」的 focus 超出 [0,1] 范围，已归一化为 { x: ${x}, y: ${y}, w: ${w}, h: ${h} }。`,
+    );
+  }
+  if (w > WIDE_FOCUS_WIDTH && (imgPxW == null || w * imgPxW > WIDE_FOCUS_PX_THRESHOLD)) {
+    warnings.push(
+      `截图「${label}」的 focus 宽度占 ${Math.round(w * 100)}%，前端显示可能过小，建议框更小的元素或改用 element 截图。`,
+    );
+  }
+  return { x, y, w, h };
+}
+
 async function validateReportScreenshot(
-  item: { path: string; caption?: string | null },
-): Promise<{ path: string; caption: string }> {
+  item: ScreenshotInput,
+  validCriterionIds: ReadonlySet<string>,
+  warnings: string[],
+): Promise<ReportScreenshot> {
   const absPath = path.resolve(item.path.trim());
   if (!ALLOWED_IMAGE_EXTS.has(path.extname(absPath).toLowerCase())) {
-    throw new Error(`验收报告截图仅支持 png/jpg/webp/gif 格式：${absPath}`);
+    throw new Error(`截图仅支持 png/jpg/webp/gif 格式：${absPath}`);
   }
   const info = await stat(absPath).catch(() => null);
-  if (!info) throw new Error(`验收报告中的截图文件不存在：${absPath}`);
-  if (!info.isFile()) throw new Error(`验收报告截图不是有效文件：${absPath}`);
-  return { path: absPath, caption: item.caption?.trim() ?? "" };
+  if (!info) throw new Error(`截图文件不存在：${absPath}`);
+  if (!info.isFile()) throw new Error(`截图不是有效文件：${absPath}`);
+  const caption = item.caption?.trim() ?? "";
+  const label = caption || path.basename(absPath);
+  const criterionIds = normalizeScreenshotCriterionIds(item.criterionIds, validCriterionIds, label, warnings);
+  const imgPxW = item.focus != null ? await readImageWidth(absPath) : null;
+  const focus = normalizeScreenshotFocus(item.focus, label, warnings, imgPxW);
+  return { path: absPath, caption, criterionIds, focus };
 }
 
 function sanitizeFileKey(id: string): string {
@@ -173,12 +354,16 @@ function normalizeCriteria(
         ...prev,
         id,
         kind: item.kind ?? prev.kind,
+        description: item.description !== undefined ? item.description.trim() : prev.description,
+        howToVerify: item.howToVerify !== undefined ? normalizeStringList(item.howToVerify) : prev.howToVerify,
       };
     }
     return {
       id,
       text: item.text.trim(),
       kind: item.kind ?? "auto",
+      description: item.description?.trim() ?? "",
+      howToVerify: normalizeStringList(item.howToVerify),
       passed: false,
       evidence: null,
       verifiedBy: null,
@@ -198,10 +383,8 @@ export interface VerifyNodeInput {
   verificationSummary?: string | null;
   report?: {
     summary?: string | null;
-    screenshots?: readonly {
-      path: string;
-      caption?: string | null;
-    }[];
+    screenshots?: readonly ScreenshotInput[];
+    leftovers?: readonly string[];
   } | null;
   failureReason?: string | null;
   verifiedBy?: "agent" | "user";
@@ -212,6 +395,7 @@ export interface VerifyNodeOutcome {
   node: PlanNode;
   transitionedToDone: boolean;
   missingCriteria: readonly AcceptanceCriterion[];
+  warnings: string[];
 }
 
 export class TaskPlanStore {
@@ -388,22 +572,31 @@ export class TaskPlanStore {
     });
   }
 
-  async createDelivery(taskRootWorkspaceId: string, input: CreateDeliveryInput): Promise<TaskPlan> {
-    const { title, summary, parentDeliveryId, goal, acceptanceCriteria, paths } = createDeliveryInputSchema.parse(input);
+  async createDelivery(
+    taskRootWorkspaceId: string,
+    input: CreateDeliveryInput,
+    warnings?: string[],
+  ): Promise<TaskPlan> {
+    const { title, summary, parentDeliveryId, goal, method, preview, acceptanceCriteria, paths } = createDeliveryInputSchema.parse(input);
     return this.writeNodes(taskRootWorkspaceId, {
       title, summary,
-      nodes: [...(paths ?? []), { id: "goal", role: "goal", title, goal, acceptanceCriteria }],
-    }, { parentDeliveryId: parentDeliveryId ?? null });
+      nodes: [...(paths ?? []), { id: "goal", role: "goal", title, goal, method, preview, acceptanceCriteria }],
+    }, { parentDeliveryId: parentDeliveryId ?? null }, warnings);
   }
 
-  async upsertNodes(taskRootWorkspaceId: string, input: UpsertNodesInput): Promise<TaskPlan> {
-    return this.writeNodes(taskRootWorkspaceId, input);
+  async upsertNodes(
+    taskRootWorkspaceId: string,
+    input: UpsertNodesInput,
+    warnings?: string[],
+  ): Promise<TaskPlan> {
+    return this.writeNodes(taskRootWorkspaceId, input, undefined, warnings);
   }
 
   private writeNodes(
     taskRootWorkspaceId: string,
     input: UpsertNodesInput,
     create?: { parentDeliveryId: string | null },
+    warnings: string[] = [],
   ): Promise<TaskPlan> {
     return this.enqueue(taskRootWorkspaceId, async () => {
       const patches = input.nodes.map((node) => upsertNodeInputSchema.parse(node));
@@ -456,8 +649,20 @@ export class TaskPlanStore {
         }
 
         const resolvedRole = patch.role ?? existing?.role ?? "path";
+        if (patch.preview && resolvedRole !== "goal") throw new Error("只有目标节点可以填写方案预览。");
+        const nextCriteria = patch.acceptanceCriteria
+          ? normalizeCriteria(existing?.acceptanceCriteria ?? [], patch.acceptanceCriteria)
+          : (existing?.acceptanceCriteria ?? []);
+        const validCriterionIds = new Set(nextCriteria.map((c) => c.id));
+        const preview = patch.preview === undefined ? existing?.preview : patch.preview && {
+          summary: patch.preview.summary.trim(),
+          screenshots: await Promise.all(
+            patch.preview.screenshots.map((shot) => validateReportScreenshot(shot, validCriterionIds, warnings)),
+          ),
+        };
         const nextNode: PlanNode = {
           id: patch.id,
+          ...(preview ? { preview } : {}),
           title: patch.title,
           role: resolvedRole,
           goal: patch.goal ?? existing?.goal ?? "",
@@ -466,9 +671,7 @@ export class TaskPlanStore {
             ? "planned"
             : (existing?.status ?? "planned"),
           dependsOn: dedupedDepends,
-          acceptanceCriteria: patch.acceptanceCriteria
-            ? normalizeCriteria(existing?.acceptanceCriteria ?? [], patch.acceptanceCriteria)
-            : (existing?.acceptanceCriteria ?? []),
+          acceptanceCriteria: nextCriteria,
           workspaceId:
             patch.workspaceId !== undefined ? patch.workspaceId : (existing?.workspaceId ?? null),
           branch: patch.branch !== undefined ? patch.branch : (existing?.branch ?? null),
@@ -496,6 +699,7 @@ export class TaskPlanStore {
           nextNode.title !== existing.title ||
           nextNode.goal !== existing.goal ||
           nextNode.method !== existing.method ||
+          !isDeepStrictEqual(nextNode.preview, existing.preview) ||
           JSON.stringify(nextNode.dependsOn) !== JSON.stringify(existing.dependsOn) ||
           JSON.stringify(nextNode.acceptanceCriteria) !== JSON.stringify(existing.acceptanceCriteria)
         )) {
@@ -684,14 +888,22 @@ export class TaskPlanStore {
       const reportSummary = input.report?.summary?.trim() || "";
       const summary = input.verificationSummary?.trim() || reportSummary || target.verificationSummary;
 
+      const warnings: string[] = [];
+      const validCriterionIds = new Set(nextCriteria.map((c) => c.id));
       let nextReport: AcceptanceReport | null = target.report ?? null;
       if (input.report) {
         const validatedScreenshots = input.report.screenshots
-          ? await Promise.all(input.report.screenshots.map(validateReportScreenshot))
+          ? await Promise.all(
+              input.report.screenshots.map((shot) => validateReportScreenshot(shot, validCriterionIds, warnings)),
+            )
           : (target.report?.screenshots ?? []);
+        const leftovers = input.report.leftovers !== undefined
+          ? normalizeStringList(input.report.leftovers)
+          : target.report?.leftovers;
         nextReport = {
           summary: reportSummary || summary || target.report?.summary || "",
           screenshots: validatedScreenshots,
+          ...(leftovers !== undefined ? { leftovers } : {}),
         };
       }
 
@@ -732,6 +944,7 @@ export class TaskPlanStore {
         node,
         transitionedToDone: node.status === "done" && target.status !== "done",
         missingCriteria,
+        warnings,
       };
     });
   }
@@ -740,7 +953,7 @@ export class TaskPlanStore {
     taskRootWorkspaceId: string,
     input: SubmitReviewInput,
     reviewAgentId?: string,
-  ): Promise<{ plan: TaskPlan; gaps: ReviewGap[] }> {
+  ): Promise<{ plan: TaskPlan; gaps: ReviewGap[]; warnings: string[] }> {
     return this.enqueue(taskRootWorkspaceId, async () => {
       const book = await this.getPlan(taskRootWorkspaceId);
       const current = requireDelivery(book, input.deliveryId);
@@ -785,16 +998,20 @@ export class TaskPlanStore {
 
       const summary = input.report?.summary?.trim() ?? "";
       if (!summary) gaps.push({ code: "summary", message: "验收报告摘要（report.summary）不能为空。" });
+      const warnings: string[] = [];
       const screenshots: AcceptanceReport["screenshots"] = [];
       for (const shot of input.report?.screenshots ?? []) {
         try {
-          screenshots.push(await validateReportScreenshot(shot));
+          screenshots.push(await validateReportScreenshot(shot, expectedIds, warnings));
         } catch (error) {
           gaps.push({ code: "screenshot", message: error instanceof Error ? error.message : String(error) });
         }
       }
-      if (gaps.length) return { plan: book, gaps };
+      if (gaps.length) return { plan: book, gaps, warnings };
 
+      const leftovers = input.report?.leftovers !== undefined
+        ? normalizeStringList(input.report.leftovers)
+        : undefined;
       const submitted: PlanNode = {
         ...target,
         status: "pending_review",
@@ -803,7 +1020,11 @@ export class TaskPlanStore {
         rejectionImagePaths: [],
         acceptanceCriteria: criteria,
         verificationSummary: summary,
-        report: { summary, screenshots },
+        report: {
+          summary,
+          screenshots,
+          ...(leftovers !== undefined ? { leftovers } : {}),
+        },
         failureReason: null,
         updatedAt: now,
       };
@@ -812,7 +1033,7 @@ export class TaskPlanStore {
         updatedAt: now,
         nodes: current.nodes.map((node) => node === target ? submitted : node),
       });
-      return { plan, gaps };
+      return { plan, gaps, warnings };
     });
   }
 

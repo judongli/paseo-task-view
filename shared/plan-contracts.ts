@@ -18,6 +18,8 @@ export const acceptanceCriterionSchema = z.object({
   id: z.string().min(1),
   text: z.string().min(1),
   kind: z.enum(["auto", "manual"]).default("auto"),
+  description: z.string().default(""),
+  howToVerify: z.array(z.string().min(1)).default([]),
   passed: z.boolean().default(false),
   evidence: z.string().nullable().default(null),
   verifiedBy: z.enum(["agent", "user"]).nullable().default(null),
@@ -25,15 +27,26 @@ export const acceptanceCriterionSchema = z.object({
 });
 export type AcceptanceCriterion = z.infer<typeof acceptanceCriterionSchema>;
 
+export const screenshotFocusSchema = z.object({
+  x: z.number(),
+  y: z.number(),
+  w: z.number(),
+  h: z.number(),
+});
+export type ScreenshotFocus = z.infer<typeof screenshotFocusSchema>;
+
 export const reportScreenshotSchema = z.object({
   path: z.string().min(1),
   caption: z.string().default(""),
+  criterionIds: z.array(z.string().min(1)).default([]),
+  focus: screenshotFocusSchema.nullable().default(null),
 });
 export type ReportScreenshot = z.infer<typeof reportScreenshotSchema>;
 
 export const acceptanceReportSchema = z.object({
   summary: z.string().default(""),
   screenshots: z.array(reportScreenshotSchema).default([]),
+  leftovers: z.array(z.string().min(1)).optional(),
 });
 export type AcceptanceReport = z.infer<typeof acceptanceReportSchema>;
 
@@ -60,6 +73,7 @@ export const planNodeSchema = z.object({
   sealed: z.literal(true).optional(),
   goal: z.string().default(""),
   method: z.string().default(""),
+  preview: acceptanceReportSchema.optional(),
   status: planNodeStatusSchema.default("planned"),
   dependsOn: z.array(z.string().min(1)).default([]),
   acceptanceCriteria: z.array(acceptanceCriterionSchema).default([]),
@@ -159,18 +173,55 @@ export function deliveryDirectory(plan: PlanBook) {
   }));
 }
 
+export const SCREENSHOT_CAPTION_DESCRIPTION =
+  "该截图的简短说明：写 15 字以内，例如「点『…』→ 重命名」「标题变成输入框」。不要写成长解释，解释放在验收标准的 evidence 里。";
+
+export const SCREENSHOT_LIST_DESCRIPTION =
+  "实机截图列表（服务端会校验文件存在）：按验收点分组关联（criterionIds），caption 写 15 字内，每张可附可选 focus 关键区域。";
+
+export const SCREENSHOT_FOCUS_DESCRIPTION =
+  "关键区域（x, y 为左上角，w, h 为宽高，相对截图宽高归一化到 0–1）。用 Playwright 截图时，注意 `locator.boundingBox()` 返回的是相对「当前视口」的坐标，不是相对文档：整窗截图直接用 `box` 除以 viewport 宽高（x = box.x / viewport.width, y = box.y / viewport.height, w = box.width / viewport.width, h = box.height / viewport.height）；fullPage 截图必须先加上滚动偏移再除以 document 滚动宽高（x = (box.x + window.scrollX) / scrollWidth, y = (box.y + window.scrollY) / scrollHeight, w = box.width / scrollWidth, h = box.height / scrollHeight）；element 截图不需要 focus。不要用图片像素除（高 DPI 下截图像素是 CSS 像素的 DPR 倍）。截图前不要再滚动或改变布局，focus 要和截图同一时刻量取。focus 要框证明点本身，比如那段文字、按钮或卡片，不要框整行的布局容器。宽度尽量不超过约 600 CSS px，或截图宽度的 45%。证据本身就很宽时，改用 element 截图，或者拆成几张截图分别标注。focus 框住证明该条标准的那块界面即可，不必加留白，前端会自动留白。";
+
+export const SCREENSHOT_CRITERION_IDS_DESCRIPTION =
+  "每张截图标注它证明的验收标准 id（须对应当前节点的 acceptanceCriteria id）";
+
+export const REPORT_LEFTOVERS_DESCRIPTION =
+  "遗留问题逐条列出；submit_review 时必须提供 leftovers，没有遗留就给空数组 []，不要再写进 summary";
+
+export const NODE_METHOD_DESCRIPTION =
+  "实现做法。要求使用真实换行和 Markdown 列表，不要写字面 `\\n`；「明确不做」单独一段，以「明确不做：」开头。";
+
+export const reportScreenshotInputSchema = z.object({
+  path: z.string().trim().min(1).describe("本地真实截图文件的绝对路径（png/jpg/webp/gif）"),
+  caption: z.string().trim().optional().describe(SCREENSHOT_CAPTION_DESCRIPTION),
+  criterionIds: z.array(z.string().trim().min(1)).optional().describe(SCREENSHOT_CRITERION_IDS_DESCRIPTION),
+  focus: screenshotFocusSchema.nullable().optional().describe(SCREENSHOT_FOCUS_DESCRIPTION),
+});
+export type ReportScreenshotInput = z.infer<typeof reportScreenshotInputSchema>;
+
 const criterionInputSchema = z.object({
   id: z.string().trim().min(1).optional(),
-  text: z.string().trim().min(1),
+  text: z.string().trim().min(1).describe("验收点标题写成大白话短句（20 字以内），让用户一看就懂，比如「点重命名后能直接改名」。技术细节、数字、文件名放进 description 或 evidence。"),
   kind: z.enum(["auto", "manual"]).optional(),
+  description: z.string().trim().optional().describe("建标准时为每条写 1–2 句大白话，说明这条在验什么、为什么要验"),
+  howToVerify: z.array(z.string().trim().min(1)).optional().describe("人工项写 2–4 步用户可照做的验证操作（auto 项一般留空）"),
 });
+
+const previewInputSchema = z.object({
+  summary: z.string().trim().default(""),
+  screenshots: z.array(reportScreenshotInputSchema).default([]),
+}).refine(
+  (preview) => preview.summary.trim() || preview.screenshots.length,
+  "请提供预览说明、样例输出或截图。",
+).describe("目标方案预览，summary 放效果说明或样例，screenshots 放预览图路径、说明、关联 criterionIds 及可选 focus 关键区域");
 
 export const upsertNodeInputSchema = z.object({
   id: z.string().trim().min(1),
   title: z.string().trim().min(1),
   role: planNodeRoleSchema.optional(),
   goal: z.string().trim().optional(),
-  method: z.string().trim().optional(),
+  method: z.string().trim().optional().describe(NODE_METHOD_DESCRIPTION),
+  preview: previewInputSchema.nullable().optional(),
   dependsOn: z.array(z.string().trim().min(1)).optional(),
   acceptanceCriteria: z.array(criterionInputSchema).optional(),
   workspaceId: z.string().trim().nullable().optional(),
@@ -193,6 +244,8 @@ export const createDeliveryInputSchema = z.object({
   summary: z.string().trim().optional(),
   parentDeliveryId: deliveryIdSchema.nullable().optional(),
   goal: z.string().trim().min(1, "请填写非空的目标说明（goal）。"),
+  method: z.string().trim().optional().describe(NODE_METHOD_DESCRIPTION),
+  preview: previewInputSchema.optional(),
   acceptanceCriteria: z.array(criterionInputSchema).min(1, "请至少提供一条验收标准（acceptanceCriteria）。"),
   paths: z.array(upsertNodeInputSchema.refine((node) => node.role !== "goal" && node.id !== "goal", {
     message: "paths 仅包含路径节点，goal 是保留的目标 ID。",
@@ -207,14 +260,17 @@ export const submitReviewInputSchema = z.object({
   criteriaResults: z.array(z.object({
     id: z.string().trim().min(1),
     passed: z.boolean().default(false).describe("自动项填写实测结果，人工项保持 false"),
-    evidence: z.string().trim().nullable().optional().describe("自动项提供验证证据，人工项提供可评审的预览或对比说明"),
+    evidence: z.string().trim().nullable().optional().describe("每项提供真实自验证据，有方案时逐条对照预览"),
   })).default([]),
   report: z.object({
-    summary: z.string().trim().default(""),
+    summary: z.string().trim().default("").describe("第一句就是一句话结论，要短；遗留问题请填到 leftovers，不要写进 summary"),
     screenshots: z.array(z.object({
       path: z.string().trim().describe("截图文件的本地路径"),
-      caption: z.string().trim().optional(),
-    })).optional(),
+      caption: z.string().trim().optional().describe(SCREENSHOT_CAPTION_DESCRIPTION),
+      criterionIds: z.array(z.string().trim().min(1)).optional().describe(SCREENSHOT_CRITERION_IDS_DESCRIPTION),
+      focus: screenshotFocusSchema.nullable().optional().describe(SCREENSHOT_FOCUS_DESCRIPTION),
+    })).optional().describe(SCREENSHOT_LIST_DESCRIPTION),
+    leftovers: z.array(z.string().trim().min(1)).optional().describe(REPORT_LEFTOVERS_DESCRIPTION),
   }).default({ summary: "" }),
 });
 export type SubmitReviewInput = z.infer<typeof submitReviewInputSchema>;

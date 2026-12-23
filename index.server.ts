@@ -68,6 +68,7 @@ import {
   requireDelivery,
   reviewGoalRpc,
   toggleCriterionRpc,
+  type ReportScreenshot,
   type TaskPlan,
   updateNodeStatusRpc,
   upsertPlanNodesRpc,
@@ -1022,7 +1023,7 @@ export default function contribute(server: PluginServerContext) {
         let goalNodeId: string | null = null;
         let goalTitle: string | null = summary?.goalTitle ?? null;
         let reportSummary: string | null = null;
-        let reportScreenshots: { path: string; caption: string }[] = [];
+        let reportScreenshots: ReportScreenshot[] = [];
         let fullPlan: Awaited<ReturnType<typeof planStore.getPlan>> | null = null;
 
         if ((summary && summary.total > 0) || kind === "pending_review") {

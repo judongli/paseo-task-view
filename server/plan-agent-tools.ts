@@ -6,6 +6,9 @@ import {
   createDeliveryInputSchema,
   deliveryDirectory,
   findReadyNodeIds,
+  REPORT_LEFTOVERS_DESCRIPTION,
+  reportScreenshotInputSchema,
+  SCREENSHOT_LIST_DESCRIPTION,
   submitReviewInputSchema,
   summarizePlanProgress,
   requireDelivery,
@@ -72,6 +75,8 @@ export function buildLeaderSystemPrompt(_profiles: readonly OfficialAgentProfile
     "只要还有事等用户处理，每次回复末尾都写「待你处理」，换话题、连续漏答也一样。每项先写「什么事、已做到哪、已知依据」，再写「请你做什么」：拍板重列选项、利弊和建议，验收重附成果预览、验证证据和验收要点，操作写清卡点和步骤。宁可重复，让用户只看本条就能行动。别把推测当事实，别添新门槛。",
     "",
     "查阅或更新用户的共享备忘录、记录待办或了解关联任务时，调用 `leader_message_secretary` 请秘书统一协助，处理结果会异步回传。",
+    "方案模板：目标 goal → 效果预览 preview（截图、示意图、样例输出或可渲染的 app/ui 块，图和块的渲染截图存 screenshots 并标注 criterionIds/focus；Playwright 量取 focus 时须与截图同一时刻、截图前不再滚动或改布局，整窗用 box/viewport，fullPage 须加滚动偏移 (box.x+window.scrollX)/scrollWidth、(box.y+window.scrollY)/scrollHeight；focus 要框证明点本身，比如那段文字、按钮或卡片，不要框整行的布局容器，宽度尽量不超过约 600 CSS px 或截图宽度的 45%，证据本身就很宽时改用 element 截图或拆成多张，样例存 summary）→ 做法 method（使用真实换行和 Markdown 列表，不要写字面 `\\n`）→ 验收标准 acceptanceCriteria（验收点标题 text 写成大白话短句，20 字以内，让用户一看就懂，比如「点重命名后能直接改名」，技术细节、数字、文件名放进 description 或 evidence；每条写 1–2 句大白话 description，人工项写 2–4 步 howToVerify）→ 明确不做什么（写入 method，单独一段以「明确不做：」开头）。",
+    "验收报告模板：一句话结论（report.summary 第一句即结论，要短）→ 真实效果证据（report.screenshots 按验收点分组关联 criterionIds，caption 写 15 字内，长解释放验收标准 evidence；focus 须与截图同一时刻量取，fullPage 须加 window.scrollX/window.scrollY 偏移，只框证明点本身且宽度尽量不超过约 600 CSS px 或截图宽度的 45%，过宽时改用 element 截图或拆分多张；辅以真实发出的消息或命令输出），逐条对照方案预览 → 遗留问题（必须提供 report.leftovers，逐条列出，没有遗留就给空数组 []，不要写进 summary）。",
     "",
     "### Worker 选型与调度规则",
     "**每次派发 Worker 前必须先调用 `list_profiles`**，实时获取用户当前配置的可用 Worker 列表、各自职责说明（`notes`）与实时额度（`usage`），不得凭记忆或猜测选用模型：",
@@ -142,6 +147,10 @@ export const leaderMessageSecretaryTool = defineAgentTool({
 
 const deliveryId = z.string().trim().min(1).optional().describe("目标交付 ID，默认当前焦点。跨交付并行执行时请始终指定。");
 
+function formatWarningsSuffix(warnings: readonly string[]): string {
+  return warnings.length ? `\n警告：\n${warnings.map((w) => `- ${w}`).join("\n")}` : "";
+}
+
 export function createPlanAgentTools(store: TaskPlanStore): AgentToolDefinition[] {
   const getTool = defineAgentTool({
     name: "task_map_get",
@@ -209,18 +218,25 @@ export function createPlanAgentTools(store: TaskPlanStore): AgentToolDefinition[
     name: "task_map_create_delivery",
     title: "创建交付",
     description:
-      "按约定目标 goal 和验收标准 acceptanceCriteria 新建并聚焦独立交付。可附初始路径 paths；延续已有成果时传 parentDeliveryId，仅关联历史，不引入前置依赖。",
+      "方案定了，每个独立需求新建一份交付，填写目标 goal、验收标准 acceptanceCriteria（每条写 1–2 句大白话 description，人工项写 2–4 步 howToVerify）、做法 method（真实换行和 Markdown 列表，不要写字面 \\n；「明确不做」单独一段以「明确不做：」开头）和预览 preview（screenshots 标注 criterionIds 及可选 0–1 归一化 focus），可附初始路径 paths。同一件事验收前用 task_map_upsert_nodes 更新原图，验收通过后接着做才新开并传 parentDeliveryId，仅关联历史，不引入前置依赖。",
     input: createDeliveryInputSchema,
     async execute(input, { agent, paseo }) {
       if (!agent.workspaceId) return { text: "当前 Agent 未绑定工作区。", isError: true };
       try {
         const rootId = await resolveTaskRootWorkspaceId(paseo, agent.workspaceId);
-        const plan = await store.createDelivery(rootId, input);
+        const warnings: string[] = [];
+        const plan = await store.createDelivery(rootId, input, warnings);
         const goalId = plan.nodes.find((node) => node.role === "goal")!.id;
         const readyNodeIds = findReadyNodeIds(plan.nodes);
         return {
-          text: `已创建交付「${plan.title}」（deliveryId=${plan.focusDeliveryId}，goalId=${goalId}）。当前就绪路径：${readyNodeIds.join(", ") || "无"}。`,
-          structuredContent: { deliveryId: plan.focusDeliveryId, goalId, readyNodeIds, revision: plan.revision },
+          text: `已创建交付「${plan.title}」（deliveryId=${plan.focusDeliveryId}，goalId=${goalId}）。当前就绪路径：${readyNodeIds.join(", ") || "无"}。${formatWarningsSuffix(warnings)}`,
+          structuredContent: {
+            deliveryId: plan.focusDeliveryId,
+            goalId,
+            readyNodeIds,
+            revision: plan.revision,
+            ...(warnings.length ? { warnings } : {}),
+          },
         };
       } catch (err) {
         return { text: err instanceof Error ? err.message : String(err), isError: true };
@@ -232,7 +248,7 @@ export function createPlanAgentTools(store: TaskPlanStore): AgentToolDefinition[
     name: "task_map_upsert_nodes",
     title: "规划或更新进展图节点",
     description:
-      "在指定交付内更新目标、补充路径或调整依赖。独立需求或后续迭代用 task_map_create_delivery 新开交付。",
+      "同一件事验收前都在原图上更新目标、预览或验收标准，增改步骤或调整依赖，不另开交付。method 使用真实换行和 Markdown 列表，不要写字面 \\n，「明确不做」单独一段以「明确不做：」开头；acceptanceCriteria 填写 description 与人工项 howToVerify。",
     input: z.object({
       deliveryId,
       title: z.string().trim().optional().describe("整个进展图的标题（可选）"),
@@ -245,13 +261,19 @@ export function createPlanAgentTools(store: TaskPlanStore): AgentToolDefinition[
       }
       try {
         const rootId = await resolveTaskRootWorkspaceId(paseo, agent.workspaceId);
-        const plan = await store.upsertNodes(rootId, input);
+        const warnings: string[] = [];
+        const plan = await store.upsertNodes(rootId, input, warnings);
         const nodes = requireDelivery(plan, input.deliveryId).nodes;
         const progress = summarizePlanProgress(nodes);
         const readyNodeIds = findReadyNodeIds(nodes);
         return {
-          text: `已更新任务进展图（revision=${plan.revision}，共 ${progress.total} 个节点，已完成 ${progress.done}，当前就绪可执行节点：${readyNodeIds.join(", ") || "无"}）。`,
-          structuredContent: { revision: plan.revision, progress, readyNodeIds },
+          text: `已更新任务进展图（revision=${plan.revision}，共 ${progress.total} 个节点，已完成 ${progress.done}，当前就绪可执行节点：${readyNodeIds.join(", ") || "无"}）。${formatWarningsSuffix(warnings)}`,
+          structuredContent: {
+            revision: plan.revision,
+            progress,
+            readyNodeIds,
+            ...(warnings.length ? { warnings } : {}),
+          },
         };
       } catch (err) {
         return {
@@ -345,16 +367,15 @@ export function createPlanAgentTools(store: TaskPlanStore): AgentToolDefinition[
           summary: z
             .string()
             .trim()
-            .describe("路径节点的验证说明"),
+            .describe("路径节点的验证说明（第一句就是一句话结论，要短；遗留问题请填到 leftovers，不要写进 summary）"),
           screenshots: z
-            .array(
-              z.object({
-                path: z.string().trim().min(1).describe("本地真实截图文件的绝对路径（png/jpg/webp/gif）"),
-                caption: z.string().trim().optional().describe("该截图的简短说明"),
-              }),
-            )
+            .array(reportScreenshotInputSchema)
             .optional()
-            .describe("实机截图列表（服务端会校验文件存在）"),
+            .describe(SCREENSHOT_LIST_DESCRIPTION),
+          leftovers: z
+            .array(z.string().trim().min(1))
+            .optional()
+            .describe(REPORT_LEFTOVERS_DESCRIPTION),
         })
         .nullable()
         .optional()
@@ -371,23 +392,29 @@ export function createPlanAgentTools(store: TaskPlanStore): AgentToolDefinition[
           ...input,
           verifiedBy: "agent",
         });
+        const warningSuffix = formatWarningsSuffix(outcome.warnings);
         if (outcome.node.status === "done") {
           const nextReady = findReadyNodeIds(requireDelivery(outcome.plan, input.deliveryId).nodes);
           return {
-            text: `路径节点 "${outcome.node.id}" 已通过验证。当前就绪路径：${nextReady.join(", ") || "无"}。`,
-            structuredContent: { readyNodeIds: nextReady },
+            text: `路径节点 "${outcome.node.id}" 已通过验证。当前就绪路径：${nextReady.join(", ") || "无"}。${warningSuffix}`,
+            structuredContent: {
+              readyNodeIds: nextReady,
+              ...(outcome.warnings.length ? { warnings: outcome.warnings } : {}),
+            },
           };
         }
         if (outcome.node.status === "failed") {
           return {
-            text: `节点 "${outcome.node.id}" 验收未通过（failed）：${outcome.node.failureReason ?? "存在未通过的验收项"}。`,
+            text: `节点 "${outcome.node.id}" 验收未通过（failed）：${outcome.node.failureReason ?? "存在未通过的验收项"}。${warningSuffix}`,
+            ...(outcome.warnings.length ? { structuredContent: { warnings: outcome.warnings } } : {}),
           };
         }
         const missingList = outcome.missingCriteria
           .map((c) => `- [${c.id}] ${c.text}${c.passed ? "（缺少 evidence 证据）" : "（尚未通过）"}`)
           .join("\n");
         return {
-          text: `路径节点 "${outcome.node.id}" 当前为 ${outcome.node.status}。${missingList ? "\n" + missingList : ""}`,
+          text: `路径节点 "${outcome.node.id}" 当前为 ${outcome.node.status}。${missingList ? "\n" + missingList : ""}${warningSuffix}`,
+          ...(outcome.warnings.length ? { structuredContent: { warnings: outcome.warnings } } : {}),
         };
       } catch (err) {
         return {
@@ -402,7 +429,7 @@ export function createPlanAgentTools(store: TaskPlanStore): AgentToolDefinition[
     name: "task_map_submit_review",
     title: "提交目标验收报告",
     description:
-      "所有路径完成后，按目标的每条验收标准提交 criteriaResults。自动项须通过并附 evidence，人工项填 passed: false 并附可供评审的预览或对比说明。report.summary 概述成果，report.screenshots 可附真实截图文件路径。",
+      "所有路径完成后，按目标的每条验收标准提交 criteriaResults。自动项须通过并附 evidence，人工项填 passed: false 并附真实自验 evidence 供用户把关。report.summary 第一句就是一句话结论（要短），必须提供 report.leftovers（遗留问题逐条列出，没有遗留就给 []，不要再写进 summary）。report.screenshots 按验收点分组关联（criterionIds，使用不同文件路径），caption 写 15 字内（不要写成长解释，解释放在验收标准的 evidence 里）；每张可附可选 focus（0–1 归一化关键区域；Playwright 的 locator.boundingBox() 返回相对当前视口坐标，整窗截图用 box 除 viewport 宽高，fullPage 截图必须先加滚动偏移 x = (box.x + window.scrollX) / scrollWidth、y = (box.y + window.scrollY) / scrollHeight，element 截图不需要 focus，不要用图片像素除；截图前不要再滚动或改变布局，focus 要和截图同一时刻量取；focus 要框证明点本身，比如那段文字、按钮或卡片，不要框整行的布局容器，宽度尽量不超过约 600 CSS px，或截图宽度的 45%，证据本身就很宽时，改用 element 截图，或者拆成几张截图分别标注）。",
     input: submitReviewInputSchema,
     async execute(input, { agent, paseo }) {
       if (!agent.workspaceId) {
@@ -410,20 +437,27 @@ export function createPlanAgentTools(store: TaskPlanStore): AgentToolDefinition[
       }
       try {
         const rootId = await resolveTaskRootWorkspaceId(paseo, agent.workspaceId);
-        const { plan, gaps } = await store.submitReview(rootId, input, agent.id);
+        const { plan, gaps, warnings } = await store.submitReview(rootId, input, agent.id);
+        const warningSuffix = formatWarningsSuffix(warnings);
         if (gaps.length) {
           return {
             isError: true,
-            text: `目标未提交，尚需处理：\n${gaps.map((gap) => `- ${gap.message}`).join("\n")}`,
-            structuredContent: { gaps },
+            text: `目标未提交，尚需处理：\n${gaps.map((gap) => `- ${gap.message}`).join("\n")}${warningSuffix}`,
+            structuredContent: { gaps, ...(warnings.length ? { warnings } : {}) },
           };
         }
         const goal = requireDelivery(plan, input.deliveryId).nodes.find((node) => node.id === input.nodeId)!;
         const evidenceCount = goal.acceptanceCriteria.filter((criterion) => criterion.evidence?.trim()).length;
         const screenshotCount = goal.report?.screenshots.length ?? 0;
         return {
-          text: `目标「${goal.title}」已提交验收，附 ${evidenceCount} 条证据、${screenshotCount} 张截图，等待用户评审。`,
-          structuredContent: { nodeId: goal.id, reviewId: goal.reviewId, evidenceCount, screenshotCount },
+          text: `目标「${goal.title}」已提交验收，附 ${evidenceCount} 条证据、${screenshotCount} 张截图，等待用户评审。${warningSuffix}`,
+          structuredContent: {
+            nodeId: goal.id,
+            reviewId: goal.reviewId,
+            evidenceCount,
+            screenshotCount,
+            ...(warnings.length ? { warnings } : {}),
+          },
         };
       } catch (err) {
         return { text: err instanceof Error ? err.message : String(err), isError: true };

@@ -396,6 +396,8 @@ test("the four-sentence Leader prompt covers alignment, delegation, delivery and
   assert.match(prompt, /还差什么.*下一步.*用户做什么.*只追问剩下的未决项.*别把建议或沉默当成同意.*暂缓.*别再催/);
   assert.match(prompt, /每次回复末尾都写「待你处理」.*连续漏答.*什么事、已做到哪、已知依据.*请你做什么.*重列选项、利弊和建议.*重附成果预览.*验证证据.*验收要点.*卡点和步骤.*宁可重复.*别把推测当事实.*别添新门槛/);
   assert.match(prompt, /leader_message_secretary/);
+  assert.match(prompt, /方案模板.*目标.*效果预览.*做法.*验收标准.*不做/);
+  assert.match(prompt, /验收报告模板.*一句话结论.*真实.*逐条.*遗留问题/);
   assert.doesNotMatch(prompt, /请提醒用户|dependsOn|pending_review|resetMap|acceptedByUser|acceptedAsGoal/);
   assert.match(prompt, /list_profiles/);
   assert.match(prompt, /严禁对 .*\/tmp.*\/private\/tmp.*\/var\/folders.*调用 .*create_workspace\(isolation: "local", path: .*不得.*独立 workspace 路径派发 Worker/);
@@ -512,7 +514,7 @@ test("explicit review persists evidence, keeps manual checks pending and reports
   const [pending] = (await reloaded.getPlan(rootId)).nodes;
   assert.equal(pending.reviewId, reviewId);
   assert.equal(pending.status, "pending_review");
-  assert.deepEqual(pending.report.screenshots, [screenshot]);
+  assert.deepEqual(pending.report.screenshots, [{ ...screenshot, criterionIds: [], focus: null }]);
   const [checked, preview] = pending.acceptanceCriteria;
   assert.equal(checked.passed, true);
   assert.equal(checked.verifiedBy, "agent");
@@ -661,4 +663,42 @@ test("the retired reset option cannot erase a delivery or replace its goal", asy
   const result = await invoke("task_map_upsert_nodes", { resetMap: true, nodes: [nextGoal] });
   assert.equal(result.isError, true);
   assert.deepEqual(await store.getPlan(rootId), before);
+});
+
+test("goal preview survives reload and edits, and changing it invalidates review", async (t) => {
+  const { directory, invoke, get, upsert, store } = await fixture(t);
+  const shot = { path: path.join(directory, "preview.gif"), caption: "通知" };
+  await writeFile(shot.path, Buffer.from("R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==", "base64"));
+  const preview = { summary: "构建失败", screenshots: [shot] };
+  const method = "发送通知，不做重试";
+  await invoke("task_map_create_delivery", { ...delivery, preview, method });
+  const saved = (await new TaskPlanStore(directory).getPlan(rootId)).nodes[0];
+  const expectedPreview = {
+    ...preview,
+    screenshots: [{ ...shot, criterionIds: [], focus: null }],
+  };
+  assert.deepEqual(saved.preview, expectedPreview);
+  assert.equal(saved.method, method);
+  const patch = { id: "goal", title: delivery.title };
+  await upsert({ nodes: [{ ...patch, notes: "note" }] });
+  assert.deepEqual((await get()).nodes[0].preview, expectedPreview);
+  await store.submitReview(rootId, { ...submission, nodeId: "goal" });
+  assert.equal((await get()).goalState.status, "pending_review");
+  await upsert({ nodes: [{ ...patch, preview: { summary: "发布失败" } }] });
+  const updated = (await get()).nodes[0];
+  assert.equal(updated.preview.summary, "发布失败");
+  assert.equal(updated.reviewId, null);
+  assert.equal(updated.report, null);
+  assert.equal(updated.status, "planned");
+  await assert.rejects(store.upsertNodes(rootId, { nodes: [{ ...patch, preview: { screenshots: [{ path: shot.path + ".png" }] } }] }), /不存在/);
+});
+
+test("preview requires content, belongs only to a goal and can be explicitly cleared", async (t) => {
+  const { store, get } = await fixture(t);
+  assert.equal(createDeliveryInputSchema.safeParse({ ...delivery, preview: { summary: " " } }).success, false);
+  const preview = { summary: "样例输出", screenshots: [] };
+  await store.createDelivery(rootId, { ...delivery, preview });
+  await assert.rejects(store.upsertNodes(rootId, { nodes: [{ id: "path", title: "Path", preview }] }), /只有目标/);
+  await store.upsertNodes(rootId, { nodes: [{ id: "goal", title: delivery.title, preview: null }] });
+  assert.equal((await get()).nodes[0].preview, undefined);
 });

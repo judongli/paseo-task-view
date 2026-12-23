@@ -35,6 +35,12 @@ import {
   isDeliveryExpanded, laneWidthFor, nextReviewAnchor,
 } from "./delivery-layout";
 import type { NativeWorktreePanelKind } from "./layout-bridge";
+import {
+  CriteriaList, DetailsFold, ReportLightbox, ReportTitle, ShotPlace, VerdictBar, criterionStatus,
+  reportLeftovers, type LightboxItem, type OpenLightbox,
+} from "./acceptance-report";
+import { initPick, pickFigure, selectRow, stageView } from "./report-pick";
+import { inferHeadline } from "./report-text";
 import { useReviewImagePaste } from "./review-image-paste";
 
 const RUNNING_COLOR = "#2563eb";
@@ -170,61 +176,7 @@ function StatusPill({ status }: { status: NodeStatusStyle }) {
   );
 }
 
-type OpenLightbox = (dataUrl: string, caption: string) => void;
 type OpenWorktree = (targetWorkspaceId: string, kind: NativeWorktreePanelKind) => void;
-
-function ReportThumbnail({ shot, theme, onOpen }: {
-  shot: ReportScreenshot;
-  theme: PluginTheme;
-  onOpen: OpenLightbox;
-}) {
-  const readImage = useRpc(readReportImageRpc);
-  const image = useQuery({
-    queryKey: ["progress-map-report-image", shot.path],
-    queryFn: () => readImage({ path: shot.path }),
-    retry: false,
-    gcTime: 60_000,
-  });
-  const { colors } = theme;
-
-  return (
-    <View style={[styles.shotCard, { backgroundColor: colors.surface1, borderColor: colors.border }]}>
-      {image.data ? (
-        <Pressable
-          testID="task-progress-map-thumbnail"
-          accessibilityRole="button"
-          accessibilityLabel={shot.caption ? `放大截图：${shot.caption}` : "放大截图"}
-          onPress={() => {
-            if (image.data) onOpen(image.data.dataUrl, shot.caption);
-          }}
-        >
-          <Image
-            source={{ uri: image.data.dataUrl }}
-            resizeMode="contain"
-            style={[styles.shotImage, { backgroundColor: colors.surface2 }]}
-          />
-        </Pressable>
-      ) : image.isError ? (
-        <Pressable
-          accessibilityRole="button"
-          onPress={() => void image.refetch()}
-          style={[styles.shotPlaceholder, { backgroundColor: colors.surface2 }]}
-        >
-          <Text style={[styles.bodyText, { color: colors.statusDanger }]}>
-            截图加载失败 · 点击重试
-          </Text>
-        </Pressable>
-      ) : (
-        <View style={[styles.shotPlaceholder, { backgroundColor: colors.surface2 }]}>
-          <ActivityIndicator size="small" color={colors.foregroundMuted} />
-        </View>
-      )}
-      {shot.caption ? (
-        <Text style={[styles.shotCaption, { color: colors.foregroundMuted }]}>{shot.caption}</Text>
-      ) : null}
-    </View>
-  );
-}
 
 function DetailAction({ label, onPress, color, borderColor, backgroundColor, disabled, testID, variant }: {
   label: string;
@@ -287,6 +239,9 @@ function NodeDetail({
   const [rejecting, setRejecting] = useState(false);
   const paste = useReviewImagePaste(rejecting && !busy);
   const [rejectionComment, setRejectionComment] = useState("");
+  const [rejectNonce, setRejectNonce] = useState(0);
+  const rejectAreaRef = useRef<View>(null);
+  const rejectInputRef = useRef<TextInput>(null);
   const [notice, setNotice] = useState<{ error: boolean; text: string } | null>(null);
   const { colors } = theme;
   const isGoal = node.role === "goal";
@@ -294,8 +249,22 @@ function NodeDetail({
   const canReview = isGoal && node.status === "pending_review" && Boolean(node.reviewId);
   const reportSummary = node.report?.summary.trim() || (isGoal ? node.verificationSummary?.trim() : null);
   const screenshots = node.report?.screenshots ?? [];
-  const passed = node.acceptanceCriteria.filter((criterion) => criterion.passed).length;
+  const preview = isGoal ? node.preview : undefined;
+  const hasReport = Boolean(node.report || reportSummary || screenshots.length || canReview);
+  const reviewing = canReview || Boolean(node.report);
+  const statuses = node.acceptanceCriteria.map((criterion) => criterionStatus(criterion, reviewing));
   const branchWorkspaceId = node.workspaceId;
+  const waiting = statuses.map((state) => state === "wait");
+  const [pick, setPick] = useState(() => initPick(node.acceptanceCriteria, waiting, screenshots));
+  useEffect(() => setPick(initPick(node.acceptanceCriteria, waiting, screenshots)), [node.id]); // eslint-disable-line react-hooks/exhaustive-deps
+  const stage = stageView(pick, node.acceptanceCriteria, screenshots);
+
+  useEffect(() => {
+    if (!rejecting) return;
+    const area = rejectAreaRef.current as unknown as { scrollIntoView?(o: object): void } | null;
+    area?.scrollIntoView?.({ block: "center", behavior: "smooth" });
+    rejectInputRef.current?.focus();
+  }, [rejecting, rejectNonce]);
 
   async function run(action: () => Promise<void>, success?: string) {
     if (!beginMutation()) return;
@@ -338,20 +307,7 @@ function NodeDetail({
       </View> : null}
 
       <View style={[styles.detailContent, embedded && styles.embeddedContent]}>
-        <View style={styles.detailHero}>
-          {!embedded ? <Text style={[styles.detailTitle, { color: colors.foreground }]}>{node.title}</Text> : null}
-          {node.goal.trim() ? (
-            <Text style={[styles.detailSummary, { color: colors.foregroundMuted }]}>目标：{node.goal}</Text>
-          ) : null}
-          {node.method.trim() ? (
-            <Text style={[styles.detailSummary, { color: colors.foregroundMuted }]}>方案：{node.method}</Text>
-          ) : null}
-          {dependencyTitles.length > 0 ? (
-            <Text style={[styles.bodyText, { color: colors.foregroundMuted }]}>
-              前置节点：{dependencyTitles.join("、")}
-            </Text>
-          ) : null}
-        </View>
+        <ReportTitle node={node} embedded={embedded} theme={theme} />
         {node.branch || branchWorkspaceId ? (
           <View style={styles.actionRow}>
             <Text style={[styles.bodyText, { color: colors.foregroundMuted }]}>⎇ {node.branch || "工作树"}</Text>
@@ -371,103 +327,70 @@ function NodeDetail({
           <Text style={[styles.bodyText, { color: colors.foreground }]}>验证：{node.verificationSummary}</Text>
         ) : null}
 
-        {reportSummary || screenshots.length > 0 || canReview ? (
+        {hasReport ? (
           <View testID="task-progress-map-report" style={styles.detailSection}>
-            <View style={styles.detailHeader}>
-              <Text style={[styles.sectionLabel, styles.flex, { color: colors.foregroundMuted }]}>验收报告</Text>
-              {screenshots.length > 0 ? (
-                <Text style={[styles.caption, { color: colors.foregroundMuted }]}>
-                  {screenshots.length} 张截图 · 点击放大
-                </Text>
-              ) : null}
-            </View>
-            {reportSummary || (canReview && !node.verificationSummary && screenshots.length === 0) ? (
-              <View style={[styles.reportSummaryBox, {
-                backgroundColor: colors.surface1,
-                borderColor: canReview ? REVIEW_COLOR : colors.border,
-              }]}>
-                <Text style={[styles.reportSummaryText, { color: colors.foreground }]}>
-                  {reportSummary || "暂无报告摘要"}
-                </Text>
-              </View>
-            ) : null}
-            {screenshots.length > 0 ? (
-              <View style={styles.screenshotList}>
-                {screenshots.map((shot, index) => (
-                  <ReportThumbnail key={`${shot.path}-${index}`} shot={shot} theme={theme} onOpen={onOpenLightbox} />
-                ))}
-              </View>
-            ) : null}
+            <VerdictBar
+              summary={reportSummary || (canReview ? "暂无报告摘要" : "")}
+              statuses={statuses}
+              leftoverCount={reportLeftovers(node.report)?.length ?? null}
+              theme={theme}
+            />
           </View>
         ) : null}
 
-        <View style={styles.detailSection}>
-          <View style={styles.detailHeader}>
-            <Text style={[styles.sectionLabel, styles.flex, { color: colors.foregroundMuted }]}>验收条件</Text>
-            <Text style={[styles.caption, { color: colors.foregroundMuted }]}>
-              {passed}/{node.acceptanceCriteria.length}
-            </Text>
-          </View>
-          {node.acceptanceCriteria.length === 0 ? (
-            <Text style={[styles.bodyText, { color: colors.foregroundMuted }]}>暂无验收条件</Text>
-          ) : (
-            <View style={styles.criteriaGroup}>
-              {node.acceptanceCriteria.map((criterion) => {
-                const manual = criterion.kind === "manual";
-                const isManualWaiting = manual && !criterion.passed;
-                const markColor = criterion.passed
-                  ? colors.statusSuccess : isGoal && isManualWaiting ? REVIEW_COLOR : colors.border;
-                const body = (
-                  <>
-                    <View style={[styles.checkbox, {
-                      borderColor: markColor,
-                      backgroundColor: criterion.passed ? colors.statusSuccess : "transparent",
-                    }]}>
-                      {criterion.passed ? <Text style={styles.checkboxMark}>✓</Text> : null}
-                    </View>
-                    <View style={styles.criterionBody}>
-                      <Text style={[styles.criterionText, {
-                        color: colors.foreground, opacity: criterion.passed ? 0.72 : 1,
-                      }]}>{criterion.text}</Text>
-                      {isManualWaiting && !sealed && (!isGoal || canReview) && !criterion.evidence ? (
-                        <Text style={[styles.manualHint, { color: isGoal ? REVIEW_COLOR : colors.foregroundMuted }]}>
-                          需你确认 · 点此勾选
-                        </Text>
-                      ) : null}
-                    </View>
-                  </>
-                );
-                return (
-                  <View key={criterion.id} style={[styles.criterionItem, { borderBottomColor: colors.border }]}>
-                    {manual && !sealed && (!isGoal || canReview) ? (
-                      <Pressable
-                        accessibilityRole="checkbox"
-                        accessibilityState={{ checked: criterion.passed, disabled: busy }}
-                        aria-checked={criterion.passed}
-                        disabled={busy}
-                        onPress={() => void run(() => onToggle(node, criterion))}
-                        style={styles.criterionRow}
-                      >
-                        {body}
-                      </Pressable>
-                    ) : (
-                      <View style={styles.criterionRow}>{body}</View>
-                    )}
-                    {criterion.evidence ? (
-                      <Text style={[styles.evidenceLine, { color: colors.foregroundMuted }]}>{criterion.evidence}</Text>
-                    ) : null}
-                  </View>
-                );
-              })}
-            </View>
-          )}
-        </View>
+        <ShotPlace
+          shots={screenshots}
+          shown={pick.shown}
+          indexes={stage.indexes}
+          pick={pick.pick}
+          noShot={stage.noShot}
+          theme={theme}
+          onPick={(n) => setPick((state) => pickFigure(state, n, node.acceptanceCriteria, screenshots))}
+          onOpen={onOpenLightbox}
+        />
+
+        {node.acceptanceCriteria.length === 0 ? (
+          <Text style={[styles.bodyText, { color: colors.foregroundMuted }]}>暂无验收条件</Text>
+        ) : (
+          <CriteriaList
+            node={node}
+            theme={theme}
+            statuses={statuses}
+            shots={screenshots}
+            selected={pick.selected}
+            onSelect={(index) => setPick((state) => selectRow(state, index, node.acceptanceCriteria, screenshots))}
+            busy={busy}
+            canConfirm={(criterion) => criterion.kind === "manual" && !sealed && (!isGoal || canReview)}
+            canReject={canReview}
+            onConfirm={(criterion) => void run(() => onToggle(node, criterion))}
+            onReject={(criterion, index) => {
+              const prefix = `【验收项 ${index + 1}：${criterion.text}】有问题：`;
+              setRejectionComment((current) => current.trim() ? `${current.trim()}\n${prefix}` : prefix);
+              setRejecting(true);
+              setRejectNonce((n) => n + 1);
+            }}
+          />
+        )}
+
+        <DetailsFold
+          key={`${node.id}-${hasReport}`}
+          node={node}
+          dependencyTitles={dependencyTitles}
+          summaryRest={reportSummary ? inferHeadline(reportSummary).rest : ""}
+          preview={preview}
+          leftovers={hasReport ? reportLeftovers(node.report) : null}
+          defaultOpen={!hasReport}
+          theme={theme}
+          onOpenLightbox={onOpenLightbox}
+        />
 
         {canReview ? (
-          <View testID="task-progress-map-review" style={styles.detailSection}>
+          <View ref={rejectAreaRef} testID="task-progress-map-review"
+            style={[styles.detailSection, styles.stickyActions, { backgroundColor: colors.surface0, borderTopColor: colors.border }]}>
             {rejecting ? (
               <View ref={paste.areaRef} collapsable={false} style={styles.detailSection}>
                 <TextInput
+                  ref={rejectInputRef}
                   autoFocus
                   testID="task-progress-map-rejection-input"
                   accessibilityLabel="打回意见"
@@ -487,7 +410,7 @@ function NodeDetail({
                         const caption = `打回图片 ${index + 1}`;
                         return (
                           <View key={id} style={{ marginTop: 5 }}>
-                            <Pressable accessibilityRole="button" accessibilityLabel={caption} onPress={() => onOpenLightbox(uri, caption)}>
+                            <Pressable accessibilityRole="button" accessibilityLabel={caption} onPress={() => onOpenLightbox([{ dataUrl: uri, caption }], 0)}>
                               <Image testID="task-progress-map-rejection-thumbnail" source={{ uri }}
                                 style={[styles.feedbackImage, { borderColor: colors.border }]} />
                             </Pressable>
@@ -618,7 +541,7 @@ function TaskProgressMapContent({
   const [anchor, setAnchor] = useState<{ id: string; lane: string; index: number } | null>(null);
   const [overrides, setOverrides] = useState(() => new Map<string, boolean>());
   const [updatedPlan, setUpdatedPlan] = useState<TaskPlan | null>(null);
-  const [lightbox, setLightbox] = useState<{ dataUrl: string; caption: string } | null>(null);
+  const [lightbox, setLightbox] = useState<{ items: LightboxItem[]; index: number } | null>(null);
   const [busy, setBusy] = useState(false);
   const busyRef = useRef(false);
   const currentPlan = updatedPlan && updatedPlan.revision > plan.revision ? updatedPlan : plan;
@@ -691,7 +614,7 @@ function TaskProgressMapContent({
   const graphProps = {
     workspaceId: currentPlan.taskRootWorkspaceId,
     theme, onReviewed, onOpenWorktree, onSendToLeader, applyPlan, busy, beginMutation, endMutation,
-    openLightbox: (dataUrl: string, caption: string) => setLightbox({ dataUrl, caption }),
+    openLightbox: (items: LightboxItem[], index: number) => setLightbox({ items, index }),
   };
   const reviewBadge = pendingCount > 0 ? (
     <Pressable
@@ -890,17 +813,12 @@ function TaskProgressMapContent({
 
       {lightbox ? (
         <Modal transparent animationType="fade" visible onRequestClose={() => setLightbox(null)}>
-          <Pressable
-            testID="task-progress-map-lightbox"
-            accessibilityRole="button"
-            accessibilityLabel="关闭截图"
-            onPress={() => setLightbox(null)}
-            style={styles.lightboxBackdrop}
-          >
-            <Image source={{ uri: lightbox.dataUrl }} resizeMode="contain" style={styles.lightboxImage} />
-            {lightbox.caption ? <Text style={styles.lightboxText}>{lightbox.caption}</Text> : null}
-            <Text style={styles.lightboxText}>点击任意处关闭</Text>
-          </Pressable>
+          <ReportLightbox
+            items={lightbox.items}
+            index={lightbox.index}
+            onIndex={(index) => setLightbox({ items: lightbox.items, index })}
+            onClose={() => setLightbox(null)}
+          />
         </Modal>
       ) : null}
     </View>
@@ -1048,7 +966,13 @@ function DeliveryGraph({
                           </View>
                         ) : null}
                         {isGoal && node.status === "pending_review" && node.reviewId && !isSelected ? (
-                          <Text style={[styles.reviewPromptLine, { color: REVIEW_COLOR }]}>查看验收报告 →</Text>
+                          <Text style={[styles.reviewPromptLine, { color: REVIEW_COLOR }]}>
+                            {node.preview ? "对照方案与验收报告 →" : "查看验收报告 →"}
+                          </Text>
+                        ) : isGoal && node.preview && !isSelected ? (
+                          <Text style={[styles.reviewPromptLine, { color: colors.accent }]}>
+                            {node.report ? "对照方案与验收报告 →" : "查看方案预览 →"}
+                          </Text>
                         ) : null}
                       </Pressable>
                     );
@@ -1271,7 +1195,8 @@ const styles = StyleSheet.create({
   activityRow: { flexDirection: "row", alignItems: "center", gap: 6 },
   caption: { fontSize: 11.5, lineHeight: 16 },
   bodyText: { fontSize: 12, lineHeight: 18 },
-  detailCard: { width: "100%", borderRadius: 8, borderWidth: 1, overflow: "hidden" },
+  // "clip" keeps the rounded corners without making the card a scroll container, so the sticky action bar anchors to the real scroller.
+  detailCard: { width: "100%", borderRadius: 8, borderWidth: 1, overflow: "clip" } as object,
   detailTopBar: {
     flexDirection: "row", alignItems: "center", gap: 8,
     paddingHorizontal: 14, minHeight: 38, borderBottomWidth: 1,
@@ -1285,6 +1210,7 @@ const styles = StyleSheet.create({
   detailSummary: { fontSize: 12.5, lineHeight: 20 },
   closeDetail: { fontSize: 16, fontWeight: "600" },
   detailSection: { gap: 8 },
+  stickyActions: { position: "sticky", bottom: 0, zIndex: 2, paddingVertical: 8, borderTopWidth: 1 } as object,
   sectionLabel: { fontSize: 11.5, fontWeight: "600" },
   reportSummaryBox: { paddingHorizontal: 12, paddingVertical: 10, borderRadius: 8, borderWidth: 1 },
   reportSummaryText: { fontSize: 12.5, lineHeight: 19 },
@@ -1312,7 +1238,8 @@ const styles = StyleSheet.create({
     borderWidth: 1, alignItems: "center", justifyContent: "center",
   },
   commentInput: { borderRadius: 8, borderWidth: 1, minHeight: 56, padding: 9, fontSize: 12.5, textAlignVertical: "top" },
-  screenshotList: { gap: 10 },
+  comparison: { flexDirection: "row", flexWrap: "wrap", gap: 12 },
+  comparisonPanel: { flexBasis: 190, flexGrow: 1, flexShrink: 1 },
   shotCard: { borderRadius: 8, borderWidth: 1, overflow: "hidden" },
   shotImage: { width: "100%", aspectRatio: 16 / 10 },
   shotPlaceholder: { width: "100%", height: 120, alignItems: "center", justifyContent: "center", padding: 10 },
