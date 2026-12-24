@@ -1003,6 +1003,9 @@ function useLeaderFeedNavigation({
   const scrollingToEnd = useRef(false);
   const pinned = useRef(false);
   const suppressedUntil = useRef(0);
+  // Where our own instant jump to the end landed; lets onScroll tell its (late) scroll event
+  // apart from the user's, when the feed has meanwhile grown from lazily rendered cards.
+  const endJump = useRef<{ top: number; height: number } | null>(null);
   const pendingSpy = useRef<ReturnType<typeof setTimeout> | null>(null);
   const spyBlocked = useRef(false);
   const keyBlocked = useRef(false);
@@ -1061,12 +1064,19 @@ function useLeaderFeedNavigation({
     };
   }, [getWebFeed]);
 
-  const selectCard = useCallback((workspaceId: string) => {
+  // Map focus only. visibleCardId (the composer's auto-@) is owned by visibleAutoReplyCardId,
+  // which resolves to null at the bottom of the feed; overwriting it here left the @ stuck there.
+  const focusCard = useCallback((workspaceId: string) => {
     activeCard.current = workspaceId;
     setCardId(workspaceId);
-    setVisibleCardId(workspaceId);
     selectWorkspace(workspaceId);
   }, [selectWorkspace]);
+
+  // Keyboard jump: the target card is the explicit focus even though the feed is mid-scroll.
+  const selectCard = useCallback((workspaceId: string) => {
+    focusCard(workspaceId);
+    setVisibleCardId(workspaceId);
+  }, [focusCard]);
 
   const syncCurrent = useCallback(() => {
     if (spyBlocked.current || Date.now() < suppressedUntil.current) return;
@@ -1076,8 +1086,8 @@ function useLeaderFeedNavigation({
     setVisibleCardId(visibleAutoReplyCardId(geometry));
     if (pinned.current) return;
     followingEnd.current = isFeedAtBottom(geometry);
-    if (current && current.workspaceId !== activeCard.current) selectCard(current.workspaceId);
-  }, [measureFeed, selectCard]);
+    if (current && current.workspaceId !== activeCard.current) focusCard(current.workspaceId);
+  }, [focusCard, measureFeed]);
 
   const scheduleSpy = useCallback((delay = LEADER_SCROLL_DEBOUNCE_MS) => {
     cancelSpy();
@@ -1094,10 +1104,12 @@ function useLeaderFeedNavigation({
     suppressedUntil.current = 0;
     scrollingToEnd.current = animated;
     scrollRef.current?.scrollToEnd({ animated });
+    const web = animated ? undefined : getWebFeed();
+    endJump.current = web ? { top: web.scrollTop, height: web.scrollHeight } : null;
     // A short feed or an already aligned viewport emits no scroll event.
     if (!animated && Platform.OS === "web") syncCurrent();
     scheduleSpy(animated ? 500 : FEED_SETTLE_MS);
-  }, [cancelSpy, scheduleSpy, scrollRef, syncCurrent]);
+  }, [cancelSpy, getWebFeed, scheduleSpy, scrollRef, syncCurrent]);
 
   const interruptScroll = useCallback(() => {
     pinned.current = false;
@@ -1120,6 +1132,13 @@ function useLeaderFeedNavigation({
       suppressedUntil.current = Math.max(suppressedUntil.current, Date.now() + FEED_SETTLE_MS);
       return;
     }
+    const jump = endJump.current;
+    if (jump && scrollTop !== jump.top) endJump.current = null;
+    else if (jump && followingEnd.current && scrollHeight > jump.height + 1) {
+      // Not a user scroll: the feed grew after our jump to the end, so follow it again.
+      scrollToEnd(false);
+      return;
+    }
     const bottom = isFeedAtBottom({ scrollTop, scrollHeight, viewport: { top: 0, bottom: height } });
     if (scrollingToEnd.current && !bottom) {
       scheduleSpy(FEED_SETTLE_MS);
@@ -1131,7 +1150,7 @@ function useLeaderFeedNavigation({
       cancelSpy();
       syncCurrent();
     } else scheduleSpy();
-  }, [cancelSpy, scheduleSpy, syncCurrent]);
+  }, [cancelSpy, scheduleSpy, scrollToEnd, syncCurrent]);
 
   // Follow new content only if the user was already reading the end. Deduplicate
   // layout notifications from multiple cards and ignore unchanged feed polls.

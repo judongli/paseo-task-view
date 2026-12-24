@@ -54,6 +54,12 @@ export function closestFeedCard(geometry: FeedGeometry): FeedCard | null {
  * selectable after scrolling up only a little.
  */
 export const NEAR_BOTTOM_THRESHOLD = 140;
+/** The band never exceeds this share of the viewport, so a small dock does not live inside it. */
+export const NEAR_BOTTOM_VIEWPORT_RATIO = 0.3;
+
+export function nearBottomBand(viewportHeight: number): number {
+  return Math.min(NEAR_BOTTOM_THRESHOLD, viewportHeight * NEAR_BOTTOM_VIEWPORT_RATIO);
+}
 
 export function distanceFromBottom({ viewport, scrollTop, scrollHeight }: Omit<FeedGeometry, "cards">): number {
   const range = scrollHeight - (viewport.bottom - viewport.top);
@@ -87,7 +93,7 @@ function lowestVisibleFeedCard({ cards, viewport }: FeedGeometry): FeedCard | nu
 export function visibleAutoReplyCardId(geometry: FeedGeometry): string | null {
   if (isFeedAtBottom(geometry)) return null;
   const nearBottom =
-    distanceFromBottom(geometry) <= NEAR_BOTTOM_THRESHOLD && geometry.scrollTop > TOP_THRESHOLD;
+    distanceFromBottom(geometry) <= nearBottomBand(geometry.viewport.bottom - geometry.viewport.top) && geometry.scrollTop > TOP_THRESHOLD;
   const card = nearBottom ? lowestVisibleFeedCard(geometry) : closestFeedCard(geometry);
   return card?.workspaceId ?? null;
 }

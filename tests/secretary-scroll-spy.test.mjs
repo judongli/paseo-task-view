@@ -7,6 +7,7 @@ import {
   leaderShortcutDirection,
   visibleAutoReplyCardId,
   distanceFromBottom,
+  nearBottomBand,
 } from "../client/secretary-scroll-spy.ts";
 
 const card = (workspaceId, top, bottom) => ({ workspaceId, top, bottom });
@@ -181,15 +182,17 @@ test("auto reply target is null away from the bottom when no Leader card is visi
   assert.equal(visibleAutoReplyCardId(geometry), null);
 });
 
-// Viewport 100px; content 1000px: tall 550px card then a 120px short card at the very end.
-const tallThenShort = (fromBottom) => {
-  const scrollHeight = 1000;
-  const scrollTop = scrollHeight - 100 - fromBottom;
-  return feed([card("tall", 300 - scrollTop, 850 - scrollTop), card("short", 880 - scrollTop, 1000 - scrollTop)], scrollTop, scrollHeight);
+// Viewport 500px (band = min(140, 150) = 140); content 1500px: tall 850px card then a 120px short card at the very end.
+const tallThenShort = (fromBottom, viewportHeight = 500) => {
+  const scrollHeight = 1500;
+  const scrollTop = scrollHeight - viewportHeight - fromBottom;
+  const cards = [card("tall", 500 - scrollTop, 1350 - scrollTop), card("short", 1380 - scrollTop, 1500 - scrollTop)];
+  return { cards, scrollTop, scrollHeight, viewport: { top: 0, bottom: viewportHeight } };
 };
 
 test("near-bottom band picks the short last card instead of the tall one above", () => {
   assert.equal(distanceFromBottom(tallThenShort(40)), 40);
+  assert.equal(nearBottomBand(500), 140);
   for (const fromBottom of [0, 20]) assert.equal(visibleAutoReplyCardId(tallThenShort(fromBottom)), null);
   // tall card fills most of the viewport, so closestFeedCard alone would pick it
   assert.equal(closestFeedCard(tallThenShort(100))?.workspaceId, "tall");
@@ -198,9 +201,20 @@ test("near-bottom band picks the short last card instead of the tall one above",
     assert.equal(isFeedAtBottom(geometry), false);
     assert.equal(visibleAutoReplyCardId(geometry), "short", `fromBottom=${fromBottom}`);
   }
-  // 140px up the short card has scrolled out of view, so only the tall one is left
-  assert.equal(visibleAutoReplyCardId(tallThenShort(140)), "tall");
+  // 140px up the short card is at the band edge; past it only the tall one is left
   assert.equal(visibleAutoReplyCardId(tallThenShort(200)), "tall");
+});
+
+test("near-bottom band scales with the viewport: a small dock returns to the Secretary sooner", () => {
+  assert.equal(nearBottomBand(190), 57);
+  assert.equal(nearBottomBand(1000), 140);
+  // 190px dock: 80px from the bottom is outside the 57px band, so the closest card wins
+  assert.equal(visibleAutoReplyCardId(tallThenShort(80, 190)), closestFeedCard(tallThenShort(80, 190))?.workspaceId);
+  assert.equal(visibleAutoReplyCardId(tallThenShort(40, 190)), "short");
+  assert.equal(visibleAutoReplyCardId(tallThenShort(20, 190)), null);
+  // 900px page: 120px from the bottom still sits inside the (capped) 140px band
+  assert.equal(distanceFromBottom(tallThenShort(120, 900)) <= nearBottomBand(900), true);
+  assert.equal(visibleAutoReplyCardId(tallThenShort(60, 900)), "short");
 });
 
 test("auto reply target stays on the Secretary for a feed shorter than one screen", () => {
