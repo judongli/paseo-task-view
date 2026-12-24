@@ -15,10 +15,11 @@ import {
   type Thing,
 } from "../shared/route-contracts";
 import { PROJECTED_GOAL_ID, projectGoal, projectStep } from "../shared/route-projection";
-import { ReportLightbox, ReportMarkdown, type LightboxItem } from "./acceptance-report";
+import { DetailsFold, ReportLightbox, ReportMarkdown, type LightboxItem } from "./acceptance-report";
 import { DetailAction, NodeDetail, REVIEW_COLOR } from "./node-detail";
 import { RouteContextMenu, type RouteMenuAction, type RouteMenuTarget } from "./route-context-menu";
-import { buildLedger, type LedgerRow } from "./route-ledger";
+import { buildLedger, decisionSections, type LedgerRow } from "./route-ledger";
+import type { DecisionSection } from "./route-ledger";
 import { RouteTimeline } from "./route-steps";
 import { splitNotDoing } from "./report-text";
 
@@ -227,10 +228,11 @@ function RoutePanelContent({ book, theme, liveActivityLabel, onReviewed, onBookC
     ? (message: string) => onSendToLeader(`事「${selected.title}」（thingId: ${selected.id}） · ${message}`)
     : onSendToLeader;
 
-  const detailFor = (thing: Thing, node: PlanNode, sealed: boolean, embedded: boolean) => (
+  const detailFor = (thing: Thing, node: PlanNode, sealed: boolean, embedded: boolean, decisions?: DecisionSection[]) => (
     <NodeDetail
       key={JSON.stringify([thing.id, node.id, node.reviewId])}
       node={node}
+      decisions={decisions}
       embedded={embedded}
       theme={theme}
       dependencyTitles={[]}
@@ -346,7 +348,9 @@ function RoutePanelContent({ book, theme, liveActivityLabel, onReviewed, onBookC
               busy={busy}
               onMenu={(event) => openMenu(event, selected)}
               renderStepDetail={(step) => detailFor(selected, stepNode(selected, step), step.status === "done", true)}
-              renderReport={() => detailFor(selected, goalNode(selected), selected.reviewStatus === "accepted", true)}
+              foldNode={goalNode(selected)}
+              onOpenLightbox={openLightbox}
+              renderReport={() => detailFor(selected, goalNode(selected), selected.reviewStatus === "accepted", true, decisionSections(selected))}
             />
           ) : null}
         </ScrollView>
@@ -378,7 +382,7 @@ function RoutePanelContent({ book, theme, liveActivityLabel, onReviewed, onBookC
 
 function RouteOfThing({
   thing, theme, liveActivityLabel, expanded, onToggleStep, methodOpen, onToggleMethod,
-  warning, busy, onMenu, renderStepDetail, renderReport,
+  warning, busy, onMenu, renderStepDetail, renderReport, foldNode, onOpenLightbox,
 }: {
   thing: Thing;
   theme: PluginTheme;
@@ -392,11 +396,14 @@ function RouteOfThing({
   onMenu: (event: React.MouseEvent) => void;
   renderStepDetail: (step: Step) => React.ReactNode;
   renderReport: () => React.ReactNode;
+  foldNode: PlanNode;
+  onOpenLightbox: (items: LightboxItem[], index: number) => void;
 }) {
   const { colors } = theme;
   const split = useMemo(() => splitNotDoing(thing.method), [thing.method]);
   const hasMethod = Boolean(split.plan.trim() || split.notDoing.length);
   const showReport = thing.reviewStatus !== "none" || Boolean(thing.report);
+  const decisions = useMemo(() => decisionSections(thing), [thing]);
   const closedNote = thing.closedAt && thing.closeReason !== "paused" ? "已收起" : null;
   return (
     <View testID={`route-of-${thing.id}`} style={[styles.route, { borderTopColor: colors.border }]}>
@@ -466,6 +473,17 @@ function RouteOfThing({
           ) : null}
           {renderReport()}
         </View>
+      ) : decisions.length ? (
+        <DetailsFold
+          node={foldNode}
+          dependencyTitles={[]}
+          summaryRest=""
+          leftovers={null}
+          briefShown
+          decisions={decisions}
+          theme={theme}
+          onOpenLightbox={onOpenLightbox}
+        />
       ) : null}
     </View>
   );

@@ -3,6 +3,7 @@ import {
   stepWaitingNotes,
   thingLedgerStatus,
   LEDGER_LABEL,
+  stripDecisionPrefix,
   type Decision,
   type LedgerStatus,
   type RouteBook,
@@ -127,7 +128,30 @@ export function groupDecisions(thing: Pick<Thing, "steps" | "decisions">): Group
 
 export function decisionLine(decision: Decision): string {
   const date = formatDecisionDate(decision.at);
-  return date ? `${date} 定：${decision.text}` : `定：${decision.text}`;
+  return date ? `${date} 定：${stripDecisionPrefix(decision.text)}` : `定：${stripDecisionPrefix(decision.text)}`;
+}
+
+export interface DecisionSection {
+  key: string;
+  /** "第 N 步 · 标题", or "未归步骤" for decisions that name no live step. */
+  heading: string;
+  lines: string[];
+}
+
+/** Decisions grouped by step (route order, oldest first within a step); unattached ones come last. */
+export function decisionSections(thing: Pick<Thing, "steps" | "decisions">): DecisionSection[] {
+  const { byStep, loose } = groupDecisions(thing);
+  const byTime = (list: readonly Decision[]) =>
+    list.map((d, i) => ({ d, i, t: Date.parse(d.at) }))
+      .sort((a, b) => (Number.isFinite(a.t) && Number.isFinite(b.t) && a.t !== b.t ? a.t - b.t : a.i - b.i))
+      .map(({ d }) => decisionLine(d));
+  const sections: DecisionSection[] = [];
+  thing.steps.forEach((step, index) => {
+    const list = byStep.get(step.id);
+    if (list?.length) sections.push({ key: step.id, heading: `第 ${index + 1} 步 · ${step.title}`, lines: byTime(list) });
+  });
+  if (loose.length) sections.push({ key: "__loose", heading: "未归步骤", lines: byTime(loose) });
+  return sections;
 }
 
 export type StepTone = Step["status"];

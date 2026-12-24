@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { buildLedger, closeNote, groupDecisions, progressText, thingIdleDays, decisionLine } from "../client/route-ledger.ts";
+import { buildLedger, closeNote, groupDecisions, progressText, thingIdleDays, decisionLine, decisionSections } from "../client/route-ledger.ts";
 
 const DAY = 86_400_000;
 const NOW = Date.parse("2026-12-23T12:00:00Z");
@@ -63,4 +63,24 @@ test("decisions attach to their step; unknown or missing steps are loose", () =>
   assert.deepEqual(byStep.get("b").map((d) => d.text), ["挂步骤"]);
   assert.deepEqual(loose.map((d) => d.text), ["没挂", "旧步骤"]);
   assert.equal(decisionLine(t.decisions[0]), "12/20 定：挂步骤");
+});
+
+test("decision sections follow route order, sort by time, and park loose ones last", () => {
+  const t = thing("x", { steps: [step("a", "done"), step("b", "todo")], decisions: [
+    { at: "2026-12-21T10:00:00", text: "b晚", stepId: "b" },
+    { at: "2026-12-20T10:00:00", text: "没挂" },
+    { at: "2026-12-19T10:00:00", text: "b早", stepId: "b" },
+    { at: "2026-12-18T10:00:00", text: "a1", stepId: "a" },
+  ] });
+  const sections = decisionSections(t);
+  assert.deepEqual(sections.map((s) => s.heading), ["第 1 步 · 步骤a", "第 2 步 · 步骤b", "未归步骤"]);
+  assert.deepEqual(sections[1].lines, ["12/19 定：b早", "12/21 定：b晚"]);
+  assert.deepEqual(decisionSections(thing("y")), []);
+});
+
+test("decisionLine drops a date prefix the writer already typed", () => {
+  for (const text of ["12/23 定：推进", "12/23 定:推进", " 1/5 定： 推进"]) {
+    assert.equal(decisionLine({ at: "2026-12-23T10:00:00", text }), "12/23 定：推进");
+  }
+  assert.equal(decisionLine({ at: "2026-12-23T10:00:00", text: "定了就这样" }), "12/23 定：定了就这样");
 });

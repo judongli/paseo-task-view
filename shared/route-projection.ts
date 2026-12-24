@@ -9,7 +9,7 @@ import {
   type TaskPlan,
   type TaskPlanSummary,
 } from "./plan-contracts";
-import { defaultFocusThing, type RouteBook, type Step, type StepStatus, type Thing } from "./route-contracts";
+import { defaultFocusThing, stripDecisionPrefix, type RouteBook, type Step, type StepStatus, type Thing } from "./route-contracts";
 
 /**
  * Read-only projection of a route book onto the legacy delivery/node shape, so the existing
@@ -36,7 +36,7 @@ function formatDecisionDate(at: string): string {
 function decisionNotes(thing: Thing, stepId: string | null): string | null {
   const lines = thing.decisions
     .filter((decision) => (decision.stepId ?? null) === stepId)
-    .map((decision) => `${formatDecisionDate(decision.at)} 定：${decision.text}`);
+    .map((decision) => `${formatDecisionDate(decision.at)} 定：${stripDecisionPrefix(decision.text)}`);
   return lines.length ? lines.join("\n") : null;
 }
 

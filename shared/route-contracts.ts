@@ -67,6 +67,11 @@ export const decisionSchema = z.object({
   text: z.string().min(1),
   stepId: z.string().min(1).nullish(),
 });
+/** Drop a leading "MM/DD 定：" the writer already typed; the view adds its own date. */
+export function stripDecisionPrefix(text: string): string {
+  const stripped = text.trim().replace(/^\d{1,2}[/-]\d{1,2}\s*定\s*[:：]\s*/, "");
+  return stripped || text.trim();
+}
 export type Decision = z.infer<typeof decisionSchema>;
 
 const thingIdSchema = z.string().trim().min(1);

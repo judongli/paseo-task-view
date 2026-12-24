@@ -3,7 +3,7 @@ import { Pressable, StyleSheet, Text, View } from "react-native";
 import type { PluginTheme } from "@getpaseo/plugin";
 import type { Step, Thing } from "../shared/route-contracts";
 import { PulseDot } from "./node-detail";
-import { assignmentLabel, decisionLine, groupDecisions } from "./route-ledger";
+import { assignmentLabel, groupDecisions } from "./route-ledger";
 
 const DOT = 14;
 
@@ -30,24 +30,11 @@ function StepDot({ status, theme }: { status: Step["status"]; theme: PluginTheme
   );
 }
 
-function DecisionLines({ lines, theme }: { lines: string[]; theme: PluginTheme }) {
-  if (!lines.length) return null;
-  return (
-    <View style={styles.decisions}>
-      {lines.map((line, index) => (
-        <View key={index} style={[styles.decision, { borderLeftColor: theme.colors.accent, backgroundColor: theme.colors.surface1 }]}>
-          <Text style={[styles.body, { color: theme.colors.foreground }]}>{line}</Text>
-        </View>
-      ))}
-    </View>
-  );
-}
-
-function StepRow({ step, index, last, decisions, expanded, live, theme, onToggle, children }: {
+function StepRow({ step, index, last, decisionCount, expanded, live, theme, onToggle, children }: {
   step: Step;
   index: number;
   last: boolean;
-  decisions: string[];
+  decisionCount: number;
   expanded: boolean;
   live: string | null | undefined;
   theme: PluginTheme;
@@ -85,6 +72,7 @@ function StepRow({ step, index, last, decisions, expanded, live, theme, onToggle
             {step.acceptanceCriteria.length ? (
               <Text numberOfLines={expanded ? undefined : 2} style={[styles.handoff, { color: colors.foregroundMuted }]}>
                 怎么验：{step.acceptanceCriteria.map((c) => `${c.passed ? "✓ " : ""}${c.text}`).join(" · ")}
+                {decisionCount ? <Text style={styles.faint}> · {decisionCount} 条决定</Text> : null}
               </Text>
             ) : null}
           </View>
@@ -96,7 +84,6 @@ function StepRow({ step, index, last, decisions, expanded, live, theme, onToggle
         {step.status === "failed" && step.failureReason && !expanded ? (
           <Text style={[styles.body, { color: colors.statusDanger }]}>未通过：{step.failureReason}</Text>
         ) : null}
-        <DecisionLines lines={decisions} theme={theme} />
         {step.waitingOnUser?.trim() ? (
           <View
             testID={`route-step-waiting-${step.id}`}
@@ -130,7 +117,7 @@ function StepRow({ step, index, last, decisions, expanded, live, theme, onToggle
   );
 }
 
-/** The vertical footprints of one thing: each step with what it hands over, what was decided, what waits on the user. */
+/** The vertical footprints of one thing: each step with what it hands over, how many decisions were made, what waits on the user. */
 export function RouteTimeline({ thing, theme, liveActivityLabel, expanded, onToggle, renderDetail }: {
   thing: Thing;
   theme: PluginTheme;
@@ -139,8 +126,7 @@ export function RouteTimeline({ thing, theme, liveActivityLabel, expanded, onTog
   onToggle: (stepId: string) => void;
   renderDetail: (step: Step, index: number) => React.ReactNode;
 }) {
-  const { colors } = theme;
-  const { byStep, loose } = useMemo(() => groupDecisions(thing), [thing]);
+  const { byStep } = useMemo(() => groupDecisions(thing), [thing]);
   return (
     <View testID="route-timeline">
       {thing.steps.map((step, index) => (
@@ -149,7 +135,7 @@ export function RouteTimeline({ thing, theme, liveActivityLabel, expanded, onTog
           step={step}
           index={index}
           last={index === thing.steps.length - 1}
-          decisions={(byStep.get(step.id) ?? []).map(decisionLine)}
+          decisionCount={byStep.get(step.id)?.length ?? 0}
           expanded={expanded.has(step.id) !== (step.status === "doing")}
           live={liveActivityLabel}
           theme={theme}
@@ -158,12 +144,6 @@ export function RouteTimeline({ thing, theme, liveActivityLabel, expanded, onTog
           {renderDetail(step, index)}
         </StepRow>
       ))}
-      {loose.length ? (
-        <View testID="route-loose-decisions" style={styles.loose}>
-          <Text style={[styles.looseLabel, { color: colors.foregroundMuted }]}>其他决定</Text>
-          <DecisionLines lines={loose.map(decisionLine)} theme={theme} />
-        </View>
-      ) : null}
     </View>
   );
 }
@@ -184,13 +164,10 @@ const styles = StyleSheet.create({
   chevron: { fontSize: 14, lineHeight: 19 },
   body: { fontSize: 12.5, lineHeight: 18 },
   small: { fontSize: 11.5, lineHeight: 16 },
-  decisions: { gap: 3 },
-  decision: { borderLeftWidth: 3, paddingLeft: 8, paddingRight: 6, paddingVertical: 3, borderRadius: 3 },
+  faint: { opacity: 0.6 },
   waiting: { borderWidth: 1, borderRadius: 9, paddingHorizontal: 10, paddingVertical: 7, gap: 2 },
   waitingLabel: { fontSize: 11, fontWeight: "700", letterSpacing: 0.5 },
   assignments: { gap: 2 },
   assignment: { flexDirection: "row", alignItems: "center", gap: 8 },
   detail: { paddingTop: 2 },
-  loose: { gap: 5, paddingTop: 6 },
-  looseLabel: { fontSize: 11, fontWeight: "700", letterSpacing: 0.5 },
 });

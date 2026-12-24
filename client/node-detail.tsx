@@ -7,6 +7,7 @@ import {
   CriteriaList, DetailsFold, ReportTitle, ShotPlace, VerdictBar, criterionStatus,
   reportLeftovers, type OpenLightbox,
 } from "./acceptance-report";
+import type { DecisionSection } from "./route-ledger";
 import { initPick, pickFigure, selectRow, stageView } from "./report-pick";
 import { inferHeadline } from "./report-text";
 import { useReviewImagePaste } from "./review-image-paste";
@@ -176,6 +177,7 @@ export function NodeDetail({
   endMutation,
   onToggle,
   onReview,
+  decisions,
 }: {
   node: PlanNode;
   embedded: boolean;
@@ -191,6 +193,7 @@ export function NodeDetail({
   endMutation: () => void;
   onToggle: (node: PlanNode, criterion: AcceptanceCriterion) => Promise<void>;
   onReview: (node: PlanNode, approved: boolean, comment?: string, images?: ReviewImage[]) => Promise<void>;
+  decisions?: DecisionSection[];
 }) {
   const [rejecting, setRejecting] = useState(false);
   const paste = useReviewImagePaste(rejecting && !busy);
@@ -337,6 +340,7 @@ export function NodeDetail({
           leftovers={hasReport ? reportLeftovers(node.report) : null}
           defaultOpen={!hasReport}
           briefShown
+          decisions={decisions}
           theme={theme}
           onOpenLightbox={onOpenLightbox}
         />

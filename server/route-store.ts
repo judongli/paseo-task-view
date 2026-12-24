@@ -30,6 +30,7 @@ import {
   type Step,
   type StepActionInput,
   stepActionInputSchema,
+  stripDecisionPrefix,
   type StepInput,
   type SubmitThingReviewInput,
   type Thing,
@@ -663,7 +664,7 @@ export class RouteStore {
       const now = new Date().toISOString();
       const updated: Thing = {
         ...thing,
-        decisions: [...thing.decisions, { at: now, text: input.text, stepId: input.stepId ?? null }],
+        decisions: [...thing.decisions, { at: now, text: stripDecisionPrefix(input.text), stepId: input.stepId ?? null }],
         updatedAt: now,
       };
       return { things: RouteStore.replace(current, updated), result: thing.id };

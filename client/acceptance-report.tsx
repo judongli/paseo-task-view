@@ -12,6 +12,7 @@ import {
   countStatuses, criterionStatus, inferHeadline, parseReportBlocks,
   splitNotDoing, type CriterionStatus,
 } from "./report-text";
+import type { DecisionSection } from "./route-ledger";
 import { parseInlineMarkdown as parseInlineText, type InlineToken } from "./memo-markdown";
 
 const FOCUS_RING_OUTSET = 3;
@@ -94,7 +95,7 @@ export function ReportTitle({ node, embedded, theme }: { node: PlanNode; embedde
 }
 
 /** Everything that used to be a wall of text, folded away by default. */
-export function DetailsFold({ node, dependencyTitles, summaryRest, preview, leftovers, theme, onOpenLightbox, defaultOpen = false, briefShown = false }: {
+export function DetailsFold({ node, dependencyTitles, summaryRest, preview, leftovers, theme, onOpenLightbox, defaultOpen = false, briefShown = false, decisions }: {
   node: PlanNode;
   dependencyTitles: string[];
   summaryRest: string;
@@ -105,6 +106,8 @@ export function DetailsFold({ node, dependencyTitles, summaryRest, preview, left
   defaultOpen?: boolean;
   /** The step's goal and method already sit in the node brief above; don't repeat them here. */
   briefShown?: boolean;
+  /** Decision log grouped by step; folded in here instead of cluttering the route trunk. */
+  decisions?: DecisionSection[];
 }) {
   const { colors } = theme;
   const [open, setOpen] = useState(defaultOpen);
@@ -118,7 +121,7 @@ export function DetailsFold({ node, dependencyTitles, summaryRest, preview, left
         onPress={() => setOpen((v) => !v)}
         style={styles.foldHead}
       >
-        <Text style={[styles.label, styles.flex, { color: colors.foregroundMuted }]}>细节 · 方案、不做、前置、遗留</Text>
+        <Text style={[styles.label, styles.flex, { color: colors.foregroundMuted }]}>细节 · 方案、不做、前置、遗留{decisions?.length ? "、决定" : ""}</Text>
         <Text style={[styles.small, { color: colors.foregroundMuted }]}>{open ? "收起 ▴" : "展开 ▾"}</Text>
       </Pressable>
       {open ? (
@@ -164,6 +167,23 @@ export function DetailsFold({ node, dependencyTitles, summaryRest, preview, left
             </View>
           ) : null}
           <Leftovers items={leftovers} theme={theme} />
+          {decisions?.length ? (
+            <View testID="report-decisions" style={styles.decisionLog}>
+              <Text style={[styles.label, { color: colors.foregroundMuted }]}>
+                决定记录（{decisions.reduce((n, g) => n + g.lines.length, 0)}）
+              </Text>
+              {decisions.map((group) => (
+                <View key={group.key} style={styles.decisionGroup}>
+                  <Text style={[styles.small, { color: colors.foregroundMuted, fontWeight: "700" }]}>{group.heading}</Text>
+                  {group.lines.map((line, i) => (
+                    <View key={i} style={[styles.decisionLine, { borderLeftColor: colors.accent, backgroundColor: colors.surface1 }]}>
+                      <Text style={[styles.small, { color: colors.foreground, fontSize: 12.5, lineHeight: 18 }]}>{line}</Text>
+                    </View>
+                  ))}
+                </View>
+              ))}
+            </View>
+          ) : null}
         </View>
       ) : null}
     </View>
@@ -594,6 +614,9 @@ const styles = StyleSheet.create({
   placeCaption: { height: 18 },
   fold: { borderWidth: 1, borderRadius: 10 },
   foldHead: { flexDirection: "row", alignItems: "center", gap: 8, paddingHorizontal: 11, paddingVertical: 8 },
+  decisionLog: { gap: 8 },
+  decisionGroup: { gap: 3 },
+  decisionLine: { borderLeftWidth: 3, paddingLeft: 8, paddingRight: 6, paddingVertical: 3, borderRadius: 3 },
   foldBody: { paddingHorizontal: 11, paddingBottom: 11, gap: 9, minWidth: 0 },
   criterionTitleRow: { flexDirection: "row", gap: 7, alignItems: "flex-start", flexWrap: "wrap" },
   criterionTitle: { fontSize: 13, lineHeight: 19 },
