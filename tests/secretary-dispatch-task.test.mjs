@@ -69,7 +69,7 @@ test("secretary dispatch creates the workspace before launching a parentless for
       title,
       background: false,
       config: { provider: "claude/example-selected", modeId: "example-mode", thinkingOptionId: "example-depth" },
-      prompt: initialPrompt,
+      prompt: `【派活方式 · execute】查证后直接答复，明确的小操作办完就回报，都不建图。途中发现需要改东西或有取舍，先和用户聊方案。\n\n${initialPrompt}`,
     }],
   ]);
   assert.deepEqual(result, {
@@ -77,7 +77,7 @@ test("secretary dispatch creates the workspace before launching a parentless for
   });
 });
 
-test("old path/title dispatch creates an idle Leader with the configured defaults and adds it to Agenda", async () => {
+test("old path/title dispatch creates an idle Leader with the configured defaults without mutating Agenda", async () => {
   const { calls, dispatch } = fixture({
     defaultProvider: "codex",
     agentProfiles: [
@@ -86,7 +86,7 @@ test("old path/title dispatch creates an idle Leader with the configured default
     ],
   });
   const result = await dispatch({ projectPath, title });
-  assert.deepEqual(calls.map(([op]) => op), ["workspace", "leader", "agenda"]);
+  assert.deepEqual(calls.map(([op]) => op), ["workspace", "leader"]);
   const [, leader] = calls[1];
   assert.equal(leader.background, false);
   assert.equal(leader.parent, undefined);
@@ -95,7 +95,6 @@ test("old path/title dispatch creates an idle Leader with the configured default
   assert.deepEqual(leader.config, {
     provider: "codex/example-default", modeId: "example-mode", thinkingOptionId: "example-depth",
   });
-  assert.equal(calls[2][1].workspaceId, workspaceId);
   assert.deepEqual(result, {
     ok: true, workspaceId, title, leaderAgentId: leaderId, provider: "codex", model: "example-default", started: false,
   });
@@ -119,6 +118,7 @@ async function assertRegisteredHooks() {
   const {
     SECRETARY_SAVED_PROMPT_LABEL, SECRETARY_SAVED_PROMPT_VERSION,
     SECRETARY_DISPATCH_GUIDANCE, SECRETARY_TASK_CONTEXT_GUIDANCE, SECRETARY_LEADER_MESSAGE_GUIDANCE,
+    SECRETARY_TODO_DOC_GUIDANCE,
   } = await import("./server/secretary-agent.ts");
   const { selectSecretaryLeaders } = await import("./server/secretary-directory.ts");
   const { SECRETARY_ROLE_LABEL, SECRETARY_ROLE_VALUE } = await import("./shared/secretary-contracts.ts");
@@ -188,14 +188,18 @@ async function assertRegisteredHooks() {
       assert.ok(SECRETARY_DISPATCH_GUIDANCE && secretary.appendSystemPrompt.some((prompt) =>
         prompt.includes(SECRETARY_DISPATCH_GUIDANCE)),
       `an existing saved secretary receives dispatch guidance on ${reason} hook replay`);
-      for (const version of ["true", "2", "4", SECRETARY_SAVED_PROMPT_VERSION]) {
+      for (const version of ["true", "2", "4", "5", "6", "7", SECRETARY_SAVED_PROMPT_VERSION]) {
         const launch = await open({ request: {
           ...savedSecretary, reason, labels: { ...savedSecretary.labels, [SECRETARY_SAVED_PROMPT_LABEL]: version },
         } }, { paseo, signal });
         assert.ok(launch.tools.some(({ name }) => name === "secretary_read_task_plan"));
+        assert.ok(launch.tools.some(({ name }) => name === "secretary_todo_read"));
+        assert.ok(launch.tools.some(({ name }) => name === "secretary_todo_write"));
         assert.ok(!launch.tools.some(({ name }) => name === "leader_message_secretary"));
         assert.equal(launch.appendSystemPrompt.includes(SECRETARY_TASK_CONTEXT_GUIDANCE), version === "true" || version === "2");
-        assert.equal(launch.appendSystemPrompt.includes(SECRETARY_LEADER_MESSAGE_GUIDANCE), version !== SECRETARY_SAVED_PROMPT_VERSION);
+        assert.equal(launch.appendSystemPrompt.includes(SECRETARY_LEADER_MESSAGE_GUIDANCE), version === "true" || version === "2" || version === "4");
+        assert.equal(launch.appendSystemPrompt.includes(SECRETARY_TODO_DOC_GUIDANCE), !["6", "7", SECRETARY_SAVED_PROMPT_VERSION].includes(version));
+        assert.equal(launch.appendSystemPrompt.includes(SECRETARY_DISPATCH_GUIDANCE), version !== SECRETARY_SAVED_PROMPT_VERSION);
       }
     }
     const dispatch = secretary.tools.find(({ name }) => name === "secretary_dispatch_task");
@@ -206,23 +210,27 @@ async function assertRegisteredHooks() {
     assert.equal((result.structuredContent ?? JSON.parse(result.text)).leaderAgentId, leaderId);
     assert.equal(leaderLaunch?.background, false);
     assert.equal(leaderLaunch.labels["paseo.parent-agent-id"], undefined);
-    assert.deepEqual(dispatchedPrompts, [initialPrompt]);
-    assert.match(leaderLaunch.appendSystemPrompt.join("\n"), /task_map_create_delivery/);
+    assert.match(dispatchedPrompts[0], /^【派活方式 · execute】.*\n\nReview the project documentation\.$/);
+    assert.match(leaderLaunch.appendSystemPrompt.join("\n"), /task_map_create/);
     assert.match(leaderLaunch.appendSystemPrompt.join("\n"), /list_profiles/);
     assert.doesNotMatch(leaderLaunch.appendSystemPrompt.join("\n"), /Example profile/);
-    for (const name of ["task_map_get", "task_map_create_delivery", "task_map_upsert_nodes", "task_map_start_node", "task_map_verify_node", "task_map_submit_review", "leader_message_secretary"]) {
+    for (const name of ["task_map_get", "task_map_create", "task_map_plan", "task_map_step", "task_map_decide", "task_map_submit_review", "task_map_close", "leader_message_secretary"]) {
       assert.ok(leaderLaunch.tools.some((tool) => tool.name === name), name);
     }
     assert.ok(leaderLaunch.tools.every(({ name }) => name.startsWith("task_map_") || name === "leader_message_secretary"));
     const child = { id: "worker", workspaceId: rootId, labels: { "paseo.parent-agent-id": leaderId } };
     agents.push(child);
-    assert.equal((await open({
+    const noLeaderLaunch = (result, message) => {
+      // The only allowed change is dropping the Leader's task-map metadata key.
+      assert.ok(!result || (result.tools.length === 0 && !result.metadata?.["paseo-task-view.taskMap"]), message);
+    };
+    noLeaderLaunch(await open({
       request: { ...leaderLaunch, agentId: child.id, labels: child.labels, tools: [] },
-    }, { paseo, signal })), undefined, "Workers must not inherit Leader tools");
+    }, { paseo, signal }), "Workers must not inherit Leader tools");
     workspaces.push({ id: "child-task", parentWorkspaceId: rootId });
-    assert.equal(await open({
+    noLeaderLaunch(await open({
       request: { ...leaderLaunch, workspaceId: "child-task", tools: [] },
-    }, { paseo, signal }), undefined, "Agents in child workspaces must not inherit Leader tools");
+    }, { paseo, signal }), "Agents in child workspaces must not inherit Leader tools");
     const unknownWorkspaceLaunch = await open({
       request: { ...leaderLaunch, workspaceId: "missing-task", tools: [] },
     }, { paseo, signal });
@@ -249,4 +257,30 @@ test("registered plugin hooks give only top-level Leaders the plan and Secretary
   });
   assert.ifError(result.error);
   assert.equal(result.status, 0, result.stderr || result.stdout);
+});
+
+test("dispatch validates mode before creating a workspace and keeps it separate from modeId", async () => {
+  const { calls, dispatch } = fixture({ defaultProvider: "codex" });
+  const input = { projectPath, title, initialPrompt: "背景与约定", model: "example-default", modeId: "provider-mode" };
+  for (const mode of ["", "plan", null, 1]) await assert.rejects(dispatch({ ...input, mode }));
+  assert.equal(calls.length, 0);
+  for (const [mode, rule] of Object.entries({
+    execute: /查证.*小操作.*不建图.*有取舍.*聊方案/,
+    propose: /带预览的方案.*用户点头后再执行/,
+    research: /简短调研.*用户讨论.*propose/,
+  })) {
+    await dispatch({ ...input, mode });
+    const { prompt, config } = calls.at(-1)[1];
+    assert.ok(prompt.startsWith(`【派活方式 · ${mode}】`));
+    assert.match(prompt.split("\n")[0], rule);
+    assert.equal(prompt.split("\n\n")[1], input.initialPrompt);
+    assert.equal(config.modeId, input.modeId);
+  }
+});
+
+test("Secretary selects a single Leader and supplies task history, preferences and fixed details", async () => {
+  const { SECRETARY_SYSTEM_PROMPT } = await import("../server/secretary-agent.ts");
+  assert.match(SECRETARY_SYSTEM_PROMPT, /跨项目.*一位负责人.*默认不互发消息/);
+  assert.match(SECRETARY_SYSTEM_PROMPT, /查证答复.*小操作选 execute.*做出东西的选 propose.*排障、定规则、架构设计选 research/);
+  assert.match(SECRETARY_SYSTEM_PROMPT, /initialPrompt.*历史任务与决策.*习惯与约定.*机器.*review/);
 });

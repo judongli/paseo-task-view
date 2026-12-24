@@ -1,27 +1,24 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useMemo, useState } from "react";
 import { ActivityIndicator, Pressable, StyleSheet, Text, View } from "react-native";
 import type { PluginAgentSnapshot, PluginTheme, PluginWorkspaceSnapshot } from "@getpaseo/plugin";
 import {
   useAgents,
   useComposers,
   usePaseo,
-  useRpc,
-  useSubscription,
   useWorkspace,
   useWorkspaces,
   type PluginWorkspacePanelProps,
   type Query,
 } from "@getpaseo/plugin/client";
 import { useQuery } from "@tanstack/react-query";
-import { getPlanRpc, watchPlanSubscription, type TaskPlan } from "../shared/plan-contracts";
+import type { RouteBook } from "../shared/route-contracts";
 import { SECRETARY_ROLE_LABEL, SECRETARY_ROLE_VALUE } from "../shared/secretary-contracts";
 import {
-  openNativeWorktreeInPlace,
   useSafeWorkspaceLayout,
-  type NativeWorktreePanelKind,
 } from "./layout-bridge";
 import { readTaskParentId } from "./task-tree";
-import { TaskProgressMapView } from "./task-progress-map-view";
+import { RoutePanel, type RoutePanelProps } from "./route-panel";
+import { useRouteBook } from "./use-route-book";
 
 function isForegroundTaskAgent(agent: PluginAgentSnapshot) {
   return !agent.background && agent.labels[SECRETARY_ROLE_LABEL] !== SECRETARY_ROLE_VALUE;
@@ -54,24 +51,19 @@ function describeActivity(item: unknown): string | null {
 }
 
 /** Read live membership from Paseo's cache and request only the current agent's timeline tail. */
-function useLiveActivity(plan: TaskPlan, hostId: string): string | null {
+function useLiveActivity(book: RouteBook, hostId: string): string | null {
   const paseo = usePaseo();
-  const rootId = plan.taskRootWorkspaceId;
+  const rootId = book.taskRootWorkspaceId;
   const workspaceStatus = useWorkspace(rootId, (workspace) => workspace.status);
-  const activeNodes = useMemo(
-    () => plan.nodes.filter((node) => node.status === "in_progress"),
-    [plan.nodes],
+  const doingSteps = useMemo(
+    () => book.things.filter((thing) => !thing.closedAt).flatMap((thing) =>
+      thing.steps.filter((step) => step.status === "doing")),
+    [book.things],
   );
-  const trackedWorkspaceIds = useMemo(() => {
-    const ids = new Set([rootId]);
-    for (const node of activeNodes) {
-      if (node.workspaceId) ids.add(node.workspaceId);
-    }
-    return ids;
-  }, [activeNodes, rootId]);
+  const trackedWorkspaceIds = useMemo(() => new Set([rootId]), [rootId]);
   const trackedAgentIds = useMemo(
-    () => new Set(activeNodes.map((node) => node.workerAgentId)),
-    [activeNodes],
+    () => new Set(doingSteps.flatMap((step) => step.assignments.map((a) => a.workerAgentId)).filter((id): id is string => Boolean(id))),
+    [doingSteps],
   );
 
   const childQuery = useMemo<Query<PluginWorkspaceSnapshot> & { groupBy?: undefined }>(() => ({
@@ -112,13 +104,13 @@ function useLiveActivity(plan: TaskPlan, hostId: string): string | null {
       const result = await paseo.agents.ref(trackedAgent).timeline.refetch({ direction: "tail", limit: 3 });
       return [...result.entries].reverse().map((entry) => describeActivity(entry.item)).find(Boolean) ?? null;
     },
-    enabled: activeNodes.length > 0 && Boolean(trackedAgent),
+    enabled: doingSteps.length > 0 && Boolean(trackedAgent),
     refetchInterval: 2_500,
     retry: false,
     staleTime: 1_000,
   });
 
-  if (activeNodes.length === 0) return null;
+  if (doingSteps.length === 0) return null;
   const activity = timeline.data ?? "执行中";
   if (leaderRunning) return activity;
   if (workers.length > 1) return `${workers.length} 个 Worker · ${activity}`;
@@ -142,41 +134,11 @@ export function ProgressMapPanel(props: PluginWorkspacePanelProps) {
 }
 
 function WorkspaceProgressMap({ workspaceId, theme, host }: PluginWorkspacePanelProps) {
-  const getPlan = useRpc(getPlanRpc);
   const layout = useSafeWorkspaceLayout(workspaceId);
   const composerSelector = useMemo(() => ({ focused: true as const }), []);
   const composers = useComposers(composerSelector);
-  const [plan, setPlan] = useState<TaskPlan | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
+  const { book, loading, error, refresh, accept } = useRouteBook(workspaceId);
   const [actionError, setActionError] = useState<string | null>(null);
-
-  const acceptPlan = useCallback((next: TaskPlan) => {
-    setPlan((previous) => previous && previous.revision > next.revision ? previous : next);
-    setLoading(false);
-    setError(null);
-  }, []);
-
-  const refreshPlan = useCallback(async () => {
-    setLoading(true);
-    setError(null);
-    try {
-      const result = await getPlan({ workspaceId });
-      acceptPlan(result.plan);
-    } catch (error) {
-      setError(error instanceof Error ? error.message : String(error));
-      setLoading(false);
-    }
-  }, [acceptPlan, getPlan, workspaceId]);
-
-  useEffect(() => { void refreshPlan(); }, [refreshPlan]);
-
-  const watchInput = useMemo(() => ({ workspaceId }), [workspaceId]);
-  useSubscription(
-    watchPlanSubscription,
-    watchInput,
-    useCallback((event: { plan: TaskPlan }) => acceptPlan(event.plan), [acceptPlan]),
-  );
 
   const openBeside = useCallback(() => {
     if (!layout) return;
@@ -190,18 +152,6 @@ function WorkspaceProgressMap({ workspaceId, theme, host }: PluginWorkspacePanel
       setActionError(error instanceof Error ? error.message : String(error));
     }
   }, [layout]);
-
-  const openWorktree = useCallback((targetWorkspaceId: string, kind: NativeWorktreePanelKind) => {
-    if (!layout) return;
-    setActionError(null);
-    const result = openNativeWorktreeInPlace({
-      layout,
-      hostWorkspaceId: workspaceId,
-      targetWorkspaceId,
-      kind,
-    });
-    if (!result.ok) setActionError(result.error);
-  }, [layout, workspaceId]);
 
   const sendToLeader = useCallback((prompt: string) => {
     const composer = composers[0];
@@ -217,25 +167,24 @@ function WorkspaceProgressMap({ workspaceId, theme, host }: PluginWorkspacePanel
   const headerActions = (
     <View style={styles.actions}>
       {layout ? <HeaderAction title="分屏" theme={theme} onPress={openBeside} /> : null}
-      <HeaderAction title="刷新" theme={theme} onPress={() => void refreshPlan()} />
+      <HeaderAction title="刷新" theme={theme} onPress={() => void refresh()} />
     </View>
   );
 
   return (
     <View style={[styles.container, { backgroundColor: theme.colors.surface0 }]}>
-      {plan && (actionError || error) ? (
+      {book && (actionError || error) ? (
         <Text accessibilityLiveRegion="polite" style={[styles.errorText, { color: theme.colors.statusDanger }]}>
           {actionError || error}
         </Text>
       ) : null}
-      {plan ? (
+      {book ? (
         <LoadedProgressMap
           hostId={host.id}
-          plan={plan}
+          book={book}
           theme={theme}
           headerActions={headerActions}
-          onPlanChange={acceptPlan}
-          onOpenWorktree={layout ? openWorktree : undefined}
+          onBookChange={accept}
           onSendToLeader={sendToLeader}
         />
       ) : (
@@ -252,13 +201,13 @@ function WorkspaceProgressMap({ workspaceId, theme, host }: PluginWorkspacePanel
   );
 }
 
-type LoadedMapProps = Pick<React.ComponentProps<typeof TaskProgressMapView>,
-  "plan" | "theme" | "headerActions" | "onPlanChange" | "onOpenWorktree" | "onSendToLeader"
-> & { hostId: string };
+type LoadedMapProps = Pick<RoutePanelProps, "book" | "theme" | "headerActions" | "onBookChange" | "onSendToLeader"> & {
+  hostId: string;
+};
 
 function LoadedProgressMap({ hostId, ...props }: LoadedMapProps) {
-  const liveActivityLabel = useLiveActivity(props.plan, hostId);
-  return <TaskProgressMapView {...props} liveActivityLabel={liveActivityLabel} />;
+  const liveActivityLabel = useLiveActivity(props.book, hostId);
+  return <RoutePanel {...props} liveActivityLabel={liveActivityLabel} />;
 }
 
 const styles = StyleSheet.create({

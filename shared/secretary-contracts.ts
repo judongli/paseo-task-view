@@ -1,5 +1,6 @@
 import { defineRpc, defineSubscription } from "@getpaseo/plugin";
 import { z } from "zod";
+import { questionResponseSchema, secretaryQuestionCardSchema } from "./secretary-questions";
 import { reportScreenshotSchema, taskPlanSchema } from "./plan-contracts";
 
 export const SECRETARY_ROLE_LABEL = "paseo.role";
@@ -15,6 +16,8 @@ export const agendaBucketSchema = z.enum(["today", "memo"]);
 export type AgendaBucket = z.infer<typeof agendaBucketSchema>;
 
 export const memoDocIdSchema = z.string().min(1).max(200).regex(/^[a-zA-Z0-9_-]+$/);
+export const TODO_DOC_ID = "todo";
+export const DEFAULT_TODO_CONTENT = "# 待办\n\n";
 export const memoRefSchema = z.object({
   docId: z.string().min(1),
   docTitle: z.string().default(""),
@@ -63,6 +66,7 @@ const saveMemoDocResultSchema = z.discriminatedUnion("status", [
 ]);
 export type SaveMemoDocResult = z.infer<typeof saveMemoDocResultSchema>;
 
+export const MAX_TASK_MEMORY_BYTES = 40 * 1024;
 export const MAX_MEMORY_FILE_BYTES = 64 * 1024;
 
 export const secretaryMemoryFileSummarySchema = z.object({
@@ -118,7 +122,20 @@ export const secretaryInboxKindSchema = z.enum([
 ]);
 export type SecretaryInboxKind = z.infer<typeof secretaryInboxKindSchema>;
 
+export const respondSecretaryQuestionRpc = defineRpc({
+  name: "secretary.inbox.respond_question",
+  input: questionResponseSchema,
+  output: z.object({ ok: z.literal(true) }),
+});
+
+export const watchSecretaryQuestions = defineSubscription({
+  name: "secretary.inbox.questions_changed",
+  input: z.object({}),
+  event: z.object({}),
+});
+
 export const secretaryInboxItemSchema = z.object({
+  questionCards: z.array(secretaryQuestionCardSchema).optional(),
   workspaceId: z.string(),
   hostId: z.string().nullable().default(null),
   workspaceTitle: z.string(),
@@ -136,6 +153,7 @@ export const secretaryInboxItemSchema = z.object({
   reportScreenshots: z.array(reportScreenshotSchema).default([]),
   updatedAt: z.string().nullable().default(null),
   unread: z.boolean().default(true),
+  unreadReply: z.boolean().optional(),
 });
 export type SecretaryInboxItem = z.infer<typeof secretaryInboxItemSchema>;
 
@@ -188,6 +206,61 @@ export const leaderRosterLiveStateSchema = z.enum([
 ]);
 export type LeaderRosterLiveState = z.infer<typeof leaderRosterLiveStateSchema>;
 
+export const taskStatePriority: Record<LeaderRosterLiveState, number> = {
+  needs_input: 0, pending_review: 1, failed: 2, attention: 3, running: 4, idle: 5,
+};
+
+export const TASK_BUCKET_META_KEY = "paseo.taskBucket";
+export const taskBucketSchema = z.enum(["priority", "active", "paused", "completed"]);
+export type TaskBucket = z.infer<typeof taskBucketSchema>;
+
+/** Missing or unknown values are "active": historical data stores it as null. */
+export function readTaskBucketFromMetadata(metadata: Record<string, unknown> | null | undefined): TaskBucket {
+  const parsed = taskBucketSchema.safeParse(metadata?.[TASK_BUCKET_META_KEY]);
+  return parsed.success ? parsed.data : "active";
+}
+
+export function isActiveTaskBucket(bucket: TaskBucket): boolean {
+  return bucket === "priority" || bucket === "active";
+}
+
+/** Shared by the server and every client list, so all views agree on order. */
+export function compareLeaderRosterEntries(
+  a: Pick<LeaderRosterEntry, "priority" | "liveState" | "updatedAt">,
+  b: Pick<LeaderRosterEntry, "priority" | "liveState" | "updatedAt">,
+): number {
+  return Number(b.priority) - Number(a.priority) ||
+    taskStatePriority[a.liveState] - taskStatePriority[b.liveState] ||
+    (b.updatedAt ?? "").localeCompare(a.updatedAt ?? "");
+}
+
+export function isPendingTaskState(state: LeaderRosterLiveState) {
+  return taskStatePriority[state] < taskStatePriority.running;
+}
+
+// The chat feed's "pending" set tracks message read state and live question
+// cards only. Actionable task states (needs_input / pending_review / failed)
+// stay visible on the sidebar and progress map but never pin a read card in
+// the middle-column chat flow.
+export function pendingWorkspaceIds(
+  items: readonly Pick<SecretaryInboxItem, "workspaceId" | "unread" | "questionCards">[],
+): Set<string> {
+  const ids = new Set<string>();
+  for (const item of items) {
+    if (item.unread || item.questionCards?.length) ids.add(item.workspaceId);
+  }
+  return ids;
+}
+
+// Reading a message clears only its attention signal. Actionable states
+// belong to the live question or plan, never to an archived message kind.
+export function reconcileTaskState(
+  state: LeaderRosterLiveState, running: boolean, unread: boolean,
+): LeaderRosterLiveState {
+  if (state === "needs_input" || state === "pending_review" || state === "failed") return state;
+  return unread ? "attention" : running ? "running" : "idle";
+}
+
 export function isTaskAgentRunning(status: string | null | undefined): boolean {
   return status === "running" || status === "initializing";
 }
@@ -219,11 +292,20 @@ export function resolveTaskLiveState({ rawStatus, leader, isRunning, summary }: 
   summary?: { goalStatus?: string | null; pendingReview?: number; failed?: number };
 }): LeaderRosterLiveState {
   if (rawStatus === "needs_input" || leader?.attentionReason === "permission") return "needs_input";
-  if (isRunning) return "running";
   if (summary?.goalStatus === "pending_review" || (summary?.pendingReview ?? 0) > 0) return "pending_review";
   if (rawStatus === "failed" || leader?.status === "error" || (summary?.failed ?? 0) > 0) return "failed";
+  if (isTaskAgentRunning(leader?.status)) return "running";
   if (rawStatus === "attention" || leader?.requiresAttention) return "attention";
-  return "idle";
+  // Background work is independent of a stopped Leader's notifications.
+  return isRunning ? "running" : "idle";
+}
+
+export function leaderMessageUnread(
+  leaderRunning: boolean,
+  messageAt: string | null,
+  effectiveReadAt: string | null,
+): boolean {
+  return !leaderRunning && (!effectiveReadAt || (messageAt !== null && Date.parse(messageAt) > Date.parse(effectiveReadAt)));
 }
 
 export const leaderRosterEntrySchema = z.object({
@@ -238,6 +320,7 @@ export const leaderRosterEntrySchema = z.object({
   done: z.number().int().nonnegative().default(0),
   total: z.number().int().nonnegative().default(0),
   updatedAt: z.string().nullable().default(null),
+  priority: z.boolean().default(false),
 });
 export type LeaderRosterEntry = z.infer<typeof leaderRosterEntrySchema>;
 
@@ -277,7 +360,7 @@ export const secretaryMemoryDeleteRpc = defineRpc({
 
 export const secretaryMemoryDreamRpc = defineRpc({
   name: "secretary.memory.dream",
-  input: z.object({ poll: z.literal(true).optional() }),
+  input: z.object({ poll: z.literal(true).optional(), taskSync: z.literal(true).optional() }).refine(v => !(v.poll && v.taskSync)),
   output: secretaryMemoryDreamResultSchema,
 });
 
@@ -405,9 +488,40 @@ export const watchMemoDocsSubscription = defineSubscription({
   event: z.object({ docs: z.array(memoDocSummarySchema) }),
 });
 
+export const getTodoDocRpc = defineRpc({
+  name: "secretary.todo.get",
+  input: z.object({}),
+  output: z.object({ doc: memoDocSchema }),
+});
+
+export const saveTodoDocRpc = defineRpc({
+  name: "secretary.todo.save",
+  input: z.object({
+    content: z.string(),
+    baseRevision: memoRevisionSchema,
+  }),
+  output: saveMemoDocResultSchema,
+});
+
+export const watchTodoDocSubscription = defineSubscription({
+  name: "secretary.todo.watch",
+  input: z.object({}),
+  event: z.object({ doc: memoDocSchema }),
+});
+
+export const getSecretaryTaskStatesRpc = defineRpc({
+  name: "secretary.task_states.get",
+  input: z.object({}),
+  output: z.object({
+    states: z.array(leaderRosterEntrySchema.pick({
+      workspaceId: true, liveState: true, runningAgentCount: true, runningWorkerCount: true,
+    })),
+  }),
+});
+
 export const listSecretaryInboxRpc = defineRpc({
   name: "secretary.inbox.list",
-  input: z.object({}),
+  input: z.object({ preview: z.boolean().optional(), watching: z.array(z.string()).optional() }),
   output: z.object({
     items: z.array(secretaryInboxItemSchema),
     runningCount: z.number().int().nonnegative(),
@@ -452,6 +566,7 @@ export const sendSecretaryMessageRpc = defineRpc({
     message: z.string().trim().default(""),
     images: z.array(secretaryImageAttachmentSchema).max(6).optional(),
     forceSecretary: z.boolean().optional(),
+    isRedirect: z.boolean().optional(),
     explicitTarget: z
       .object({
         workspaceId: z.string().min(1),
@@ -587,4 +702,20 @@ export const updateSecretaryModelRpc = defineRpc({
     current: secretaryCurrentModelSchema,
     recreated: z.boolean(),
   }),
+});
+
+export const handoffSecretarySessionResultSchema = z.object({
+  previousAgentId: z.string().nullable(),
+  newAgentId: z.string(),
+  promptVersion: z.string(),
+  summaryMode: z.enum(["llm", "fallback", "empty"]),
+  summaryPreview: z.string(),
+  handedOffTurns: z.number().int().nonnegative(),
+});
+export type HandoffSecretarySessionResult = z.infer<typeof handoffSecretarySessionResultSchema>;
+
+export const handoffSecretarySessionRpc = defineRpc({
+  name: "secretary.session.handoff",
+  input: z.object({}),
+  output: handoffSecretarySessionResultSchema,
 });

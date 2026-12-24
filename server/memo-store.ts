@@ -4,7 +4,9 @@ import { lstat, mkdir, open, readdir, rename, unlink, writeFile } from "node:fs/
 import os from "node:os";
 import path from "node:path";
 import {
+  DEFAULT_TODO_CONTENT,
   MAX_MEMO_IMAGE_BYTES,
+  TODO_DOC_ID,
   memoDocIdSchema,
   memoImageBase64Schema,
   memoImageMimeTypeSchema,
@@ -94,6 +96,7 @@ function summarize(id: string, content: string, updatedAt: string): MemoDocSumma
 
 export class MemoDocStore {
   private readonly listeners = new Set<(docs: MemoDocSummary[]) => void>();
+  private readonly todoListeners = new Set<(doc: MemoDoc) => void>();
   private writeLock: Promise<unknown> = Promise.resolve();
 
   constructor(private readonly directory = path.join(os.homedir(), ".paseo", "plugin-data", "paseo-task-view", "memos")) {}
@@ -113,6 +116,11 @@ export class MemoDocStore {
     return () => { this.listeners.delete(listener); };
   }
 
+  subscribeTodo(listener: (doc: MemoDoc) => void): () => void {
+    this.todoListeners.add(listener);
+    return () => { this.todoListeners.delete(listener); };
+  }
+
   private async emit(): Promise<void> {
     if (this.listeners.size === 0) return;
     const docs = await this.listDocs();
@@ -124,6 +132,26 @@ export class MemoDocStore {
     }
   }
 
+  private emitTodo(doc: MemoDoc): void {
+    if (this.todoListeners.size === 0) return;
+    for (const listener of this.todoListeners) {
+      try {
+        listener(doc);
+      } catch {
+      }
+    }
+  }
+
+  private initialTodoDoc(): MemoDoc {
+    const content = DEFAULT_TODO_CONTENT;
+    const revision = createHash("sha256").update(content).digest("hex");
+    return {
+      ...summarize(TODO_DOC_ID, content, new Date(0).toISOString()),
+      content,
+      revision,
+    };
+  }
+
   async listDocs(): Promise<MemoDocSummary[]> {
     const entries = await readdir(this.directory, { withFileTypes: true }).catch((error) => {
       if (isMissing(error)) return [];
@@ -131,7 +159,10 @@ export class MemoDocStore {
     });
     const docs = await Promise.all(entries.flatMap((entry) => {
       const id = entry.name.slice(0, -3);
-      return entry.isFile() && entry.name.endsWith(".md") && memoDocIdSchema.safeParse(id).success
+      return entry.isFile() &&
+        entry.name.endsWith(".md") &&
+        id !== TODO_DOC_ID &&
+        memoDocIdSchema.safeParse(id).success
         ? [this.getDoc(id)]
         : [];
     }));
@@ -141,6 +172,33 @@ export class MemoDocStore {
       return [summary];
     })
       .sort((left, right) => right.updatedAt.localeCompare(left.updatedAt) || left.id.localeCompare(right.id));
+  }
+
+  async getTodoDoc(): Promise<MemoDoc> {
+    return (await this.getDoc(TODO_DOC_ID)) ?? this.initialTodoDoc();
+  }
+
+  async replaceTodoDoc(input: { content: string; baseRevision: string }): Promise<SaveMemoDocResult> {
+    return this.enqueue(async () => {
+      const current = await this.getTodoDoc();
+      if (input.content === current.content) return { status: "saved", doc: current };
+      if (current.revision !== input.baseRevision) return { status: "conflict", doc: current };
+      return { status: "saved", doc: await this.writeDoc(TODO_DOC_ID, input.content) };
+    });
+  }
+
+  async appendTodoDoc(appendText: string): Promise<MemoDoc> {
+    return this.enqueue(async () => {
+      const current = await this.getTodoDoc();
+      const previous = current.content;
+      const separator = !previous || /(?:\r?\n){2}$/.test(previous) ? "" : previous.endsWith("\n") ? "\n" : "\n\n";
+      const content = `${previous}${separator}${appendText}`;
+      return this.writeDoc(TODO_DOC_ID, content);
+    });
+  }
+
+  async toggleTodoCheckbox(lineIndex: number | null, taskText: string, checked: boolean): Promise<MemoDoc | null> {
+    return this.toggleChecklistItem(TODO_DOC_ID, lineIndex, taskText, checked);
   }
 
   async getDoc(id: string): Promise<MemoDoc | null> {
@@ -172,8 +230,12 @@ export class MemoDocStore {
       await unlink(tempPath).catch((error) => { if (!isMissing(error)) throw error; });
     }
     const doc = await this.getDoc(id);
-    if (!doc) throw new Error(`无法读取已保存的备忘文档：${id}`);
-    await this.emit();
+    if (!doc) throw new Error(`无法读取已保存的文档：${id}`);
+    if (id === TODO_DOC_ID) {
+      this.emitTodo(doc);
+    } else {
+      await this.emit();
+    }
     return doc;
   }
 
@@ -265,6 +327,7 @@ export class MemoDocStore {
   }
 
   async deleteDoc(id: string): Promise<boolean> {
+    if (id === TODO_DOC_ID) return false;
     return this.enqueue(async () => {
       try {
         await unlink(this.filePath(id));

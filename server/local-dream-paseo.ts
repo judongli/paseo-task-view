@@ -29,6 +29,7 @@ function localHostTarget(listen: string): string {
 /** The plugin SDK exposes its IPC API in handlers, not in the cold startup entry. */
 export async function connectLocalDreamPaseo(expectedWorkerPid = process.ppid): Promise<{
   paseo: PaseoApi;
+  respondToPermissionAndWait: ReturnType<typeof createLeanHostClient>["respondToPermissionAndWait"];
   close: () => Promise<void>;
 }> {
   const configuredHome = process.env.PASEO_HOME?.trim();
@@ -59,9 +60,13 @@ export async function connectLocalDreamPaseo(expectedWorkerPid = process.ppid): 
       throw new Error("自动整理目标与插件所属 daemon 不一致。");
     }
     const paseo = createPaseoApi(client);
-    return { paseo, close: async () => {
-      try { await paseo.dispose(); } finally { await client.close(); }
-    } };
+    return {
+      paseo,
+      respondToPermissionAndWait: client.respondToPermissionAndWait.bind(client),
+      close: async () => {
+        try { await paseo.dispose(); } finally { await client.close(); }
+      },
+    };
   } catch (error) {
     await client.close().catch(() => {});
     throw error;

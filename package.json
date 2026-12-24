@@ -21,10 +21,12 @@
     "shared/"
   ],
   "scripts": {
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "test": "bun test tests/*.test.mjs"
   },
   "dependencies": {
-    "@getpaseo/client": "0.18.2"
+    "@getpaseo/client": "0.18.2",
+    "paseo-plugin-genui": "0.3.3"
   },
   "devDependencies": {
     "@getpaseo/plugin": "0.18.2",

@@ -122,8 +122,8 @@ test("the message schema rejects blank and oversized requests", () => {
   assert.equal(input.parse({ message: ` ${"a".repeat(4000)} ` }).message.length, 4000);
 });
 
-test("both prompts explain the collaboration and reply tools", () => {
-  assert.match(buildLeaderSystemPrompt(), /leader_message_secretary.*异步回传/);
+test("Secretary can handle inbound requests without prompting Leaders to send them", () => {
+  assert.doesNotMatch(buildLeaderSystemPrompt(), /leader_message_secretary/);
   assert.match(SECRETARY_SYSTEM_PROMPT, /来自任务 Leader.*secretary_reply_leader.*leaderAgentId.*workspaceId.*queue: true/);
 });
 

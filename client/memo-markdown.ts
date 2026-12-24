@@ -195,8 +195,111 @@ export function codeBlock(key: number, text = "", ending: LineEnding = ""): Code
   };
 }
 
+export const MAX_LIST_INDENT = 6;
+
 function listIndent(whitespace: string): number {
-  return Math.min(2, Math.floor(whitespace.replace(/\t/g, "  ").length / 2));
+  return Math.min(MAX_LIST_INDENT, Math.floor(whitespace.replace(/\t/g, "  ").length / 2));
+}
+
+export function isListBlock(
+  block: MemoBlock,
+): block is Extract<MemoBlock, { kind: "ordered" | "list" | "task" }> {
+  return block.kind === "ordered" || block.kind === "list" || block.kind === "task";
+}
+
+export function setBlockIndent(block: MemoBlock, nextIndent: number): MemoBlock {
+  if (!isListBlock(block)) return block;
+  const indent = Math.max(0, Math.min(MAX_LIST_INDENT, nextIndent));
+  const prefix = block.prefix.replace(/^[ \t]*/, "  ".repeat(indent));
+  return { ...block, indent, prefix };
+}
+
+export function renumberOrderedLists(blocks: MemoBlock[]): MemoBlock[] {
+  const counters = new Map<number, number>();
+  let changed = false;
+  const next = blocks.map((block) => {
+    if (block.kind === "ordered") {
+      const indent = block.indent ?? 0;
+      for (const depth of Array.from(counters.keys())) {
+        if (depth > indent) counters.delete(depth);
+      }
+      const order = (counters.get(indent) ?? 0) + 1;
+      counters.set(indent, order);
+      const prefix = block.prefix.replace(/\d+(?=\.)/, String(order));
+      if (order === block.order && prefix === block.prefix) return block;
+      changed = true;
+      return { ...block, order, prefix };
+    }
+    if (block.kind === "list" || block.kind === "task") {
+      const indent = block.indent ?? 0;
+      for (const depth of Array.from(counters.keys())) {
+        if (depth >= indent) counters.delete(depth);
+      }
+      return block;
+    }
+    counters.clear();
+    return block;
+  });
+  return changed ? next : blocks;
+}
+
+export function indentListBlock(
+  blocks: MemoBlock[],
+  index: number,
+  delta: 1 | -1,
+): MemoBlock[] | null {
+  if (index < 0 || index >= blocks.length) return null;
+  const block = blocks[index];
+  if (!isListBlock(block)) return null;
+  const currentIndent = "indent" in block ? (block.indent ?? 0) : 0;
+  let nextIndent: number;
+  if (delta > 0) {
+    const prev = index > 0 ? blocks[index - 1] : null;
+    const maxAllowed =
+      prev && isListBlock(prev)
+        ? Math.min(MAX_LIST_INDENT, (("indent" in prev ? (prev.indent ?? 0) : 0) + 1))
+        : Math.min(MAX_LIST_INDENT, 1);
+    nextIndent = Math.min(maxAllowed, currentIndent + 1);
+  } else {
+    nextIndent = Math.max(0, currentIndent - 1);
+  }
+  if (nextIndent === currentIndent) return null;
+  const updated = [...blocks];
+  updated[index] = setBlockIndent(block, nextIndent);
+  return renumberOrderedLists(updated);
+}
+
+export function applySourceTabIndent(
+  content: string,
+  selection: { start: number; end: number },
+  outdent: boolean,
+): { text: string; selection: { start: number; end: number } } {
+  const start = Math.max(0, Math.min(content.length, selection.start));
+  const end = Math.max(start, Math.min(content.length, selection.end));
+  const lineStart = content.lastIndexOf("\n", Math.max(0, start - 1)) + 1;
+  const lineEndIdx = content.indexOf("\n", end);
+  const lineEnd = lineEndIdx === -1 ? content.length : lineEndIdx;
+
+  const slice = content.slice(lineStart, lineEnd);
+  const lines = slice.split("\n");
+  let firstDelta = 0;
+  let totalDelta = 0;
+  const nextLines = lines.map((line, i) => {
+    if (!outdent) {
+      if (i === 0) firstDelta = 2;
+      totalDelta += 2;
+      return `  ${line}`;
+    }
+    const removed = line.startsWith("  ") ? 2 : line.startsWith("\t") || line.startsWith(" ") ? 1 : 0;
+    if (i === 0) firstDelta = -removed;
+    totalDelta -= removed;
+    return line.slice(removed);
+  });
+
+  const nextText = content.slice(0, lineStart) + nextLines.join("\n") + content.slice(lineEnd);
+  const nextStart = Math.max(lineStart, start + firstDelta);
+  const nextEnd = Math.max(nextStart, end + totalDelta);
+  return { text: nextText, selection: { start: nextStart, end: nextEnd } };
 }
 
 function parseBlock(key: number, raw: string, ending: LineEnding): MemoBlock {
@@ -218,7 +321,7 @@ function parseBlock(key: number, raw: string, ending: LineEnding): MemoBlock {
   if (ordered) {
     return { key, kind: "ordered", prefix: ordered[1], indent: listIndent(ordered[2]), order: Number(ordered[3]), text: ordered[4], ending };
   }
-  const list = /^(([ \t]*)-[ \t]+)([\s\S]*)$/.exec(raw);
+  const list = /^(([ \t]*)[-*+][ \t]+)([\s\S]*)$/.exec(raw);
   if (list) return { key, kind: "list", prefix: list[1], indent: listIndent(list[2]), text: list[3], ending };
   const quote = /^( {0,3}>[ \t]?)(.*)$/.exec(raw);
   if (quote) return { key, kind: "quote", prefix: quote[1], text: quote[2], ending };

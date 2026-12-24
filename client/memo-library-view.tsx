@@ -1,4 +1,4 @@
-import { forwardRef, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from "react";
+import { forwardRef, useCallback, useEffect, useImperativeHandle, useRef, useState } from "react";
 import { ActivityIndicator, Image, Modal, Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 import type { PluginTheme } from "@getpaseo/plugin";
 import { useRpc, useSubscription } from "@getpaseo/plugin/client";
@@ -6,22 +6,18 @@ import { useToast } from "@getpaseo/plugin/client/ui";
 import {
   deleteMemoDocRpc,
   getMemoDocRpc,
-  listAgendaRpc,
   listMemoDocsRpc,
-  promoteMemoTaskRpc,
   readMemoImageRpc,
   saveMemoDocRpc,
   saveMemoImageRpc,
-  watchAgendaSubscription,
   watchMemoDocsSubscription,
-  type AgendaDocument,
   type MemoDoc,
   type MemoDocSummary,
 } from "../shared/secretary-contracts";
 import { MemoWysiwygEditor, type MemoEditorHandle, type MemoEditorSaveState } from "./memo-wysiwyg-editor";
 
 const EMPTY_INPUT = {};
-const NEW_MEMO = "# 新备忘\n\n## 任务清单\n- [ ] ";
+const NEW_MEMO = "# 新随记\n\n";
 
 export type MemoLibraryHandle = {
   open(id: string): void;
@@ -32,13 +28,12 @@ type Props = {
   theme: PluginTheme;
   onEditingChange?: (editing: boolean) => void;
   onDocumentsChange?: (docs: MemoDocSummary[]) => void;
-  onAgendaChange?: (agenda: AgendaDocument) => void;
   onModifiedChange?: (modified: boolean) => void;
   onPreviewImage?: (dataUrl: string, alt: string) => void;
 };
 
 export const MemoLibraryView = forwardRef<MemoLibraryHandle, Props>(function MemoLibraryView(
-  { theme, onEditingChange, onDocumentsChange, onAgendaChange, onModifiedChange, onPreviewImage },
+  { theme, onEditingChange, onDocumentsChange, onModifiedChange, onPreviewImage },
   ref,
 ) {
   const colors = theme.colors;
@@ -47,13 +42,10 @@ export const MemoLibraryView = forwardRef<MemoLibraryHandle, Props>(function Mem
   const getMemo = useRpc(getMemoDocRpc);
   const saveMemo = useRpc(saveMemoDocRpc);
   const deleteMemo = useRpc(deleteMemoDocRpc);
-  const promote = useRpc(promoteMemoTaskRpc);
   const saveImage = useRpc(saveMemoImageRpc);
   const readImage = useRpc(readMemoImageRpc);
-  const listAgenda = useRpc(listAgendaRpc);
 
   const [docs, setDocs] = useState<MemoDocSummary[] | null>(null);
-  const [agenda, setAgenda] = useState<AgendaDocument | null>(null);
   const [docId, setDocId] = useState<string | null>(null);
   const [doc, setDoc] = useState<MemoDoc | null>(null);
   const [listError, setListError] = useState(false);
@@ -68,13 +60,6 @@ export const MemoLibraryView = forwardRef<MemoLibraryHandle, Props>(function Mem
   const navigationRequest = useRef(0);
   const creatingNow = useRef(false);
   const modified = useRef(false);
-
-  const acceptAgenda = useCallback((next: AgendaDocument) => {
-    setAgenda((current) => current && (
-      current.revision > next.revision ||
-      (current.revision === next.revision && current.updatedAt >= next.updatedAt)
-    ) ? current : next);
-  }, []);
 
   const refreshMemos = useCallback(async () => {
     const sequence = ++listSequence.current;
@@ -101,22 +86,11 @@ export const MemoLibraryView = forwardRef<MemoLibraryHandle, Props>(function Mem
     void refreshMemos();
   }, [refreshMemos]);
 
-  useEffect(() => {
-    let active = true;
-    void listAgenda(EMPTY_INPUT).then(({ agenda: next }) => {
-      if (active) acceptAgenda(next);
-    }).catch(() => { /* The subscription can still supply the current agenda. */ });
-    return () => { active = false; };
-  }, [acceptAgenda, listAgenda]);
-
   const memoWatch = useSubscription(watchMemoDocsSubscription, EMPTY_INPUT, ({ docs: next }) => {
     if (!alive.current) return;
     listSequence.current++;
     setListError(false);
     setDocs(next);
-  });
-  useSubscription(watchAgendaSubscription, EMPTY_INPUT, ({ agenda: next }) => {
-    if (alive.current) acceptAgenda(next);
   });
 
   const summary = docs?.find((entry) => entry.id === docId);
@@ -138,16 +112,9 @@ export const MemoLibraryView = forwardRef<MemoLibraryHandle, Props>(function Mem
     return () => { active = false; };
   }, [docId, docRequest, getMemo, summary]);
 
-  const todayTaskTexts = useMemo(() => new Set(
-    (agenda?.items ?? []).flatMap(({ status, bucket, memoRef }) =>
-      docId && status !== "done" && bucket === "today" && memoRef?.docId === docId ? [memoRef.taskText] : [],
-    ),
-  ), [agenda, docId]);
-
   const editing = docId !== null;
   useEffect(() => { onEditingChange?.(editing); }, [editing, onEditingChange]);
   useEffect(() => { if (docs) onDocumentsChange?.(docs); }, [docs, onDocumentsChange]);
-  useEffect(() => { if (agenda) onAgendaChange?.(agenda); }, [agenda, onAgendaChange]);
 
   const saveStateChanged = useCallback((state: MemoEditorSaveState) => {
     const next = state !== "saved";
@@ -187,7 +154,7 @@ export const MemoLibraryView = forwardRef<MemoLibraryHandle, Props>(function Mem
 
   const saveNewMemo = async (content: string) => {
     const result = await saveMemo({ content });
-    if (result.status !== "saved") throw new Error("无法创建备忘");
+    if (result.status !== "saved") throw new Error("无法创建随记");
     if (alive.current && memoWatch.status !== "live") void refreshMemos();
     return result.doc;
   };
@@ -201,7 +168,7 @@ export const MemoLibraryView = forwardRef<MemoLibraryHandle, Props>(function Mem
       const next = await saveNewMemo(NEW_MEMO);
       if (alive.current && navigationRequest.current === request) select(next.id, next);
     } catch {
-      if (alive.current) toast.show("无法创建备忘，请重试", { variant: "error" });
+      if (alive.current) toast.show("无法创建随记，请重试", { variant: "error" });
     } finally {
       creatingNow.current = false;
       if (alive.current) setCreating(false);
@@ -210,7 +177,7 @@ export const MemoLibraryView = forwardRef<MemoLibraryHandle, Props>(function Mem
 
   const readMemoImage = useCallback((relativePath: string) => readImage({ relativePath }), [readImage]);
   const activeDoc = doc?.id === docId ? doc : null;
-  const docErrorText = docError === "missing" ? "这篇备忘已不存在" : "无法读取备忘";
+  const docErrorText = docError === "missing" ? "这篇随记已不存在" : "无法读取随记";
 
   return (
     <View testID="memo-library-view" style={[styles.panel, { backgroundColor: colors.surface0 }]}>
@@ -224,7 +191,7 @@ export const MemoLibraryView = forwardRef<MemoLibraryHandle, Props>(function Mem
                 onPress={docError === "missing" ? () => editor.current?.recover() : () => retryDoc((value) => value + 1)}
               >
                 <Text style={[styles.miniText, { color: colors.accent }]}>
-                  {docError === "missing" ? "另存为新备忘" : "重试"}
+                  {docError === "missing" ? "另存为新随记" : "重试"}
                 </Text>
               </Pressable>
             </View>
@@ -234,7 +201,6 @@ export const MemoLibraryView = forwardRef<MemoLibraryHandle, Props>(function Mem
             ref={editor}
             doc={activeDoc}
             theme={theme}
-            todayTaskTexts={todayTaskTexts}
             onBack={() => { void close(); }}
             onError={(message) => toast.show(message, { variant: "error" })}
             onSaveStateChange={saveStateChanged}
@@ -254,7 +220,7 @@ export const MemoLibraryView = forwardRef<MemoLibraryHandle, Props>(function Mem
             onOpenCopy={(copy) => {
               if (!alive.current) return;
               select(copy.id, copy);
-              toast.show("草稿已另存，原备忘未被覆盖", { variant: "success" });
+              toast.show("草稿已另存，原随记未被覆盖", { variant: "success" });
             }}
             onDelete={async () => {
               const current = navigation.current;
@@ -262,12 +228,6 @@ export const MemoLibraryView = forwardRef<MemoLibraryHandle, Props>(function Mem
               if (!alive.current) return;
               if (navigation.current === current) select(null);
               if (memoWatch.status !== "live") void refreshMemos();
-            }}
-            onPromote={async (taskText) => {
-              const { agenda: next } = await promote({ docId, taskText });
-              if (!alive.current) return;
-              acceptAgenda(next);
-              toast.show("已迁入今日待办", { variant: "success" });
             }}
           />
         </>
@@ -288,7 +248,7 @@ export const MemoLibraryView = forwardRef<MemoLibraryHandle, Props>(function Mem
                 </Pressable>
               )}
             </>
-          ) : <ActivityIndicator accessibilityLabel="读取备忘中" color={colors.foregroundMuted} />}
+          ) : <ActivityIndicator accessibilityLabel="读取随记中" color={colors.foregroundMuted} />}
         </View>
       ) : (
         <ScrollView
@@ -300,30 +260,30 @@ export const MemoLibraryView = forwardRef<MemoLibraryHandle, Props>(function Mem
         >
           <Pressable
             accessibilityRole="button"
-            accessibilityLabel="新建文档"
+            accessibilityLabel="新建随记"
             accessibilityState={{ disabled: creating, busy: creating }}
             testID="memo-library-new"
             disabled={creating}
             onPress={() => { void createMemo(); }}
             style={styles.newMemo}
           >
-            <Text style={[styles.miniText, { color: colors.foregroundMuted }]}>{creating ? "新建中…" : "+ 新建文档"}</Text>
+            <Text style={[styles.miniText, { color: colors.foregroundMuted }]}>{creating ? "新建中…" : "+ 新建随记"}</Text>
           </Pressable>
           {listError && (
             <View style={styles.empty}>
-              <Text accessibilityRole="alert" style={{ color: colors.foregroundMuted }}>无法读取备忘列表</Text>
+              <Text accessibilityRole="alert" style={{ color: colors.foregroundMuted }}>无法读取随记列表</Text>
               <Pressable accessibilityRole="button" onPress={() => { void refreshMemos(); }}>
                 <Text style={[styles.miniText, { color: colors.accent }]}>重试</Text>
               </Pressable>
             </View>
           )}
           {docs === null ? !listError && (
-            <ActivityIndicator accessibilityLabel="读取备忘列表中" color={colors.foregroundMuted} />
+            <ActivityIndicator accessibilityLabel="读取随记列表中" color={colors.foregroundMuted} />
           ) : docs.length === 0 ? !listError && (
             <View style={styles.empty}>
-              <Text style={[styles.emptyTitle, { color: colors.foregroundMuted }]}>暂无备忘</Text>
+              <Text style={[styles.emptyTitle, { color: colors.foregroundMuted }]}>暂无随记</Text>
               <Text style={[styles.emptyHint, { color: colors.foregroundMuted }]}>
-                把长期想法记在这里，和 ✦ 秘书一起维护。
+                把零散想法或调研草稿记在这里，和 ✦ 秘书一起维护。
               </Text>
             </View>
           ) : docs.map((memo) => (

@@ -1,9 +1,10 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { Pressable, ScrollView, Text, TextInput, useWindowDimensions, View } from "react-native";
+import { Modal, Platform, Pressable, ScrollView, Text, TextInput, useWindowDimensions, View } from "react-native";
 import type { PluginTheme, PluginWorkspaceSnapshot } from "@getpaseo/plugin";
-import { usePaseo, useWorkspace, useWorkspaces, type Query } from "@getpaseo/plugin/client";
+import { usePaseo, useWorkspace, useWorkspaces, type Query, type WorkspaceRef } from "@getpaseo/plugin/client";
+import { readTaskBucketFromMetadata } from "../shared/secretary-contracts";
 import { readTaskParentId } from "./task-tree";
-import { archiveStep, bucketMetadata, clampMenu, cleanRename, type TaskBucket } from "./secretary-task-menu-utils";
+import { archiveStep, bucketMetadata, clampMenu, cleanRename, closeThenDefer, type TaskBucket } from "./secretary-task-menu-utils";
 
 type WebEvent = { key?: string; target: unknown; stopPropagation(): void };
 const browser = globalThis as unknown as {
@@ -24,7 +25,25 @@ function useEscape(onClose: () => void) {
   }, [onClose]);
 }
 
-export type MenuTarget = { id: string; x: number; y: number };
+export type MenuTarget = { id: string; x: number; y: number; ref?: WorkspaceRef };
+
+/** Anchor for a menu opened from a "···" press; falls back to the origin when the platform gives no point. */
+export function pressPoint(event: unknown): { x: number; y: number } {
+  const { nativeEvent: native, currentTarget } = event as {
+    nativeEvent?: { clientX?: number; clientY?: number; pageX?: number; pageY?: number; target?: unknown };
+    currentTarget?: unknown;
+  };
+  const x = native?.clientX ?? native?.pageX ?? 0;
+  const y = native?.clientY ?? native?.pageY ?? 0;
+  if (x !== 0 || y !== 0) return { x, y };
+  // Keyboard activation has no pointer: anchor below the button instead.
+  for (const node of [currentTarget, native?.target]) {
+    const rect = (node as { getBoundingClientRect?: () => { right: number; bottom: number } } | null)
+      ?.getBoundingClientRect?.();
+    if (rect) return { x: rect.right, y: rect.bottom };
+  }
+  return { x, y };
+}
 
 function workspaceTitle(ws: PluginWorkspaceSnapshot) {
   return ws.title?.trim() || ws.name || ws.projectDisplayName;
@@ -50,6 +69,7 @@ export function TaskRenameInput({ workspace, theme, onFinish, onError }: {
   const original = workspaceTitle(workspace);
   const draft = useRef(original);
   const finished = useRef(false);
+  const inputRef = useRef<TextInput>(null);
   function finish(cancel = false) {
     // Enter and Escape can also cause blur when the input unmounts.
     if (finished.current) return;
@@ -61,8 +81,14 @@ export function TaskRenameInput({ workspace, theme, onFinish, onError }: {
     }
   }
   useEscape(() => finish(true));
+  useEffect(() => {
+    const node = inputRef.current as (TextInput & { select?: () => void }) | null;
+    node?.focus?.();
+    node?.select?.();
+  }, []);
   return (
     <TextInput
+      ref={inputRef}
       testID="secretary-task-rename"
       accessibilityLabel="重命名任务"
       autoFocus
@@ -80,22 +106,25 @@ export function TaskRenameInput({ workspace, theme, onFinish, onError }: {
   );
 }
 
-const buckets = [["active", "进行中"], ["paused", "暂停"], ["completed", "已完成"]] as const;
+const activeBuckets = [["priority", "优先处理"], ["active", "处理"]] as const;
+const inactiveBuckets = [["paused", "已暂停"], ["completed", "已完成"]] as const;
 
-export function SecretaryTaskContextMenu({ target, theme, onClose, onRename, onOpen, onError }: {
+export function SecretaryTaskContextMenu({ target, theme, showOpenWorkspace = true, onClose, onRename, onOpen, onError }: {
   target: MenuTarget;
   theme: PluginTheme;
+  showOpenWorkspace?: boolean;
   onClose: () => void;
   onRename: (workspace: PluginWorkspaceSnapshot) => void;
   onOpen: (id: string) => void;
   onError: (message: string) => void;
 }) {
   const paseo = usePaseo();
-  const ws = useWorkspace(target.id);
+  const ws = useWorkspace(target.ref ?? target.id);
   const query = useMemo((): Query<PluginWorkspaceSnapshot> & { groupBy?: undefined } => ({
+    ...(target.ref ? { hosts: [target.ref.hostId] } : {}),
     where: (candidate) => !candidate.background && candidate.id !== target.id &&
       (candidate.parentWorkspace?.id === target.id || readTaskParentId(candidate.metadata) === target.id),
-  }), [target.id]);
+  }), [target.id, target.ref]);
   const children = useWorkspaces(query);
   const [confirming, setConfirming] = useState(false);
   const archive = archiveStep(confirming, children.length);
@@ -116,8 +145,7 @@ export function SecretaryTaskContextMenu({ target, theme, onClose, onRename, onO
   }, [onClose]);
 
   if (!ws) return null;
-  const value = ws.metadata?.["paseo.taskBucket"];
-  const current = value === "paused" || value === "completed" ? value : "active";
+  const current = readTaskBucketFromMetadata(ws.metadata);
   const root = paseo.workspaces.ref(ws.ref);
   const setBucket = (bucket: TaskBucket) => {
     onClose();
@@ -162,7 +190,7 @@ export function SecretaryTaskContextMenu({ target, theme, onClose, onRename, onO
       </Pressable>
     );
   }
-  return (
+  const content = (
     <View
       ref={menu}
       testID="secretary-task-context-menu"
@@ -176,13 +204,22 @@ export function SecretaryTaskContextMenu({ target, theme, onClose, onRename, onO
       } as never}
     >
       <ScrollView>
-        {item("重命名", () => { onClose(); onRename(ws); })}
-        {item("进入任务工作区", () => { onClose(); onOpen(ws.id); })}
+        {item("重命名", () => closeThenDefer(onClose, () => onRename(ws)))}
+        {showOpenWorkspace && item("进入任务工作区", () => { onClose(); onOpen(ws.id); })}
         {divider}
-        {buckets.map(([bucket, label]) => item(label, () => setBucket(bucket), current === bucket))}
+        {activeBuckets.map(([bucket, label]) => item(label, () => setBucket(bucket), current === bucket))}
+        {divider}
+        {inactiveBuckets.map(([bucket, label]) => item(label, () => setBucket(bucket), current === bucket))}
         {divider}
         {item(archive.label, handleArchive, undefined, true)}
       </ScrollView>
     </View>
   );
+  // RN Web's Modal portals to document.body, so sidebar overflow or stacking
+  // contexts cannot clip the fixed-position menu.
+  return Platform.OS === "web" ? (
+    <Modal transparent visible animationType="none" onRequestClose={onClose}>
+      {content}
+    </Modal>
+  ) : content;
 }

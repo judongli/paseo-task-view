@@ -399,8 +399,26 @@ const componentNames = new Set([
   ...controlNames, "Card", "Stack", "Row", "Grid", "Divider", "Text", "Callout", "Badge", "Metric",
   "Table", "List", "Steps", "KeyValue", "Details", "Tabs", "Code", "Draft", "Snippet", "Form",
   "Button", "FollowUps", "Tree", "Section", "Findings", "Plan", "Decision", "Status", "Alert",
-  "Timeline", "Progress", "Kv", "Board", "Acceptance", "Json", "Send",
+  "Timeline", "Progress", "Kv", "Board", "Acceptance", "Json", "Send", "Chart", "Other",
 ]);
+const childrenIndex = new Map([
+  ["Card", 1], ["Section", 1], ["Details", 1], ["Tabs", 1],
+  ["Row", 0], ["Stack", 0], ["Grid", 0], ["Form", 0], ["Table", 1],
+]);
+
+// Unknown widgets are inert. Don't resolve names, run callbacks or expand
+// collections inside a widget whose argument semantics we don't know.
+function placeholder(name: string, expr: Extract<Expr, { type: "call" }>): GenUiNode {
+  function preview(part: Expr) {
+    if (part.type === "literal") return String(part.value).slice(0, 48);
+    if (part.type === "array") return `[${part.values.length} 项]`;
+    if (part.type === "object") return `{${part.entries.length} 项}`;
+    return "…";
+  }
+  const named = record();
+  for (const [key, part] of expr.named.slice(0, 2)) named[key] = preview(part);
+  return { kind: "component", name, args: expr.args.slice(0, 3).map(preview), named };
+}
 
 function record(): GenUiRecord { return Object.create(null) as GenUiRecord; }
 function isClosure(value: Evaluated): value is Closure { return !!value && closureObjects.has(value as object); }
@@ -566,7 +584,7 @@ class Evaluator {
         this.state[name] = next;
         continue;
       }
-      const value = this.evaluate(expression, env);
+      const value = this.evaluate(expression, env, true);
       if (name) env.set(name, value);
       else if (isNode(publicValue(value))) nodes.push(publicValue(value) as GenUiNode);
       else if (value !== null && value !== false) fail("A top-level expression must be a component.");
@@ -575,7 +593,7 @@ class Evaluator {
     return nodes;
   }
 
-  private evaluate(expr: Expr, env: Map<string, Evaluated>): Evaluated {
+  private evaluate(expr: Expr, env: Map<string, Evaluated>, displaySlot = false): Evaluated {
     if (--this.budget < 0 || ++this.depth > MAX_DEPTH) fail("The UI expression is too complex.");
     try {
       switch (expr.type) {
@@ -585,9 +603,9 @@ class Evaluator {
         case "array": {
           const values: GenUiValue[] = [];
           for (const part of expr.values) {
-            if (part.type !== "spread") values.push(publicValue(this.evaluate(part, env)));
+            if (part.type !== "spread") values.push(publicValue(this.evaluate(part, env, displaySlot)));
             else {
-              const value = publicValue(this.evaluate(part.value, env));
+              const value = publicValue(this.evaluate(part.value, env, displaySlot));
               if (!Array.isArray(value)) fail("Array spread requires an array.");
               values.push(...value);
             }
@@ -618,7 +636,7 @@ class Evaluator {
           if (expr.op === "??") return lhs ?? this.evaluate(expr.rhs, env);
           return bounded(binary(expr.op, lhs, publicValue(this.evaluate(expr.rhs, env))));
         }
-        case "conditional": return this.evaluate(publicValue(this.evaluate(expr.test, env)) ? expr.yes : expr.no, env);
+        case "conditional": return this.evaluate(publicValue(this.evaluate(expr.test, env)) ? expr.yes : expr.no, env, displaySlot);
         case "access": {
           const base = publicValue(this.evaluate(expr.base, env));
           if (expr.optional && base === null) return null;
@@ -629,15 +647,20 @@ class Evaluator {
           closureObjects.add(closure);
           return closure;
         }
-        case "call": return this.call(expr, env);
+        case "call": return this.call(expr, env, displaySlot);
         case "spread": return fail("Spread is only supported in a collection or call.");
       }
     } finally { this.depth--; }
   }
 
-  private call(expr: Extract<Expr, { type: "call" }>, env: Map<string, Evaluated>): Evaluated {
+  private call(expr: Extract<Expr, { type: "call" }>, env: Map<string, Evaluated>, displaySlot: boolean): Evaluated {
     const component = expr.callee.type === "name" && componentNames.has(expr.callee.name) && !env.has(expr.callee.name)
       ? expr.callee.name : null;
+    if (displaySlot && !component && expr.callee.type === "name" && !env.has(expr.callee.name) &&
+        /^[A-Z]/.test(expr.callee.name) && !["Math", "String", "Number", "Boolean"].includes(expr.callee.name)) {
+      return placeholder(expr.callee.name, expr);
+    }
+    const childIndex = component ? childrenIndex.get(component) : undefined;
     const values: Evaluated[] = [];
     for (const part of expr.args) {
       if (part.type === "spread") {
@@ -645,7 +668,7 @@ class Evaluator {
         if (!Array.isArray(list)) fail("Call spread requires an array.");
         values.push(...list);
       } else {
-        const value = this.evaluate(part, env);
+        const value = this.evaluate(part, env, childIndex === values.length);
         if (component && controlNames.has(component) && values.length === 0 &&
             part.type === "name" && Object.hasOwn(this.state, part.name)) {
           values.push({ kind: "binding", name: part.name, value: publicValue(value) });
@@ -655,7 +678,10 @@ class Evaluator {
     }
     if (component) {
       const named = record();
-      for (const [key, value] of expr.named) named[key] = publicValue(this.evaluate(value, env));
+      for (const [key, value] of expr.named) {
+        const children = childIndex !== undefined && (key === "children" || (component === "Table" && key === "rows"));
+        named[key] = publicValue(this.evaluate(value, env, children));
+      }
       return { kind: "component", name: component, args: values.map(publicValue), named };
     }
     if (expr.named.length) fail("Named arguments are only supported for components.");

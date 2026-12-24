@@ -2,20 +2,26 @@ import { defineAgentTool, type AgentToolDefinition } from "@getpaseo/plugin/serv
 import type { PaseoApi } from "@getpaseo/client";
 import { z } from "zod";
 import {
-  computePlanLayers,
-  createDeliveryInputSchema,
-  deliveryDirectory,
-  findReadyNodeIds,
-  REPORT_LEFTOVERS_DESCRIPTION,
-  reportScreenshotInputSchema,
-  SCREENSHOT_LIST_DESCRIPTION,
-  submitReviewInputSchema,
-  summarizePlanProgress,
-  requireDelivery,
-  upsertNodeInputSchema,
-} from "../shared/plan-contracts";
+  closeThingInputSchema,
+  createThingInputSchema,
+  decideInputSchema,
+  ledgerEntries,
+  planThingInputSchema,
+  requireThing,
+  currentStepIndex,
+  stepActionInputSchema,
+  submitThingReviewInputSchema,
+  thingLedgerStatus,
+  LEDGER_LABEL,
+  type RouteBook,
+  type Thing,
+} from "../shared/route-contracts";
 import { SECRETARY_ROLE_LABEL, SECRETARY_ROLE_VALUE } from "../shared/secretary-contracts";
-import type { TaskPlanStore } from "./plan-store";
+import { runReflow, type TaskReflow } from "./task-reflow";
+import { buildTaskMapDigest } from "./task-map-digest";
+import { fetchInactiveWorkerIds } from "./task-map-attachment";
+import { dispatchRules } from "./dispatch-modes";
+import type { RouteStore } from "./route-store";
 import { ensureSecretaryAgent, getSavedSecretaryModeId } from "./secretary-agent";
 import { isSecretaryRootWorkspace } from "./secretary-directory";
 
@@ -65,16 +71,21 @@ export interface OfficialAgentProfile {
 export function buildLeaderSystemPrompt(_profiles: readonly OfficialAgentProfile[] = []): string {
   const lines: string[] = [
     "## Leader 角色职责与任务进展图协作协议",
-    "你是 Leader，只负责统筹，通过 Paseo 多 Agent 协作派 Worker 执行，不亲自编写业务代码。",
-    "接到需求先和用户对齐目标与验收标准，用 `task_map_create_delivery` 创建交付，拆出清晰路径并行推进，遇到遗留问题或返工随时补充路径。",
-    "同一对话中的后续迭代和独立需求都可以直接新开交付，迭代用 parentDeliveryId 关联前一份交付，各自独立推进。",
-    "所有路径完成且自动验证和人工评审的证据齐备后，用 `task_map_submit_review` 正式提交验收。",
+    "你是本任务唯一的 Leader，跨项目也由你统筹，通过 Paseo 多 Agent 协作派 Worker 执行，不亲自编写业务代码。",
+    "进展图是你和用户的共识：用户只看图就该知道目标、现在到哪、卡在谁、每步怎么验，你必须按图推进。图是一份台账，每件事一行，每件事有目标、方案、验收标准和一条有序的路线。步骤默认一条链，每步写成结果句，写清交出什么（handoff）和至少一条验收点；并行的活放进这一步的分工（assignments），不在路线上分叉。步骤做完用 `task_map_step`（action=complete）挂一句结论和证据；对话里定下的方向、取舍当轮用 `task_map_decide` 记下并挂到当时那一步，图上没有的不算定；每次推进后用 `task_map_plan` 的 summary 更新这件事的「现在怎样」（一两句：到哪了、在等谁）。",
+    "一件事一条路线，方案定了就用 `task_map_create` 记录目标、方案、验收标准和有序步骤，验收前有新想法就用 `task_map_plan` 在原事上增改步骤、预览或验收标准；要等用户拍板或操作的事，用 `task_map_step` 把等什么一句话写在对应步骤的 waitingOnUser 上，用户答复或自行完成就清掉。",
+    "不相干的需求各开一件事，并排推进、各自验收，待办里都在，换话题不丢；同一件事验收通过后要接着做，才新开一件，用 parentThingId 关联上一件。",
+    "所有步骤做完并自验后，备齐证据用 `task_map_submit_review` 请用户验收一次，待验收时别为同一件事再提一份。",
+    "特殊情况：换做法、目标没变，在原事上用 `task_map_plan` 的 replanFrom 改后面的路——此前走过的脚印保留，系统自动记一条决定，不新开；目标变了，新开一件并用 supersedes 收掉旧的；插进来的急活另开一件，被打断的继续留在图上，用户说先放着才 paused；用户说不做，`task_map_close` 带 reason=dropped。",
+    "图上每一件事只有五种结局——在推进；步骤做完就提审；等用户（waitingOnUser，答完清掉）；被取代或确定不做就收掉（开新事传 supersedes，或 `task_map_close` 带 reason：superseded/dropped/paused），收掉时在回复里一句话告知用户，随时可恢复；用户说先放着就暂缓（paused）。没有「先不管」。",
     "",
-    "手里的事要盯到闭环。每轮对话和收到 Worker 回报时，回看所有未闭环事项，已获授权且不受阻的先推进，别让一件事卡住其他事。",
-    "需要用户拍板、操作或验收的，主动说清还差什么、下一步需要用户做什么。用户漏答或只答了一部分，就只追问剩下的未决项，别把建议或沉默当成同意。已解决、已取消或用户明确暂缓的事别再催。",
-    "只要还有事等用户处理，每次回复末尾都写「待你处理」，换话题、连续漏答也一样。每项先写「什么事、已做到哪、已知依据」，再写「请你做什么」：拍板重列选项、利弊和建议，验收重附成果预览、验证证据和验收要点，操作写清卡点和步骤。宁可重复，让用户只看本条就能行动。别把推测当事实，别添新门槛。",
+    ...Object.entries(dispatchRules).map(([mode, rule]) => `- ${mode}：${rule}`),
+    "execute 按上面的说明直接办。需要定方案时，在对话里给用户看预览，一起讨论，定了再动手，别用提审代替方案确认。需要用户回答的问题一次问完，附选项和建议。",
     "",
-    "查阅或更新用户的共享备忘录、记录待办或了解关联任务时，调用 `leader_message_secretary` 请秘书统一协助，处理结果会异步回传。",
+    "手里的事就是进展图上的事，盯到五种结局之一：每轮对话和收到 Worker 回报时回看图上未闭环的事，已获授权且不受阻的先推进，别让一件事卡住其他事。",
+    "可逆的小取舍按你的推荐直接做，回复里一句话告知「按 X 做了，不对就说」；只有方向性取舍、不可逆或对外的操作、验收才问用户，问的时候一次问完、附选项和推荐，别把推测当事实、别添新门槛，并把要等的事写在对应步骤的 waitingOnUser 上，用户答复后清掉。",
+    "用户漏答或只答了一部分，只追问剩下的未决项，别把建议或沉默当成同意；已解决、已收掉或用户明确暂缓的事别再催；不在进展图上的小事不追不催，用户想知道卡在哪会直接问或看进展图。",
+    "",
     "方案模板：目标 goal → 效果预览 preview（截图、示意图、样例输出或可渲染的 app/ui 块，图和块的渲染截图存 screenshots 并标注 criterionIds/focus；Playwright 量取 focus 时须与截图同一时刻、截图前不再滚动或改布局，整窗用 box/viewport，fullPage 须加滚动偏移 (box.x+window.scrollX)/scrollWidth、(box.y+window.scrollY)/scrollHeight；focus 要框证明点本身，比如那段文字、按钮或卡片，不要框整行的布局容器，宽度尽量不超过约 600 CSS px 或截图宽度的 45%，证据本身就很宽时改用 element 截图或拆成多张，样例存 summary）→ 做法 method（使用真实换行和 Markdown 列表，不要写字面 `\\n`）→ 验收标准 acceptanceCriteria（验收点标题 text 写成大白话短句，20 字以内，让用户一看就懂，比如「点重命名后能直接改名」，技术细节、数字、文件名放进 description 或 evidence；每条写 1–2 句大白话 description，人工项写 2–4 步 howToVerify）→ 明确不做什么（写入 method，单独一段以「明确不做：」开头）。",
     "验收报告模板：一句话结论（report.summary 第一句即结论，要短）→ 真实效果证据（report.screenshots 按验收点分组关联 criterionIds，caption 写 15 字内，长解释放验收标准 evidence；focus 须与截图同一时刻量取，fullPage 须加 window.scrollX/window.scrollY 偏移，只框证明点本身且宽度尽量不超过约 600 CSS px 或截图宽度的 45%，过宽时改用 element 截图或拆分多张；辅以真实发出的消息或命令输出），逐条对照方案预览 → 遗留问题（必须提供 report.leftovers，逐条列出，没有遗留就给空数组 []，不要写进 summary）。",
     "",
@@ -144,326 +155,270 @@ export const leaderMessageSecretaryTool = defineAgentTool({
     }
   },
 });
-
-const deliveryId = z.string().trim().min(1).optional().describe("目标交付 ID，默认当前焦点。跨交付并行执行时请始终指定。");
+const thingId = z.string().trim().min(1).optional().describe("目标事的 ID，默认当前焦点。同时推进多件事时请始终指定。");
 
 function formatWarningsSuffix(warnings: readonly string[]): string {
   return warnings.length ? `\n警告：\n${warnings.map((w) => `- ${w}`).join("\n")}` : "";
 }
 
-export function createPlanAgentTools(store: TaskPlanStore): AgentToolDefinition[] {
+/** Soft, non-blocking reminder for steps missing a handoff or acceptance criteria. */
+function stepSpecReminder(thing: Thing): string {
+  const incomplete = thing.steps.filter(
+    (step) => step.status !== "done" && (!step.handoff.trim() || step.acceptanceCriteria.length === 0),
+  );
+  if (!incomplete.length) return "";
+  const list = incomplete.map((step) => `${step.title}（${step.id}）`).join("、");
+  return `\n提醒：这些步骤还缺「交出什么」（handoff）或验收点，补齐后再推进：${list}。`;
+}
+
+/**
+ * Every task_map tool receipt ends with the current todo, built by the same function as the
+ * message attachment so the Leader always sees one consistent list after acting on the map.
+ * One batched directory read flags in-progress steps whose Worker already ended.
+ */
+async function todoFooter(paseo: PaseoApi, book: Pick<RouteBook, "things">): Promise<string> {
+  const inactive = await fetchInactiveWorkerIds(paseo, book);
+  return `\n\n${buildTaskMapDigest(book, new Date(), inactive).body}`;
+}
+
+function describeRoute(thing: Thing) {
+  const current = currentStepIndex(thing);
+  return thing.steps.map((step, index) => ({
+    index: index + 1,
+    current: index === current,
+    ...step,
+  }));
+}
+
+export function createPlanAgentTools(store: RouteStore, reflow?: TaskReflow): AgentToolDefinition[] {
+  const fail = (err: unknown) => ({ text: err instanceof Error ? err.message : String(err), isError: true as const });
+  const noWorkspace = { text: "当前 Agent 未绑定工作区，无法定位任务进展图。", isError: true as const };
+
   const getTool = defineAgentTool({
     name: "task_map_get",
     title: "读取任务进展图",
-    description:
-      "读取全部交付目录及当前焦点交付的完整进展图。指定 deliveryId 可查看其他交付，不改变焦点。",
-    input: z.object({ deliveryId }),
+    description: "读取台账（每件事一行：状态、第几步、等你）和选中那件事的完整路线。指定 thingId 可查看其他事，不改变焦点。",
+    input: z.object({ thingId }),
     async execute(input, { agent, paseo }) {
-      if (!agent.workspaceId) {
-        return { text: "当前 Agent 未绑定工作区，无法定位任务进展图。", isError: true };
-      }
-      const rootId = await resolveTaskRootWorkspaceId(paseo, agent.workspaceId);
-      const plan = await store.getPlan(rootId);
-      const selected = plan.deliveries.find((item) => item.id === (input.deliveryId ?? plan.focusDeliveryId));
-      if (input.deliveryId && !selected) {
-        return { isError: true, text: `未找到交付「${input.deliveryId}」。` };
-      }
-      const { title, summary, nodes } = selected ?? plan;
-      const layers = computePlanLayers(nodes);
-      const readyNodeIds = findReadyNodeIds(nodes);
-      const progress = summarizePlanProgress(nodes);
-      const goal = nodes.find((node) => node.role === "goal");
-      return {
-        text: JSON.stringify(
-          {
+      if (!agent.workspaceId) return noWorkspace;
+      try {
+        const rootId = await resolveTaskRootWorkspaceId(paseo, agent.workspaceId);
+        const book = await store.getBook(rootId);
+        const selected = input.thingId ? requireThing(book, input.thingId) : book.things.find(
+          (thing) => thing.id === book.focusThingId,
+        ) ?? requireThingOrNull(book);
+        return {
+          text: JSON.stringify({
             taskRootWorkspaceId: rootId,
-            focusDeliveryId: plan.focusDeliveryId,
-            deliveryId: selected?.id ?? null,
-            deliveries: deliveryDirectory(plan),
-            title,
-            summary,
-            revision: plan.revision,
-            goalState: {
-              goalId: goal?.id ?? null,
-              status: goal?.status ?? null,
-              acceptedByUser: goal?.status === "done",
-            },
-            progress,
-            readyNodeIds,
-            layers: layers.map((l) => ({
-              layer: l.layerIndex,
-              parallelizable: l.nodes.length > 1,
-              nodes: l.nodes.map((n) => ({
-                id: n.id,
-                title: n.title,
-                role: n.role,
-                status: n.status,
-                dependsOn: n.dependsOn,
-                branch: n.branch,
-                workspaceId: n.workspaceId,
-                criteriaPassed: n.acceptanceCriteria.filter((c) => c.passed).length,
-                criteriaTotal: n.acceptanceCriteria.length,
-              })),
-            })),
-            nodes,
-          },
-          null,
-          2,
-        ),
-      };
+            revision: book.revision,
+            focusThingId: book.focusThingId ?? null,
+            ledger: ledgerEntries(book),
+            thingId: selected?.id ?? null,
+            thing: selected
+              ? { ...selected, steps: undefined, route: describeRoute(selected), ledgerStatus: LEDGER_LABEL[thingLedgerStatus(selected)] }
+              : null,
+            todo: (await todoFooter(paseo, book)).trimStart(),
+          }, null, 2),
+        };
+      } catch (err) {
+        return fail(err);
+      }
     },
   });
 
-  const createDeliveryTool = defineAgentTool({
-    name: "task_map_create_delivery",
-    title: "创建交付",
+  const createTool = defineAgentTool({
+    name: "task_map_create",
+    title: "创建一件事",
     description:
-      "方案定了，每个独立需求新建一份交付，填写目标 goal、验收标准 acceptanceCriteria（每条写 1–2 句大白话 description，人工项写 2–4 步 howToVerify）、做法 method（真实换行和 Markdown 列表，不要写字面 \\n；「明确不做」单独一段以「明确不做：」开头）和预览 preview（screenshots 标注 criterionIds 及可选 0–1 归一化 focus），可附初始路径 paths。同一件事验收前用 task_map_upsert_nodes 更新原图，验收通过后接着做才新开并传 parentDeliveryId，仅关联历史，不引入前置依赖。",
-    input: createDeliveryInputSchema,
+      "方案定了，每个独立需求新建一件事：目标 goal、方案 method（真实换行和 Markdown 列表，不要写字面 \\n；「明确不做」单独一段以「明确不做：」开头）、预览 preview（screenshots 标注 criterionIds 及可选 0–1 归一化 focus）、验收标准 acceptanceCriteria（每条写 1–2 句大白话 description，人工项写 2–4 步 howToVerify），以及有序步骤 steps（默认一条链，每步写成结果句、写清 handoff 交出什么、至少一条验收点；并行的活放进该步 assignments）。同一件事验收前用 task_map_plan 在原事上改；验收通过后接着做才新开并传 parentThingId（仅关联历史）。新方案取代旧方案时传 supersedes，旧的会立即收起。",
+    input: createThingInputSchema,
     async execute(input, { agent, paseo }) {
-      if (!agent.workspaceId) return { text: "当前 Agent 未绑定工作区。", isError: true };
+      if (!agent.workspaceId) return noWorkspace;
       try {
         const rootId = await resolveTaskRootWorkspaceId(paseo, agent.workspaceId);
         const warnings: string[] = [];
-        const plan = await store.createDelivery(rootId, input, warnings);
-        const goalId = plan.nodes.find((node) => node.role === "goal")!.id;
-        const readyNodeIds = findReadyNodeIds(plan.nodes);
+        const { book, thing } = await store.createThing(rootId, input, warnings);
+        if (reflow) void runReflow(() => reflow.decision(book, thing.id, paseo, agent.id));
+        const supersededCount = book.things.filter((entry) => entry.supersededBy === thing.id).length;
         return {
-          text: `已创建交付「${plan.title}」（deliveryId=${plan.focusDeliveryId}，goalId=${goalId}）。当前就绪路径：${readyNodeIds.join(", ") || "无"}。${formatWarningsSuffix(warnings)}`,
+          text: `已创建「${thing.title}」（thingId=${thing.id}），路线共 ${thing.steps.length} 步：${thing.steps.map((step) => `${step.id}「${step.title}」`).join(" → ")}。${
+            supersededCount ? `已同步收起 ${supersededCount} 件被取代的旧事（superseded）。` : ""
+          }${stepSpecReminder(thing)}${formatWarningsSuffix(warnings)}${await todoFooter(paseo, book)}`,
           structuredContent: {
-            deliveryId: plan.focusDeliveryId,
-            goalId,
-            readyNodeIds,
-            revision: plan.revision,
+            thingId: thing.id,
+            stepIds: thing.steps.map((step) => step.id),
+            supersededCount,
+            revision: book.revision,
             ...(warnings.length ? { warnings } : {}),
           },
         };
       } catch (err) {
-        return { text: err instanceof Error ? err.message : String(err), isError: true };
+        return fail(err);
       }
     },
   });
 
-  const upsertTool = defineAgentTool({
-    name: "task_map_upsert_nodes",
-    title: "规划或更新进展图节点",
+  const planTool = defineAgentTool({
+    name: "task_map_plan",
+    title: "规划或调整路线",
     description:
-      "同一件事验收前都在原图上更新目标、预览或验收标准，增改步骤或调整依赖，不另开交付。method 使用真实换行和 Markdown 列表，不要写字面 \\n，「明确不做」单独一段以「明确不做：」开头；acceptanceCriteria 填写 description 与人工项 howToVerify。",
-    input: z.object({
-      deliveryId,
-      title: z.string().trim().optional().describe("整个进展图的标题（可选）"),
-      summary: z.string().trim().optional().describe("整体目标与策略概述（可选）"),
-      nodes: z.array(upsertNodeInputSchema).min(1).describe("要新增或更新的节点列表"),
-    }),
+      "同一件事验收前都在原事上改：目标、方案、验收标准、summary（现在怎样）、预览，以及步骤。steps 按 ID 增改（新 ID 追加到路线末尾）；换做法用 `replanFrom: stepId`——保留此前的脚印，从该步起整段换成 steps 里的新路线，系统自动记一条决定（可用 reason 写原因）。method 使用真实换行和 Markdown 列表，「明确不做」单独一段以「明确不做：」开头。已验收的事不能修改。",
+    input: planThingInputSchema,
     async execute(input, { agent, paseo }) {
-      if (!agent.workspaceId) {
-        return { text: "当前 Agent 未绑定工作区，无法更新进展图。", isError: true };
-      }
+      if (!agent.workspaceId) return noWorkspace;
       try {
         const rootId = await resolveTaskRootWorkspaceId(paseo, agent.workspaceId);
         const warnings: string[] = [];
-        const plan = await store.upsertNodes(rootId, input, warnings);
-        const nodes = requireDelivery(plan, input.deliveryId).nodes;
-        const progress = summarizePlanProgress(nodes);
-        const readyNodeIds = findReadyNodeIds(nodes);
+        const { book, thing } = await store.planThing(rootId, input, warnings);
+        if (reflow && (input.goal !== undefined || input.acceptanceCriteria !== undefined)) {
+          void runReflow(() => reflow.decision(book, thing.id, paseo, agent.id));
+        }
+        const done = thing.steps.filter((step) => step.status === "done").length;
         return {
-          text: `已更新任务进展图（revision=${plan.revision}，共 ${progress.total} 个节点，已完成 ${progress.done}，当前就绪可执行节点：${readyNodeIds.join(", ") || "无"}）。${formatWarningsSuffix(warnings)}`,
+          text: `已更新「${thing.title}」（revision=${book.revision}，路线 ${thing.steps.length} 步，已完成 ${done}）。${
+            input.replanFrom ? "已保留此前脚印并记下换路线的决定。" : ""
+          }${stepSpecReminder(thing)}${formatWarningsSuffix(warnings)}${await todoFooter(paseo, book)}`,
           structuredContent: {
-            revision: plan.revision,
-            progress,
-            readyNodeIds,
+            thingId: thing.id,
+            revision: book.revision,
+            stepIds: thing.steps.map((step) => step.id),
             ...(warnings.length ? { warnings } : {}),
           },
         };
       } catch (err) {
-        return {
-          text: err instanceof Error ? err.message : String(err),
-          isError: true,
-        };
+        return fail(err);
       }
     },
   });
 
-  const removeTool = defineAgentTool({
-    name: "task_map_remove_nodes",
-    title: "移除进展图节点",
-    description: "移除指定交付中不再需要的路径并清理依赖引用，已验收交付不可修改。",
-    input: z.object({
-      deliveryId,
-      nodeIds: z.array(z.string().trim().min(1)).min(1),
-    }),
-    async execute(input, { agent, paseo }) {
-      if (!agent.workspaceId) {
-        return { text: "当前 Agent 未绑定工作区。", isError: true };
-      }
-      try {
-        const rootId = await resolveTaskRootWorkspaceId(paseo, agent.workspaceId);
-        const plan = await store.removeNodes(rootId, input.nodeIds, input.deliveryId);
-        return {
-          text: `已移除节点 ${input.nodeIds.join(", ")}（剩余 ${requireDelivery(plan, input.deliveryId).nodes.length} 个节点）。`,
-        };
-      } catch (err) {
-        return { text: err instanceof Error ? err.message : String(err), isError: true };
-      }
-    },
-  });
-
-  const startTool = defineAgentTool({
-    name: "task_map_start_node",
-    title: "开始执行路径节点",
+  const stepTool = defineAgentTool({
+    name: "task_map_step",
+    title: "推进一个步骤",
     description:
-      "将指定路径节点标记为执行中（in_progress），可同时绑定负责该节点的 workspaceId、branch 或 workerAgentId。若前置依赖尚未验收通过会被拦截。",
-    input: z.object({
-      deliveryId,
-      nodeId: z.string().trim().min(1),
-      workspaceId: z.string().trim().nullable().optional(),
-      branch: z.string().trim().nullable().optional(),
-      workerAgentId: z.string().trim().nullable().optional(),
-      force: z.boolean().optional().describe("仅在确实需要提前并行探索时传 true"),
-    }),
+      "action=start 开始这一步；action=complete 完成：summary 必填（一句话结论，要短），criteriaResults 逐条给结果和 evidence，可附 evidence、screenshots、leftovers；全部验收点通过且有证据才算完成，否则保持进行中并列出缺项；action=fail 标记失败（reason）。也可只改分工 assignments（整体替换，同一步里并行的几份活，每份可绑定 workerAgentId）或 waitingOnUser（一句话写在等用户什么，传 null 清除）。",
+    input: stepActionInputSchema,
     async execute(input, { agent, paseo }) {
-      if (!agent.workspaceId) {
-        return { text: "当前 Agent 未绑定工作区。", isError: true };
-      }
+      if (!agent.workspaceId) return noWorkspace;
       try {
         const rootId = await resolveTaskRootWorkspaceId(paseo, agent.workspaceId);
-        const res = await store.startNode(rootId, {
-          ...input,
-          workspaceId: input.workspaceId ?? agent.workspaceId,
-          workerAgentId: input.workerAgentId ?? agent.id,
-        });
-        return {
-          text: `节点 "${res.node.id}"（${res.node.title}）已标记为执行中（in_progress）。`,
-        };
-      } catch (err) {
-        return {
-          text: err instanceof Error ? err.message : String(err),
-          isError: true,
-        };
-      }
-    },
-  });
-
-  const verifyTool = defineAgentTool({
-    name: "task_map_verify_node",
-    title: "验证路径节点",
-    description:
-      "仅验证路径节点（path），为各项自动检查提供结果和 evidence。目标（goal）由 task_map_submit_review 单独提审。",
-    input: z.object({
-      deliveryId,
-      nodeId: z.string().trim().min(1),
-      criteriaResults: z
-        .array(
-          z.object({
-            id: z.string().trim().min(1),
-            passed: z.boolean(),
-            evidence: z.string().trim().nullable().optional().describe("验证证据：测试输出、命令结果或成果预览说明"),
-          }),
-        )
-        .optional(),
-      verificationSummary: z.string().trim().nullable().optional(),
-      report: z
-        .object({
-          summary: z
-            .string()
-            .trim()
-            .describe("路径节点的验证说明（第一句就是一句话结论，要短；遗留问题请填到 leftovers，不要写进 summary）"),
-          screenshots: z
-            .array(reportScreenshotInputSchema)
-            .optional()
-            .describe(SCREENSHOT_LIST_DESCRIPTION),
-          leftovers: z
-            .array(z.string().trim().min(1))
-            .optional()
-            .describe(REPORT_LEFTOVERS_DESCRIPTION),
-        })
-        .nullable()
-        .optional()
-        .describe("路径节点的验证报告"),
-      failureReason: z.string().trim().nullable().optional(),
-    }),
-    async execute(input, { agent, paseo }) {
-      if (!agent.workspaceId) {
-        return { text: "当前 Agent 未绑定工作区。", isError: true };
-      }
-      try {
-        const rootId = await resolveTaskRootWorkspaceId(paseo, agent.workspaceId);
-        const outcome = await store.verifyNode(rootId, {
-          ...input,
-          verifiedBy: "agent",
-        });
-        const warningSuffix = formatWarningsSuffix(outcome.warnings);
-        if (outcome.node.status === "done") {
-          const nextReady = findReadyNodeIds(requireDelivery(outcome.plan, input.deliveryId).nodes);
+        const outcome = await store.stepAction(rootId, input);
+        const { step, thing } = outcome;
+        const suffix = `${formatWarningsSuffix(outcome.warnings)}${await todoFooter(paseo, outcome.book)}`;
+        const position = `第 ${thing.steps.findIndex((entry) => entry.id === step.id) + 1}/${thing.steps.length} 步`;
+        if (step.status === "done") {
+          const next = thing.steps.find((entry) => entry.status !== "done");
           return {
-            text: `路径节点 "${outcome.node.id}" 已通过验证。当前就绪路径：${nextReady.join(", ") || "无"}。${warningSuffix}`,
-            structuredContent: {
-              readyNodeIds: nextReady,
-              ...(outcome.warnings.length ? { warnings: outcome.warnings } : {}),
-            },
+            text: `${position}「${step.title}」已完成。${next ? `下一步：${next.title}（${next.id}）。` : "路线已走完，备好证据后可用 task_map_submit_review 提审。"}${suffix}`,
+            structuredContent: { thingId: thing.id, stepId: step.id, status: step.status, nextStepId: next?.id ?? null },
           };
         }
-        if (outcome.node.status === "failed") {
-          return {
-            text: `节点 "${outcome.node.id}" 验收未通过（failed）：${outcome.node.failureReason ?? "存在未通过的验收项"}。${warningSuffix}`,
-            ...(outcome.warnings.length ? { structuredContent: { warnings: outcome.warnings } } : {}),
-          };
+        if (step.status === "failed") {
+          return { text: `${position}「${step.title}」未通过（failed）：${step.failureReason ?? "存在未通过的验收项"}。${suffix}` };
         }
-        const missingList = outcome.missingCriteria
+        const missing = outcome.missingCriteria
           .map((c) => `- [${c.id}] ${c.text}${c.passed ? "（缺少 evidence 证据）" : "（尚未通过）"}`)
           .join("\n");
         return {
-          text: `路径节点 "${outcome.node.id}" 当前为 ${outcome.node.status}。${missingList ? "\n" + missingList : ""}${warningSuffix}`,
-          ...(outcome.warnings.length ? { structuredContent: { warnings: outcome.warnings } } : {}),
+          text: `${position}「${step.title}」当前为 ${step.status}。${missing && input.action === "complete" ? `\n${missing}` : ""}${suffix}`,
+          structuredContent: { thingId: thing.id, stepId: step.id, status: step.status },
         };
       } catch (err) {
+        return fail(err);
+      }
+    },
+  });
+
+  const decideTool = defineAgentTool({
+    name: "task_map_decide",
+    title: "记一条决定",
+    description: "把聊天里定下的方向或取舍按时间记在这件事上，可挂到当时所处的步骤。图上没有的不算定。",
+    input: decideInputSchema,
+    async execute(input, { agent, paseo }) {
+      if (!agent.workspaceId) return noWorkspace;
+      try {
+        const rootId = await resolveTaskRootWorkspaceId(paseo, agent.workspaceId);
+        const { book, thing } = await store.decide(rootId, input);
         return {
-          text: err instanceof Error ? err.message : String(err),
-          isError: true,
+          text: `已记下决定（「${thing.title}」共 ${thing.decisions.length} 条）。${await todoFooter(paseo, book)}`,
+          structuredContent: { thingId: thing.id, decisions: thing.decisions.length },
         };
+      } catch (err) {
+        return fail(err);
       }
     },
   });
 
   const submitReviewTool = defineAgentTool({
     name: "task_map_submit_review",
-    title: "提交目标验收报告",
+    title: "提交验收报告",
     description:
-      "所有路径完成后，按目标的每条验收标准提交 criteriaResults。自动项须通过并附 evidence，人工项填 passed: false 并附真实自验 evidence 供用户把关。report.summary 第一句就是一句话结论（要短），必须提供 report.leftovers（遗留问题逐条列出，没有遗留就给 []，不要再写进 summary）。report.screenshots 按验收点分组关联（criterionIds，使用不同文件路径），caption 写 15 字内（不要写成长解释，解释放在验收标准的 evidence 里）；每张可附可选 focus（0–1 归一化关键区域；Playwright 的 locator.boundingBox() 返回相对当前视口坐标，整窗截图用 box 除 viewport 宽高，fullPage 截图必须先加滚动偏移 x = (box.x + window.scrollX) / scrollWidth、y = (box.y + window.scrollY) / scrollHeight，element 截图不需要 focus，不要用图片像素除；截图前不要再滚动或改变布局，focus 要和截图同一时刻量取；focus 要框证明点本身，比如那段文字、按钮或卡片，不要框整行的布局容器，宽度尽量不超过约 600 CSS px，或截图宽度的 45%，证据本身就很宽时，改用 element 截图，或者拆成几张截图分别标注）。",
-    input: submitReviewInputSchema,
+      "所有步骤完成后，按这件事的每条验收标准提交 criteriaResults。自动项须通过并附 evidence，人工项填 passed: false 并附真实自验 evidence 供用户把关。report.summary 第一句就是一句话结论（要短），必须提供 report.leftovers（遗留问题逐条列出，没有遗留就给 []，不要再写进 summary）。report.screenshots 按验收点分组关联（criterionIds，使用不同文件路径），caption 写 15 字内（不要写成长解释，解释放在验收标准的 evidence 里）；每张可附可选 focus（0–1 归一化关键区域；Playwright 的 locator.boundingBox() 返回相对当前视口坐标，整窗截图用 box 除 viewport 宽高，fullPage 截图必须先加滚动偏移 x = (box.x + window.scrollX) / scrollWidth、y = (box.y + window.scrollY) / scrollHeight，element 截图不需要 focus，不要用图片像素除；截图前不要再滚动或改变布局，focus 要和截图同一时刻量取；focus 要框证明点本身，比如那段文字、按钮或卡片，不要框整行的布局容器，宽度尽量不超过约 600 CSS px，或截图宽度的 45%，证据本身就很宽时，改用 element 截图，或者拆成几张截图分别标注）。",
+    input: submitThingReviewInputSchema,
     async execute(input, { agent, paseo }) {
-      if (!agent.workspaceId) {
-        return { text: "当前 Agent 未绑定工作区。", isError: true };
-      }
+      if (!agent.workspaceId) return noWorkspace;
       try {
         const rootId = await resolveTaskRootWorkspaceId(paseo, agent.workspaceId);
-        const { plan, gaps, warnings } = await store.submitReview(rootId, input, agent.id);
+        const { book, thing, gaps, warnings } = await store.submitReview(rootId, input, agent.id);
         const warningSuffix = formatWarningsSuffix(warnings);
         if (gaps.length) {
           return {
             isError: true,
-            text: `目标未提交，尚需处理：\n${gaps.map((gap) => `- ${gap.message}`).join("\n")}${warningSuffix}`,
+            text: `未提交，尚需处理：\n${gaps.map((gap) => `- ${gap.message}`).join("\n")}${warningSuffix}`,
             structuredContent: { gaps, ...(warnings.length ? { warnings } : {}) },
           };
         }
-        const goal = requireDelivery(plan, input.deliveryId).nodes.find((node) => node.id === input.nodeId)!;
-        const evidenceCount = goal.acceptanceCriteria.filter((criterion) => criterion.evidence?.trim()).length;
-        const screenshotCount = goal.report?.screenshots.length ?? 0;
+        if (reflow) void runReflow(() => reflow.submitted(book, thing.id));
+        const evidenceCount = thing.acceptanceCriteria.filter((criterion) => criterion.evidence?.trim()).length;
+        const screenshotCount = thing.report?.screenshots.length ?? 0;
         return {
-          text: `目标「${goal.title}」已提交验收，附 ${evidenceCount} 条证据、${screenshotCount} 张截图，等待用户评审。${warningSuffix}`,
+          text: `「${thing.title}」已提交验收，附 ${evidenceCount} 条证据、${screenshotCount} 张截图，等待用户评审。${warningSuffix}${await todoFooter(paseo, book)}`,
           structuredContent: {
-            nodeId: goal.id,
-            reviewId: goal.reviewId,
+            thingId: thing.id,
+            reviewId: thing.reviewId,
             evidenceCount,
             screenshotCount,
             ...(warnings.length ? { warnings } : {}),
           },
         };
       } catch (err) {
-        return { text: err instanceof Error ? err.message : String(err), isError: true };
+        return fail(err);
       }
     },
   });
 
-  return [getTool, createDeliveryTool, upsertTool, removeTool, startTool, verifyTool, submitReviewTool];
+  const closeTool = defineAgentTool({
+    name: "task_map_close",
+    title: "收起或恢复一件事",
+    description:
+      "把一件事收起（带 reason）或恢复（reopen: true）。收起保留全部步骤、决定与报告、不再计入待办，但事情要有明确的结局：superseded＝旧方案被新事取代（开新事时直接用 task_map_create 的 supersedes 一步到位）；dropped＝确认不做了；paused＝用户明确说先放着（待办里以「暂缓」显示）。收起后在回复里一句话告知用户，可随时恢复；恢复会自动清除 reason 和取代关系。",
+    input: closeThingInputSchema,
+    async execute(input, { agent, paseo }) {
+      if (!agent.workspaceId) return noWorkspace;
+      try {
+        const rootId = await resolveTaskRootWorkspaceId(paseo, agent.workspaceId);
+        const { book, thing } = await store.closeThing(rootId, input);
+        const label = thing.title.trim() || thing.id;
+        return {
+          text: input.reopen
+            ? `已恢复「${label}」（thingId=${thing.id}），原因标记已清除。${await todoFooter(paseo, book)}`
+            : `已收起「${label}」（thingId=${thing.id}，原因：${thing.closeReason}），步骤与报告已保留，随时可恢复。${await todoFooter(paseo, book)}`,
+          structuredContent: {
+            thingId: thing.id,
+            closed: Boolean(thing.closedAt),
+            closeReason: thing.closeReason ?? null,
+            supersededBy: thing.supersededBy ?? null,
+            revision: book.revision,
+          },
+        };
+      } catch (err) {
+        return fail(err);
+      }
+    },
+  });
+
+  return [getTool, createTool, planTool, stepTool, decideTool, submitReviewTool, closeTool];
+}
+
+function requireThingOrNull(book: RouteBook): Thing | undefined {
+  return book.things.length ? requireThing(book) : undefined;
 }

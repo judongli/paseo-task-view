@@ -5,6 +5,7 @@ import {
   bucketMetadata,
   clampMenu,
   cleanRename,
+  closeThenDefer,
 } from "../client/secretary-task-menu-utils.ts";
 
 test("menu follows the cursor and keeps a six-pixel viewport inset", () => {
@@ -17,6 +18,7 @@ test("menu follows the cursor and keeps a six-pixel viewport inset", () => {
 });
 
 test("bucket changes use the sidebar key and clear it for active tasks", () => {
+  assert.deepEqual(bucketMetadata("priority"), { "paseo.taskBucket": "priority" });
   assert.deepEqual(bucketMetadata("active"), { "paseo.taskBucket": null });
   assert.deepEqual(bucketMetadata("paused"), { "paseo.taskBucket": "paused" });
   assert.deepEqual(bucketMetadata("completed"), { "paseo.taskBucket": "completed" });
@@ -37,4 +39,39 @@ test("rename trims input and skips empty or unchanged titles", () => {
   assert.equal(cleanRename("  \t", "原名"), null);
   assert.equal(cleanRename(" 原名 ", "原名 "), null);
   assert.equal(cleanRename("  新任务 A  ", "原名"), "新任务 A");
+});
+
+test("closeThenDefer closes synchronously and defers follow-up past microtasks", async () => {
+  const events = [];
+  await new Promise((resolve) => {
+    closeThenDefer(
+      () => {
+        events.push("close");
+        queueMicrotask(() => events.push("microtask-after-close"));
+      },
+      () => {
+        events.push("rename");
+        resolve();
+      },
+    );
+    events.push("sync-after-call");
+  });
+  assert.deepEqual(events, ["close", "sync-after-call", "microtask-after-close", "rename"]);
+});
+
+test("closeThenDefer passes the follow-up action to a custom scheduler after closing", () => {
+  const events = [];
+  let queued = null;
+  closeThenDefer(
+    () => events.push("close"),
+    () => events.push("rename"),
+    (fn) => {
+      events.push("schedule");
+      queued = fn;
+    },
+  );
+  assert.deepEqual(events, ["close", "schedule"]);
+  assert.equal(typeof queued, "function");
+  queued();
+  assert.deepEqual(events, ["close", "schedule", "rename"]);
 });

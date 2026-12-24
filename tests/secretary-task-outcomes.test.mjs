@@ -28,7 +28,7 @@ test("recordTaskOutcome creates an ordinary topic with the standing index link, 
   assert.equal(saved.content, [
     "# 任务与需求脉络（tasks.md）", "", "## 近期完成与主线记录", "",
     "<!-- task:wks_release -->", "- **2026-12-07 · 上线导出**（示例项目 · `feature/export`）",
-    "  - 目标：支持导出任务列表", "  - 结论：已支持 CSV；回归通过。", "",
+    "  - 目标：支持导出任务列表", "  - 结论：已支持 CSV；回归通过。", "<!-- /task -->", "",
   ].join("\n"));
   assert.deepEqual(await store.readFile(TASK_MEMORY_NAME), saved);
   assert.deepEqual(await store.recordTaskOutcome(outcome), saved);
@@ -58,7 +58,7 @@ test("recordTaskOutcome updates the same block in place while preserving manual 
   assert.equal(index.split(topicLink).length, 2);
   const tasks = (await store.readFile("tasks.md")).content;
   assert.equal(tasks.split("<!-- task:wks_release -->").length, 2);
-  assert.match(tasks, /<!-- task:wks_release -->\n- \*\*2026-12-08 · 再次验收\*\*[^\n]+\n  - 结论：新增边界用例通过。\n\n<!-- task:wks_other -->/);
+  assert.match(tasks, /<!-- task:wks_release -->\n- \*\*2026-12-08 · 再次验收\*\*[^\n]+\n  - 结论：新增边界用例通过。\n<!-- \/task -->\n\n<!-- task:wks_other -->/);
   assert.match(tasks, /<!-- task:wks_other -->\n- \*\*2026-12-07 · 相邻任务\*\*/);
   assert.match(tasks, /## 我手写的补充\n\n不要覆盖。\n$/);
 });
@@ -75,7 +75,7 @@ test("recordTaskOutcome appends a missing index section and keeps multi-line met
   assert.equal((await store.readFile()).content, `# 个人习惯\n\n习惯照旧。\n\n## 主题记忆索引\n\n${topicLink}\n`);
   assert.equal(record.content.match(/^<!-- task:/gm)?.length, 1);
   assert.doesNotMatch(record.content, /<script>|^### 真实目标|\[测试链接\]\(/m);
-  assert.match(record.content, /进…\n$/);
+  assert.match(record.content, /进…\n<!-- \/task -->\n$/);
   await assert.rejects(store.recordTaskOutcome({ ...outcome, workspaceId: "wks_unsafe -->" }), /MEMORY_INVALID_TASK/);
   assert.deepEqual(await store.readFile("tasks.md"), record);
 });

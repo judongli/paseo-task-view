@@ -27,6 +27,9 @@ const savedFeedItemSchema = secretaryInboxItemSchema.extend({
   summary: z.string().nullish().catch(undefined),
   lastLeaderMessageAt: z.string().nullish().catch(undefined),
 });
+// Existing read markers stay ISO strings. An explicit "mark unread" must
+// survive earlier user replies, but not the next reply or a new read action.
+type ReadState = Record<string, string | { unreadAt: string }>;
 type SavedFeedItem = z.infer<typeof savedFeedItemSchema>;
 
 export class AgendaStore {
@@ -35,7 +38,7 @@ export class AgendaStore {
   private readonly receiptsPath: string;
   private readonly feedArchivePath: string;
   private cache: AgendaDocument | null = null;
-  private readMarkersCache: Record<string, string> | null = null;
+  private readMarkersCache: ReadState | null = null;
   private receiptsCache: RoutingReceipt[] | null = null;
   private feedArchiveCache: Record<string, SavedFeedItem> | null = null;
   private readonly listeners = new Set<(doc: AgendaDocument) => void>();
@@ -179,32 +182,48 @@ export class AgendaStore {
   }
 
   async getReadMarkers(): Promise<Record<string, string>> {
+    return Object.fromEntries(Object.entries(await this.getReadState())
+      .filter((entry): entry is [string, string] => typeof entry[1] === "string"));
+  }
+
+  async getReadState(): Promise<ReadState> {
     if (this.readMarkersCache) return this.readMarkersCache;
     try {
       const raw = await readFile(this.readStatePath, "utf-8");
       const parsed = JSON.parse(raw);
       if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-        this.readMarkersCache = parsed as Record<string, string>;
+        this.readMarkersCache ??= parsed as ReadState;
         return this.readMarkersCache;
       }
     } catch {
       // No read markers yet
     }
-    this.readMarkersCache = {};
+    this.readMarkersCache ??= {};
     return this.readMarkersCache;
   }
 
-  async setReadMarker(workspaceId: string, markerAt: string | null): Promise<void> {
+  private readonly readListeners = new Set<() => void>();
+
+  subscribeReadChanges(listener: () => void) {
+    this.readListeners.add(listener);
+    return () => this.readListeners.delete(listener);
+  }
+
+  async setReadMarker(workspaceId: string, markerAt: string | null, fromTimeline = false): Promise<void> {
     return this.enqueue(async () => {
-      const markers = { ...(await this.getReadMarkers()) };
+      const markers = { ...(await this.getReadState()) };
+      const previous = markers[workspaceId];
       if (markerAt) {
+        if (typeof previous === "string" && Date.parse(previous) >= Date.parse(markerAt)) return;
+        if (fromTimeline && typeof previous === "object" && Date.parse(previous.unreadAt) > Date.parse(markerAt)) return;
         markers[workspaceId] = markerAt;
       } else {
-        delete markers[workspaceId];
+        markers[workspaceId] = { unreadAt: new Date().toISOString() };
       }
       await mkdir(path.dirname(this.readStatePath), { recursive: true });
       await writeFile(this.readStatePath, `${JSON.stringify(markers, null, 2)}\n`, "utf-8");
       this.readMarkersCache = markers;
+      for (const listener of this.readListeners) listener();
     });
   }
 

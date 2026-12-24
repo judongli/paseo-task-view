@@ -1,10 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Animated, Platform, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
-import type { PluginAgentSnapshot, PluginTheme, PluginWorkspaceSnapshot } from "@getpaseo/plugin";
+import type { PluginTheme, PluginWorkspaceSnapshot } from "@getpaseo/plugin";
 import {
-  useAgent,
-  useAgents,
-  usePaseo,
   useSubscription,
   useWorkspace,
   useWorkspaces,
@@ -17,11 +14,12 @@ import {
   type TaskPlanSummary,
 } from "../shared/plan-contracts";
 import {
-  isTaskAgentRunning,
+  isActiveTaskBucket,
+  isPendingTaskState,
+  leaderRosterLiveStateSchema,
+  readTaskBucketFromMetadata,
   resolveTaskLiveState,
-  resolveTaskRunningState,
-  SECRETARY_ROLE_LABEL,
-  SECRETARY_ROLE_VALUE,
+  taskStatePriority,
   type LeaderRosterLiveState,
 } from "../shared/secretary-contracts";
 import type { PluginWorkspaceLayoutHandle } from "./layout-bridge";
@@ -29,140 +27,79 @@ import {
   getLastWorkspaceId,
   registerReturnToWorkspaceHandler,
   rememberLastWorkspaceId,
-  toggleSecretaryScreen,
 } from "./secretary-nav-bridge";
+import { useTaskStates } from "./task-states";
 import { readTaskParentId } from "./task-tree";
-
-const TASK_BUCKET_META_KEY = "paseo.taskBucket";
-type TaskBucket = "active" | "paused" | "completed";
-
-function readTaskBucket(ws: PluginWorkspaceSnapshot): TaskBucket {
-  const val = ws.metadata?.[TASK_BUCKET_META_KEY];
-  if (val === "paused") return "paused";
-  if (val === "completed") return "completed";
-  return "active";
-}
+import { pressPoint, SecretaryTaskContextMenu, TaskRenameInput, type MenuTarget } from "./secretary-task-context-menu";
 
 interface TaskLiveState {
-  readonly category: "pending" | "running" | "idle";
   readonly badgeLabel: string | null;
   readonly color: string;
   readonly badgeBg: string;
   readonly badgeText: string;
   readonly pulsing: boolean;
-  readonly isPendingReview: boolean;
 }
 
 function styleTaskLiveState(liveState: LeaderRosterLiveState, theme: PluginTheme): TaskLiveState {
   if (liveState === "needs_input") {
     return {
-      category: "pending",
       badgeLabel: "待回复",
       color: "#ea580c",
       badgeBg: "#ea580c",
       badgeText: "#ffffff",
       pulsing: true,
-      isPendingReview: false,
     };
   }
   if (liveState === "running") {
     return {
-      category: "running",
       badgeLabel: "运行中",
       color: "#2563eb",
       badgeBg: "#2563eb",
       badgeText: "#ffffff",
       pulsing: true,
-      isPendingReview: false,
     };
   }
   if (liveState === "pending_review") {
     return {
-      category: "pending",
       badgeLabel: "待验收",
       color: "#d97706",
       badgeBg: "#d97706",
       badgeText: "#ffffff",
       pulsing: true,
-      isPendingReview: true,
     };
   }
   if (liveState === "failed") {
     return {
-      category: "pending",
       badgeLabel: "异常",
       color: theme.colors.statusDanger,
       badgeBg: theme.colors.statusDanger,
       badgeText: "#ffffff",
       pulsing: false,
-      isPendingReview: false,
     };
   }
   if (liveState === "attention") {
     return {
-      category: "pending",
       badgeLabel: "待查看",
       color: "#d97706",
       badgeBg: "rgba(217, 119, 6, 0.14)",
       badgeText: "#b45309",
       pulsing: true,
-      isPendingReview: false,
     };
   }
   return {
-    category: "idle",
     badgeLabel: null,
     color: theme.colors.statusSuccess,
     badgeBg: "transparent",
     badgeText: theme.colors.foregroundMuted,
     pulsing: false,
-    isPendingReview: false,
   };
 }
 
-function quickPriority(ws: PluginWorkspaceSnapshot, planSummary?: TaskPlanSummary): number {
-  if (ws.indicator === "needs_input") return 0;
-  if (ws.indicator === "running") return 4;
-  if (planSummary?.goalStatus === "pending_review" || (planSummary?.pendingReview ?? 0) > 0) return 1;
-  if (ws.indicator === "failed" || (planSummary?.failed ?? 0) > 0) return 2;
-  if (ws.indicator === "attention") return 3;
-  return 5;
-}
+const PRIORITY_GROUP_PREFIX = "priority:";
 
-function isWorkspacePending(ws: PluginWorkspaceSnapshot, planSummary?: TaskPlanSummary): boolean {
-  if (ws.indicator === "needs_input") return true;
-  if (ws.indicator === "running") return false;
-  return (
-    ws.indicator === "failed" ||
-    ws.indicator === "attention" ||
-    planSummary?.goalStatus === "pending_review" || (planSummary?.pendingReview ?? 0) > 0 ||
-    (planSummary?.failed ?? 0) > 0
-  );
-}
-
-function workspaceKey(hostId: string, workspaceId: string): string {
-  return JSON.stringify([hostId, workspaceId]);
-}
-
-const childWorkspacesByParentQuery = {
-  groupBy: (ws: PluginWorkspaceSnapshot) => {
-    const parentId = ws.parentWorkspace?.id || readTaskParentId(ws.metadata);
-    return parentId ? workspaceKey(ws.hostId, parentId) : [];
-  },
-};
-
-const runningWorkspacesQuery = {
-  where: (ws: PluginWorkspaceSnapshot) => !ws.background && ws.status === "running",
-};
-
-function isForegroundTaskAgent(agent: PluginAgentSnapshot): boolean {
-  return !agent.background && agent.labels[SECRETARY_ROLE_LABEL] !== SECRETARY_ROLE_VALUE;
-}
-
-function selectLeaderState(agent: PluginAgentSnapshot) {
-  const { status, attentionReason, requiresAttention } = agent;
-  return { status, attentionReason, requiresAttention };
-}
+const orderedTaskStates = [...leaderRosterLiveStateSchema.options].sort(
+  (a, b) => taskStatePriority[a] - taskStatePriority[b],
+);
 
 function PulseDot({ color, size = 7 }: { color: string; size?: number }) {
   const opacity = useRef(new Animated.Value(1)).current;
@@ -194,158 +131,52 @@ function PulseDot({ color, size = 7 }: { color: string; size?: number }) {
 interface TaskRowProps {
   workspaceRef: WorkspaceRef;
   activeWorkspaceId: string | null;
-  childrenByParent: ReadonlyMap<string, readonly WorkspaceRef[]>;
-  runningWorkspaceKeys: ReadonlySet<string>;
+  liveState: LeaderRosterLiveState;
   search: string;
   planSummary?: TaskPlanSummary;
   theme: PluginTheme;
+  renaming: boolean;
   onOpenWorkspace: (ref: WorkspaceRef) => void;
-  onOpenProgressMap: (hostWorkspaceId: string, ref: WorkspaceRef) => void;
+  onOpenTaskState: (ref: WorkspaceRef) => void;
+  onOpenMenu: (target: MenuTarget) => void;
+  onFinishRename: () => void;
+  onError: (message: string) => void;
 }
 
 function TaskRow({
   workspaceRef,
   activeWorkspaceId,
-  childrenByParent,
-  runningWorkspaceKeys,
+  liveState,
   search,
   planSummary,
   theme,
+  renaming,
   onOpenWorkspace,
-  onOpenProgressMap,
+  onOpenTaskState,
+  onOpenMenu,
+  onFinishRename,
+  onError,
 }: TaskRowProps) {
-  const paseo = usePaseo();
   const ws = useWorkspace(workspaceRef);
   const { id: rootId, hostId } = workspaceRef;
 
   const childQuery = useMemo(
     (): Query<PluginWorkspaceSnapshot> & { groupBy?: undefined } => ({
+      hosts: [hostId],
       where: (candidate) =>
         !candidate.background &&
         candidate.id !== rootId &&
         (candidate.parentWorkspace?.id === rootId ||
           readTaskParentId(candidate.metadata) === rootId),
     }),
-    [rootId],
+    [hostId, rootId],
   );
   const childRefs = useWorkspaces(childQuery);
 
-  const familyIds = useMemo(() => {
-    const ids = new Set([rootId]);
-    for (const id of ids) {
-      for (const child of childrenByParent.get(workspaceKey(hostId, id)) ?? []) {
-        ids.add(child.id);
-      }
-    }
-    return ids;
-  }, [childrenByParent, hostId, rootId]);
-
-  const leaderQuery = useMemo<Query<PluginAgentSnapshot> & { groupBy?: undefined }>(
-    () => ({
-      hosts: [hostId],
-      where: (agent) =>
-        agent.workspaceId === rootId &&
-        isForegroundTaskAgent(agent) &&
-        !agent.labels["paseo.parent-agent-id"],
-      orderBy: ["updatedAt", "desc"],
-    }),
-    [hostId, rootId],
-  );
-  const leaderRefs = useAgents(leaderQuery);
-  const leader = useAgent(leaderRefs[0] ?? "", selectLeaderState);
-
-  const isFamilyAgent = useCallback(
-    (agent: PluginAgentSnapshot) =>
-      isForegroundTaskAgent(agent) && familyIds.has(agent.workspaceId),
-    [familyIds],
-  );
-  const familyAgentsQuery = useMemo(
-    (): Query<PluginAgentSnapshot> & { groupBy?: undefined } => ({
-      hosts: [hostId],
-      where: isFamilyAgent,
-    }),
-    [hostId, isFamilyAgent],
-  );
-  const familyAgents = useAgents(familyAgentsQuery);
-  const runningFamilyAgentsQuery = useMemo(
-    (): Query<PluginAgentSnapshot> & { groupBy?: undefined } => ({
-      hosts: [hostId],
-      where: (agent) => isFamilyAgent(agent) && isTaskAgentRunning(agent.status),
-    }),
-    [hostId, isFamilyAgent],
-  );
-  const runningFamilyAgents = useAgents(runningFamilyAgentsQuery);
-  const childWorkspaceRunning = useMemo(() => {
-    for (const id of familyIds) {
-      if (id !== rootId && runningWorkspaceKeys.has(workspaceKey(hostId, id))) return true;
-    }
-    return false;
-  }, [familyIds, runningWorkspaceKeys, hostId, rootId]);
-
   const [hovered, setHovered] = useState(false);
-  const [editing, setEditing] = useState(false);
-  const [titleDraft, setTitleDraft] = useState("");
-  const [confirmingArchive, setConfirmingArchive] = useState(false);
-  const [busy, setBusy] = useState(false);
 
   const isSelected =
     activeWorkspaceId === rootId || childRefs.some((c) => c.id === activeWorkspaceId);
-
-  const handleStartRename = useCallback(() => {
-    if (!ws) return;
-    setConfirmingArchive(false);
-    setTitleDraft(ws.title?.trim() || ws.name || ws.projectDisplayName);
-    setEditing(true);
-  }, [ws]);
-
-  const handleCommitRename = useCallback(async () => {
-    if (!ws) return;
-    const clean = titleDraft.trim();
-    setEditing(false);
-    if (!clean || clean === (ws.title?.trim() || ws.name)) return;
-    setBusy(true);
-    try {
-      await paseo.workspaces.ref(ws.ref).setTitle(clean);
-    } catch {
-      // Ignore rename error
-    } finally {
-      setBusy(false);
-    }
-  }, [paseo, titleDraft, ws]);
-
-  const handleSetBucket = useCallback(
-    async (nextBucket: TaskBucket) => {
-      if (!ws) return;
-      setConfirmingArchive(false);
-      setBusy(true);
-      try {
-        await paseo.workspaces.ref(ws.ref).setMetadata({
-          [TASK_BUCKET_META_KEY]: nextBucket === "active" ? null : nextBucket,
-        });
-      } catch {
-        // Ignore metadata error
-      } finally {
-        setBusy(false);
-      }
-    },
-    [paseo, ws],
-  );
-
-  const handleArchive = useCallback(async () => {
-    if (!ws) return;
-    setBusy(true);
-    try {
-      if (childRefs.length > 0) {
-        await Promise.all(childRefs.map((c) => paseo.workspaces.ref(c).archive().catch(() => {})));
-      }
-      await paseo.workspaces.ref(ws.ref).archive();
-    } catch {
-      // Ignore archive error
-    } finally {
-      setBusy(false);
-      setConfirmingArchive(false);
-    }
-  }, [childRefs, paseo, ws]);
 
   if (!ws) return null;
 
@@ -366,28 +197,19 @@ function TaskRow({
     if (!haystack.includes(query)) return null;
   }
 
-  const bucket = readTaskBucket(ws);
+  const bucket = readTaskBucketFromMetadata(ws.metadata);
   const completed = bucket === "completed";
   const paused = bucket === "paused";
-  const isActiveBucket = bucket === "active";
-  const liveState = resolveTaskLiveState({
-    rawStatus: ws.status,
-    leader,
-    isRunning: resolveTaskRunningState({
-      rawStatus: ws.status,
-      childWsRunning: childWorkspaceRunning,
-      hasFamilyAgents: familyAgents.length > 0,
-      runningAgentCount: runningFamilyAgents.length,
-    }),
-    summary: planSummary,
-  });
+  const isActiveBucket = isActiveTaskBucket(bucket);
+  const pending = isActiveBucket && isPendingTaskState(liveState);
   const state = styleTaskLiveState(liveState, theme);
   const label = ws.title?.trim() || ws.name || ws.projectDisplayName;
   const adds = ws.diffStat?.additions ?? 0;
   const dels = ws.diffStat?.deletions ?? 0;
   const hasDiff = adds > 0 || dels > 0;
   const branchCount = childRefs.length + 1;
-  const showInlineActions = !editing && (hovered || isSelected || confirmingArchive);
+  // Touch has no hover, so native platforms always show the entry point.
+  const showMenuButton = !renaming && (Platform.OS !== "web" || hovered || isSelected);
 
   return (
     <View testID={`task-sidebar-row-${rootId}`}>
@@ -396,6 +218,13 @@ function TaskRow({
         {...(Platform.OS === "web" ? {
           onMouseEnter: () => setHovered(true),
           onMouseLeave: () => setHovered(false),
+          ...(renaming ? {} : {
+            onContextMenu: (event: React.MouseEvent) => {
+              event.preventDefault();
+              event.stopPropagation();
+              onOpenMenu({ id: rootId, ref: workspaceRef, x: event.clientX, y: event.clientY });
+            },
+          }),
         } : {})}
         style={[
           styles.taskCard,
@@ -406,16 +235,16 @@ function TaskRow({
                 ? theme.colors.surface1
                 : "transparent",
             borderColor:
-              isActiveBucket && state.category === "pending"
+              pending
                 ? state.color
                 : isSelected
                   ? theme.colors.border
                   : "transparent",
-            opacity: busy || Boolean(ws.archivingAt) ? 0.55 : isActiveBucket ? 1 : 0.78,
+            opacity: Boolean(ws.archivingAt) ? 0.55 : isActiveBucket ? 1 : 0.78,
           },
         ]}
       >
-        {!editing ? (
+        {!renaming ? (
           <Pressable
             accessibilityRole="button"
             accessibilityLabel={label}
@@ -426,7 +255,7 @@ function TaskRow({
         ) : null}
         {/* Passive content lets the base press target cover the full card, including metadata and gaps. */}
         <View pointerEvents="box-none" style={styles.taskTopRow}>
-          <View pointerEvents={editing ? "box-none" : "none"} style={styles.taskTitleArea}>
+          <View pointerEvents={renaming ? "box-none" : "none"} style={styles.taskTitleArea}>
             {completed ? (
               <Text style={[styles.completedCheck, { color: theme.colors.statusSuccess }]}>✓</Text>
             ) : paused ? (
@@ -440,22 +269,8 @@ function TaskRow({
               />
             )}
 
-            {editing ? (
-              <TextInput
-                value={titleDraft}
-                onChangeText={setTitleDraft}
-                autoFocus
-                onSubmitEditing={() => void handleCommitRename()}
-                onBlur={() => void handleCommitRename()}
-                style={[
-                  styles.inlineRenameInput,
-                  {
-                    color: theme.colors.foreground,
-                    backgroundColor: theme.colors.surface0,
-                    borderColor: theme.colors.accent,
-                  },
-                ]}
-              />
+            {renaming ? (
+              <TaskRenameInput workspace={ws} theme={theme} onFinish={onFinishRename} onError={onError} />
             ) : (
               <Text
                 testID="task-sidebar-title"
@@ -465,7 +280,7 @@ function TaskRow({
                   {
                     color: theme.colors.foreground,
                     fontWeight:
-                      isSelected || (isActiveBucket && state.category === "pending") ? "600" : "500",
+                      isSelected || pending ? "600" : "500",
                   },
                 ]}
               >
@@ -474,16 +289,10 @@ function TaskRow({
             )}
           </View>
 
-          {!editing && isActiveBucket && state.badgeLabel ? (
+          {!renaming && isActiveBucket && state.badgeLabel ? (
             <Pressable
               testID={`task-sidebar-state-${liveState}`}
-              onPress={() => {
-                if (state.isPendingReview) {
-                  onOpenProgressMap(rootId, ws.ref);
-                } else {
-                  onOpenWorkspace(ws.ref);
-                }
-              }}
+              onPress={() => onOpenTaskState(ws.ref)}
               style={[styles.stateBadge, { backgroundColor: state.badgeBg }]}
             >
               <Text style={[styles.stateBadgeText, { color: state.badgeText }]}>
@@ -492,63 +301,17 @@ function TaskRow({
             </Pressable>
           ) : null}
 
-          {showInlineActions ? (
-            <View pointerEvents="box-none" style={styles.inlineActions}>
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel="重命名"
-                onPress={handleStartRename}
-                hitSlop={4}
-                style={[styles.iconBtn, { backgroundColor: theme.colors.surface0 }]}
-              >
-                <Text style={[styles.iconBtnText, { color: theme.colors.foregroundMuted }]}>✎</Text>
-              </Pressable>
-              {isActiveBucket ? (
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityLabel="暂停"
-                  onPress={() => void handleSetBucket("paused")}
-                  hitSlop={4}
-                  style={[styles.iconBtn, { backgroundColor: theme.colors.surface0 }]}
-                >
-                  <Text style={[styles.iconBtnText, { color: theme.colors.foregroundMuted }]}>
-                    ⏸
-                  </Text>
-                </Pressable>
-              ) : (
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityLabel={paused ? "恢复" : "移回进行中"}
-                  onPress={() => void handleSetBucket("active")}
-                  hitSlop={4}
-                  style={[styles.iconBtn, { backgroundColor: theme.colors.surface0 }]}
-                >
-                  <Text style={[styles.iconBtnText, { color: theme.colors.accent }]}>
-                    {paused ? "▶" : "↩"}
-                  </Text>
-                </Pressable>
-              )}
-              {!completed ? (
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityLabel="完成"
-                  onPress={() => void handleSetBucket("completed")}
-                  hitSlop={4}
-                  style={[styles.iconBtn, { backgroundColor: theme.colors.surface0 }]}
-                >
-                  <Text style={[styles.iconBtnText, { color: theme.colors.statusSuccess }]}>✓</Text>
-                </Pressable>
-              ) : null}
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel="归档"
-                onPress={() => setConfirmingArchive((prev) => !prev)}
-                hitSlop={4}
-                style={[styles.iconBtn, { backgroundColor: theme.colors.surface0 }]}
-              >
-                <Text style={[styles.iconBtnText, { color: theme.colors.foregroundMuted }]}>⌫</Text>
-              </Pressable>
-            </View>
+          {showMenuButton ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={`「${label}」任务菜单`}
+              testID={`task-sidebar-menu-${rootId}`}
+              onPress={(event) => onOpenMenu({ id: rootId, ref: workspaceRef, ...pressPoint(event) })}
+              hitSlop={6}
+              style={styles.menuBtn}
+            >
+              <Text style={[styles.iconBtnText, { color: theme.colors.foregroundMuted }]}>···</Text>
+            </Pressable>
           ) : null}
         </View>
 
@@ -569,32 +332,6 @@ function TaskRow({
             </Text>
           ) : null}
         </View>
-
-        {confirmingArchive ? (
-          <View style={[styles.inlineArchiveBar, { borderTopColor: theme.colors.border }]}>
-            <Text style={[styles.inlineArchiveText, { color: theme.colors.foregroundMuted }]}>
-              {childRefs.length > 0 ? `归档含 ${childRefs.length} 个子分支？` : "归档到历史？"}
-            </Text>
-            <View style={styles.inlineArchiveBtns}>
-              <Pressable
-                accessibilityRole="button"
-                onPress={() => setConfirmingArchive(false)}
-                style={[styles.tinyBtn, { borderColor: theme.colors.border }]}
-              >
-                <Text style={[styles.tinyBtnText, { color: theme.colors.foregroundMuted }]}>
-                  取消
-                </Text>
-              </Pressable>
-              <Pressable
-                accessibilityRole="button"
-                onPress={() => void handleArchive()}
-                style={[styles.tinyBtn, { backgroundColor: theme.colors.statusDanger, borderColor: theme.colors.statusDanger }]}
-              >
-                <Text style={[styles.tinyBtnText, { color: "#ffffff" }]}>归档</Text>
-              </Pressable>
-            </View>
-          </View>
-        ) : null}
       </View>
     </View>
   );
@@ -614,6 +351,16 @@ export function TaskSidebarView({
   const [search, setSearch] = useState("");
   const [pausedExpanded, setPausedExpanded] = useState(false);
   const [completedExpanded, setCompletedExpanded] = useState(false);
+  const [menu, setMenu] = useState<MenuTarget | null>(null);
+  const [renamingId, setRenamingId] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const closeMenu = useCallback(() => setMenu(null), []);
+  useEffect(() => {
+    if (!notice) return;
+    const timer = setTimeout(() => setNotice(null), 4000);
+    return () => clearTimeout(timer);
+  }, [notice]);
+  const finishRename = useCallback(() => setRenamingId(null), []);
   const [planSummaries, setPlanSummaries] = useState<readonly TaskPlanSummary[]>([]);
 
   const activeWorkspaceId = active.workspace?.id ?? null;
@@ -638,96 +385,60 @@ export function TaskSidebarView({
     [planSummaries],
   );
 
-  const isRootTask = useCallback(
-    (ws: PluginWorkspaceSnapshot) =>
+  const taskStates = useTaskStates();
+  // Group by the exact state used by the row and keyboard navigation. A
+  // workspace indicator is only a fallback while the server has no entry.
+  const rootQuery = useMemo(() => ({
+    where: (ws: PluginWorkspaceSnapshot) =>
       !ws.background && !ws.parentWorkspace && readTaskParentId(ws.metadata) === null,
-    [],
-  );
-
-  const sortTasks = useCallback(
-    (a: PluginWorkspaceSnapshot, b: PluginWorkspaceSnapshot) => {
-      const rankDiff =
-        quickPriority(a, summaryByRoot.get(a.id)) - quickPriority(b, summaryByRoot.get(b.id));
-      if (rankDiff !== 0) return rankDiff;
-      const aTime = a.lastPromptAt ?? a.createdAt ?? "";
-      const bTime = b.lastPromptAt ?? b.createdAt ?? "";
-      return bTime.localeCompare(aTime);
+    groupBy: (ws: PluginWorkspaceSnapshot) => {
+      const bucket = readTaskBucketFromMetadata(ws.metadata);
+      if (bucket === "paused" || bucket === "completed") return bucket;
+      const state = taskStates.get(ws.id) ?? resolveTaskLiveState({
+        rawStatus: ws.indicator,
+        isRunning: ws.indicator === "running",
+        summary: summaryByRoot.get(ws.id),
+      });
+      // Priority tasks keep their live state but live in their own section.
+      return bucket === "priority" ? `${PRIORITY_GROUP_PREFIX}${state}` : state;
     },
-    [summaryByRoot],
-  );
-
-  // Group 1: Pending (needs human attention — active tasks only)
-  const pendingQuery = useMemo(
-    (): Query<PluginWorkspaceSnapshot> & { groupBy?: undefined } => ({
-      where: (ws) =>
-        isRootTask(ws) &&
-        readTaskBucket(ws) === "active" &&
-        isWorkspacePending(ws, summaryByRoot.get(ws.id)),
-      orderBy: sortTasks,
-    }),
-    [isRootTask, sortTasks, summaryByRoot],
-  );
-
-  // Group 2: Active / In-Progress (running or quiet, active bucket only)
-  const activeQuery = useMemo(
-    (): Query<PluginWorkspaceSnapshot> & { groupBy?: undefined } => ({
-      where: (ws) =>
-        isRootTask(ws) &&
-        readTaskBucket(ws) === "active" &&
-        !isWorkspacePending(ws, summaryByRoot.get(ws.id)),
-      orderBy: sortTasks,
-    }),
-    [isRootTask, sortTasks, summaryByRoot],
-  );
-
-  // Group 3: Paused (shelved for later, collapsed by default)
-  const pausedQuery = useMemo(
-    (): Query<PluginWorkspaceSnapshot> & { groupBy?: undefined } => ({
-      where: (ws) => isRootTask(ws) && readTaskBucket(ws) === "paused",
-      orderBy: (a, b) => {
-        const aTime = a.lastPromptAt ?? a.createdAt ?? "";
-        const bTime = b.lastPromptAt ?? b.createdAt ?? "";
-        return bTime.localeCompare(aTime);
-      },
-    }),
-    [isRootTask],
-  );
-
-  // Group 4: Completed (collapsed by default so completed tasks don't distract)
-  const completedQuery = useMemo(
-    (): Query<PluginWorkspaceSnapshot> & { groupBy?: undefined } => ({
-      where: (ws) => isRootTask(ws) && readTaskBucket(ws) === "completed",
-      orderBy: (a, b) => {
-        const aTime = a.lastPromptAt ?? a.createdAt ?? "";
-        const bTime = b.lastPromptAt ?? b.createdAt ?? "";
-        return bTime.localeCompare(aTime);
-      },
-    }),
-    [isRootTask],
-  );
-
-  const pendingRefs = useWorkspaces(pendingQuery);
-  const activeRefs = useWorkspaces(activeQuery);
-  const pausedRefs = useWorkspaces(pausedQuery);
-  const completedRefs = useWorkspaces(completedQuery);
-  const childWorkspaceGroups = useWorkspaces(childWorkspacesByParentQuery);
-  const runningWorkspaces = useWorkspaces(runningWorkspacesQuery);
-  const childrenByParent = useMemo(
-    () => new Map(childWorkspaceGroups.map(({ key, items }) => [key, items])),
-    [childWorkspaceGroups],
-  );
-  const runningWorkspaceKeys = useMemo(
-    () => new Set(runningWorkspaces.map(({ hostId, id }) => workspaceKey(hostId, id))),
-    [runningWorkspaces],
-  );
-
-  const workspaceRefById = useMemo(() => {
-    const map = new Map<string, WorkspaceRef>();
-    for (const r of [...pendingRefs, ...activeRefs, ...pausedRefs, ...completedRefs]) {
-      map.set(r.id, r);
+    orderBy: (a: PluginWorkspaceSnapshot, b: PluginWorkspaceSnapshot) =>
+      (b.lastPromptAt ?? b.createdAt ?? "").localeCompare(a.lastPromptAt ?? a.createdAt ?? ""),
+  }), [taskStates, summaryByRoot]);
+  const groups = useWorkspaces(rootQuery);
+  const { priorityRefs, pendingRefs, activeRefs, pausedRefs, completedRefs, stateByKey, workspaceRefById } = useMemo(() => {
+    const byGroup = new Map(groups.map(({ key, items }) => [key, items]));
+    const priorityRefs: WorkspaceRef[] = [];
+    const pendingRefs: WorkspaceRef[] = [];
+    const activeRefs: WorkspaceRef[] = [];
+    const stateByKey = new Map<string, LeaderRosterLiveState>();
+    for (const state of orderedTaskStates) {
+      for (const ref of byGroup.get(`${PRIORITY_GROUP_PREFIX}${state}`) ?? []) {
+        priorityRefs.push(ref);
+        stateByKey.set(ref.key, state);
+      }
+      const section = isPendingTaskState(state) ? pendingRefs : activeRefs;
+      for (const ref of byGroup.get(state) ?? []) {
+        section.push(ref);
+        stateByKey.set(ref.key, state);
+      }
     }
-    return map;
-  }, [activeRefs, completedRefs, pausedRefs, pendingRefs]);
+    const pausedRefs = byGroup.get("paused") ?? [];
+    const completedRefs = byGroup.get("completed") ?? [];
+    const workspaceRefById = new Map<string, WorkspaceRef>();
+    for (const { items } of groups) {
+      for (const ref of items) workspaceRefById.set(ref.id, ref);
+    }
+    return { priorityRefs, pendingRefs, activeRefs, pausedRefs, completedRefs, stateByKey, workspaceRefById };
+  }, [groups]);
+  // Cmd+Shift+] order: pending priority tasks first, then ordinary pending tasks.
+  const navigationRefs = useMemo(
+    () => [
+      ...priorityRefs.filter((ref) => isPendingTaskState(stateByKey.get(ref.key) ?? "idle")),
+      ...pendingRefs,
+    ],
+    [pendingRefs, priorityRefs, stateByKey],
+  );
 
   const handleOpenWorkspace = useCallback(
     (ref: WorkspaceRef) => {
@@ -737,12 +448,12 @@ export function TaskSidebarView({
     [dismiss, navigation],
   );
 
-  const handleOpenProgressMap = useCallback(
-    (hostWorkspaceId: string, ref: WorkspaceRef) => {
-      navigation.openWorkspace(ref);
-      dismiss();
+  const handleOpenTaskState = useCallback(
+    (ref: WorkspaceRef) => {
+      handleOpenWorkspace(ref);
+      if (stateByKey.get(ref.key) !== "pending_review") return;
       setTimeout(() => {
-        const targetLayout = getWorkspaceLayout(hostWorkspaceId);
+        const targetLayout = getWorkspaceLayout(ref.id);
         if (!targetLayout) return;
         try {
           targetLayout.open(
@@ -754,39 +465,15 @@ export function TaskSidebarView({
         }
       }, 120);
     },
-    [dismiss, getWorkspaceLayout, navigation],
-  );
-
-  const handleOpenWorkspaceById = useCallback(
-    (workspaceId: string, openMap = false) => {
-      const existingRef = workspaceRefById.get(workspaceId);
-      const fallbackHostId = active.workspace?.hostId ?? pendingRefs[0]?.hostId ?? activeRefs[0]?.hostId ?? "";
-      const ref: WorkspaceRef = existingRef ?? {
-        kind: "workspace",
-        key: `${fallbackHostId}:${workspaceId}`,
-        hostId: fallbackHostId,
-        id: workspaceId,
-      };
-      if (openMap) {
-        handleOpenProgressMap(workspaceId, ref);
-      } else {
-        handleOpenWorkspace(ref);
-      }
-    },
-    [active.workspace?.hostId, activeRefs, handleOpenProgressMap, handleOpenWorkspace, pendingRefs, workspaceRefById],
+    [getWorkspaceLayout, handleOpenWorkspace, stateByKey],
   );
 
   const handleJumpNextPending = useCallback(() => {
-    if (pendingRefs.length === 0) return;
-    const currentIdx = pendingRefs.findIndex((r) => r.id === activeWorkspaceId);
-    const nextRef = pendingRefs[(currentIdx + 1) % pendingRefs.length];
-    const summary = summaryByRoot.get(nextRef.id);
-    if (summary?.goalStatus === "pending_review" || (summary?.pendingReview ?? 0) > 0) {
-      handleOpenProgressMap(nextRef.id, nextRef);
-    } else {
-      handleOpenWorkspace(nextRef);
-    }
-  }, [activeWorkspaceId, handleOpenProgressMap, handleOpenWorkspace, pendingRefs, summaryByRoot]);
+    if (navigationRefs.length === 0) return;
+    const currentIdx = navigationRefs.findIndex((r) => r.id === activeWorkspaceId);
+    const nextRef = navigationRefs[(currentIdx + 1) % navigationRefs.length];
+    handleOpenTaskState(nextRef);
+  }, [activeWorkspaceId, handleOpenTaskState, navigationRefs]);
 
   // Register return-to-last-workspace handler for Cmd+M two-way toggle
   useEffect(() => {
@@ -804,8 +491,7 @@ export function TaskSidebarView({
     };
   }, [dismiss, navigation, workspaceRefById]);
 
-  // Global capture-phase keyboard listener on Web/Electron so Cmd+M / Option+M instantly toggles
-  // between the full-page ✦ 秘书 screen and the last active task workspace.
+  // Cmd/Ctrl+Shift+] cycles through pending rows in their displayed order.
   useEffect(() => {
     const win =
       typeof globalThis !== "undefined"
@@ -837,9 +523,27 @@ export function TaskSidebarView({
     return () => {
       win.removeEventListener?.("keydown", onKeyDown, true);
     };
-  }, [dismiss, handleJumpNextPending]);
+  }, [handleJumpNextPending]);
 
-  const totalCount = pendingRefs.length + activeRefs.length + pausedRefs.length + completedRefs.length;
+  const renderRow = (ref: WorkspaceRef) => (
+    <TaskRow
+      key={ref.key}
+      workspaceRef={ref}
+      activeWorkspaceId={activeWorkspaceId}
+      liveState={stateByKey.get(ref.key) ?? "idle"}
+      search={search}
+      planSummary={summaryByRoot.get(ref.id)}
+      theme={theme}
+      renaming={renamingId === ref.id}
+      onOpenWorkspace={handleOpenWorkspace}
+      onOpenTaskState={handleOpenTaskState}
+      onOpenMenu={setMenu}
+      onFinishRename={finishRename}
+      onError={setNotice}
+    />
+  );
+
+  const totalCount = priorityRefs.length + pendingRefs.length + activeRefs.length + pausedRefs.length + completedRefs.length;
 
   return (
     <View style={[styles.container, { backgroundColor: theme.colors.surface0 }]}>
@@ -860,13 +564,36 @@ export function TaskSidebarView({
         />
       </View>
 
-      <ScrollView style={styles.list} contentContainerStyle={styles.listContent}>
+      <ScrollView
+        style={styles.list}
+        contentContainerStyle={styles.listContent}
+        onScroll={menu ? closeMenu : undefined}
+      >
         {totalCount === 0 ? (
           <Text style={[styles.emptyText, { color: theme.colors.foregroundMuted }]}>
             暂无任务，点击上方「+ 新建工作区」开始
           </Text>
         ) : (
           <>
+            {/* Group 0: 优先处理 (user-pinned; keeps live state, neutral styling) */}
+            {priorityRefs.length > 0 ? (
+              <View style={styles.section}>
+                <View style={styles.sectionHeader}>
+                  <Text
+                    testID="task-sidebar-priority-title"
+                    style={[styles.sectionTitle, { color: theme.colors.foreground, fontWeight: "700" }]}
+                  >
+                    优先处理 · {priorityRefs.length}
+                  </Text>
+                </View>
+                {priorityRefs.map(renderRow)}
+              </View>
+            ) : null}
+
+            {priorityRefs.length > 0 && pendingRefs.length + activeRefs.length > 0 ? (
+              <View style={[styles.groupDivider, { backgroundColor: theme.colors.border }]} />
+            ) : null}
+
             {/* Group 1: 待处理 (only appears when tasks need your attention) */}
             {pendingRefs.length > 0 ? (
               <View style={styles.section}>
@@ -875,20 +602,7 @@ export function TaskSidebarView({
                     待处理 · {pendingRefs.length}
                   </Text>
                 </View>
-                {pendingRefs.map((ref) => (
-                  <TaskRow
-                    key={ref.key}
-                    workspaceRef={ref}
-                    activeWorkspaceId={activeWorkspaceId}
-                    childrenByParent={childrenByParent}
-                    runningWorkspaceKeys={runningWorkspaceKeys}
-                    search={search}
-                    planSummary={summaryByRoot.get(ref.id)}
-                    theme={theme}
-                    onOpenWorkspace={handleOpenWorkspace}
-                    onOpenProgressMap={handleOpenProgressMap}
-                  />
-                ))}
+                {pendingRefs.map(renderRow)}
               </View>
             ) : null}
 
@@ -897,23 +611,10 @@ export function TaskSidebarView({
               <View style={styles.section}>
                 <View style={styles.sectionHeader}>
                   <Text style={[styles.sectionTitle, { color: theme.colors.foregroundMuted }]}>
-                    进行中 · {activeRefs.length}
+                    处理 · {activeRefs.length}
                   </Text>
                 </View>
-                {activeRefs.map((ref) => (
-                  <TaskRow
-                    key={ref.key}
-                    workspaceRef={ref}
-                    activeWorkspaceId={activeWorkspaceId}
-                    childrenByParent={childrenByParent}
-                    runningWorkspaceKeys={runningWorkspaceKeys}
-                    search={search}
-                    planSummary={summaryByRoot.get(ref.id)}
-                    theme={theme}
-                    onOpenWorkspace={handleOpenWorkspace}
-                    onOpenProgressMap={handleOpenProgressMap}
-                  />
-                ))}
+                {activeRefs.map(renderRow)}
               </View>
             ) : null}
 
@@ -929,20 +630,7 @@ export function TaskSidebarView({
                   </Text>
                 </Pressable>
                 {pausedExpanded
-                  ? pausedRefs.map((ref) => (
-                      <TaskRow
-                        key={ref.key}
-                        workspaceRef={ref}
-                        activeWorkspaceId={activeWorkspaceId}
-                        childrenByParent={childrenByParent}
-                        runningWorkspaceKeys={runningWorkspaceKeys}
-                        search={search}
-                        planSummary={summaryByRoot.get(ref.id)}
-                        theme={theme}
-                        onOpenWorkspace={handleOpenWorkspace}
-                        onOpenProgressMap={handleOpenProgressMap}
-                      />
-                    ))
+                  ? pausedRefs.map(renderRow)
                   : null}
               </View>
             ) : null}
@@ -959,26 +647,33 @@ export function TaskSidebarView({
                   </Text>
                 </Pressable>
                 {completedExpanded
-                  ? completedRefs.map((ref) => (
-                      <TaskRow
-                        key={ref.key}
-                        workspaceRef={ref}
-                        activeWorkspaceId={activeWorkspaceId}
-                        childrenByParent={childrenByParent}
-                        runningWorkspaceKeys={runningWorkspaceKeys}
-                        search={search}
-                        planSummary={summaryByRoot.get(ref.id)}
-                        theme={theme}
-                        onOpenWorkspace={handleOpenWorkspace}
-                        onOpenProgressMap={handleOpenProgressMap}
-                      />
-                    ))
+                  ? completedRefs.map(renderRow)
                   : null}
               </View>
             ) : null}
           </>
         )}
       </ScrollView>
+
+      {notice ? (
+        <Text style={[styles.emptyText, { color: theme.colors.statusDanger }]}>{notice}</Text>
+      ) : null}
+
+      {menu && workspaceRefById.has(menu.id) ? (
+        <SecretaryTaskContextMenu
+          key={`menu-${menu.id}`}
+          target={menu}
+          theme={theme}
+          showOpenWorkspace={false}
+          onClose={closeMenu}
+          onRename={(workspace) => setRenamingId(workspace.id)}
+          onOpen={(id) => {
+            const ref = workspaceRefById.get(id);
+            if (ref) handleOpenWorkspace(ref);
+          }}
+          onError={setNotice}
+        />
+      ) : null}
     </View>
   );
 }
@@ -1105,14 +800,6 @@ const styles = StyleSheet.create({
     flex: 1,
     fontSize: 12.5,
   },
-  inlineRenameInput: {
-    flex: 1,
-    fontSize: 12.5,
-    paddingHorizontal: 6,
-    paddingVertical: 2,
-    borderRadius: 4,
-    borderWidth: 1,
-  },
   stateBadge: {
     paddingHorizontal: 5,
     paddingVertical: 1.5,
@@ -1122,17 +809,14 @@ const styles = StyleSheet.create({
     fontSize: 9.5,
     fontWeight: "600",
   },
-  inlineActions: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 3,
+  menuBtn: {
+    flexShrink: 0,
+    paddingHorizontal: 3,
   },
-  iconBtn: {
-    width: 20,
-    height: 20,
-    borderRadius: 4,
-    alignItems: "center",
-    justifyContent: "center",
+  groupDivider: {
+    height: 1,
+    marginHorizontal: 10,
+    marginVertical: 4,
   },
   iconBtnText: {
     fontSize: 11,
@@ -1150,34 +834,6 @@ const styles = StyleSheet.create({
     fontSize: 11,
   },
   diffMini: {
-    fontSize: 10.5,
-    fontWeight: "500",
-  },
-  inlineArchiveBar: {
-    marginTop: 4,
-    paddingTop: 6,
-    borderTopWidth: StyleSheet.hairlineWidth,
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "space-between",
-    gap: 6,
-  },
-  inlineArchiveText: {
-    fontSize: 11,
-    flex: 1,
-  },
-  inlineArchiveBtns: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 5,
-  },
-  tinyBtn: {
-    paddingHorizontal: 7,
-    paddingVertical: 2.5,
-    borderRadius: 4,
-    borderWidth: 1,
-  },
-  tinyBtnText: {
     fontSize: 10.5,
     fontWeight: "500",
   },

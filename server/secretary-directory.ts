@@ -1,9 +1,10 @@
 import type { PaseoAgent, PaseoApi, PaseoWorkspace } from "@getpaseo/client";
-import { SECRETARY_ROLE_LABEL, SECRETARY_ROLE_VALUE } from "../shared/secretary-contracts";
+import {
+  isActiveTaskBucket, readTaskBucketFromMetadata, SECRETARY_ROLE_LABEL, SECRETARY_ROLE_VALUE,
+} from "../shared/secretary-contracts";
 
 const PAGE_SIZE = 200;
 export const TASK_PARENT_META_KEY = "paseo.taskParentWorkspaceId";
-const TASK_BUCKET_META_KEY = "paseo.taskBucket";
 
 async function listAllEntries<Entry>(
   loadPage: (cursor?: string) => Promise<{
@@ -46,11 +47,15 @@ export async function listSecretaryAgents(paseo: PaseoApi): Promise<PaseoAgent[]
   return entries.map(({ agent }) => agent);
 }
 
+export function isSecretaryLeader(agent: PaseoAgent): boolean {
+  return Boolean(agent.workspaceId && !agent.internal && !agent.background &&
+    !agent.labels?.["paseo.parent-agent-id"] && agent.labels?.[SECRETARY_ROLE_LABEL] !== SECRETARY_ROLE_VALUE);
+}
+
 export function selectSecretaryLeaders(agents: readonly PaseoAgent[]): Map<string, PaseoAgent> {
   const leaders = new Map<string, PaseoAgent>();
   for (const agent of agents) {
-    if (agent.internal || agent.background || !agent.workspaceId || agent.labels?.["paseo.parent-agent-id"]) continue;
-    if (agent.labels?.[SECRETARY_ROLE_LABEL] === SECRETARY_ROLE_VALUE) continue;
+    if (!agent.workspaceId || !isSecretaryLeader(agent)) continue;
     const current = leaders.get(agent.workspaceId);
     if (!current || (agent.updatedAt ?? "") > (current.updatedAt ?? "")) {
       leaders.set(agent.workspaceId, agent);
@@ -70,7 +75,8 @@ export function isSecretaryRootWorkspace(workspace: PaseoWorkspace): boolean {
 }
 
 export function isActiveSecretaryWorkspace(workspace: PaseoWorkspace): boolean {
-  const bucket = workspace.metadata?.[TASK_BUCKET_META_KEY];
   const inactive = (value: unknown) => value === "paused" || value === "completed";
-  return isSecretaryRootWorkspace(workspace) && !inactive(bucket) && !inactive(workspace.status);
+  // "priority" is an active bucket: it only changes ordering, never visibility.
+  return isSecretaryRootWorkspace(workspace) &&
+    isActiveTaskBucket(readTaskBucketFromMetadata(workspace.metadata)) && !inactive(workspace.status);
 }

@@ -1,5 +1,7 @@
 import { useMemo, useRef, useState, type ReactNode } from "react";
 import {
+  Linking,
+  Platform,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -10,9 +12,10 @@ import {
 } from "react-native";
 import type { PluginTheme } from "@getpaseo/plugin";
 import { evaluateGenUi, parseGenUi, type GenUiNode, type GenUiValue } from "./genui-parser";
+import { GenUiChart } from "./genui-chart";
 import { measureGenUiTable, sizeGenUiTable } from "./genui-table-layout";
 
-type InlineGenUiBlockProps = {
+export type InlineGenUiBlockProps = {
   source: string;
   theme: PluginTheme;
   fallback?: ReactNode;
@@ -26,7 +29,7 @@ type RenderContext = {
   canSend: boolean;
   busy: boolean;
   set: (name: string, value: GenUiValue) => void;
-  send: (message: string) => void;
+  send: (message: string) => Promise<boolean>;
 };
 
 function record(value: unknown): Record<string, GenUiValue> {
@@ -397,9 +400,74 @@ function buttonReply(label: string, action: GenUiValue | undefined): string {
   return "";
 }
 
+export function webLink(value: string): string | null {
+  if (!/^https?:\/\//i.test(value) || /[\s\\\u0000-\u001f]/.test(value)) return null;
+  try {
+    const url = new URL(value);
+    return url.hostname && !url.username && !url.password ? value : null;
+  } catch { return null; }
+}
+
+export function linkedText(content: string, colors: Colors): ReactNode {
+  const parts: ReactNode[] = [];
+  let cursor = 0;
+  for (const match of content.matchAll(/\[([^\[\]\n]+)\]\(([^()\s]+(?:\([^()\s]*\)[^()\s]*)*)\)/g)) {
+    const [, label, target] = match;
+    const url = webLink(target);
+    if (match.index > cursor) parts.push(content.slice(cursor, match.index));
+    const web = Platform.OS === "web";
+    parts.push(url ? (
+      <Text
+        key={match.index}
+        accessibilityRole="link"
+        {...(web ? { href: url, hrefAttrs: { target: "_blank", rel: "noopener noreferrer" } } : {})}
+        onPress={event => {
+          event.stopPropagation();
+          if (!web) void Linking.openURL(url).catch(() => {});
+        }}
+        style={{ color: colors.statusSuccess, textDecorationLine: "underline" }}
+      >{label}</Text>
+    ) : label);
+    cursor = match.index + match[0].length;
+  }
+  if (!parts.length) return content;
+  if (cursor < content.length) parts.push(content.slice(cursor));
+  return parts;
+}
+
+export function OtherReply({ colors, placeholder, enabled, send }: {
+  colors: Colors; placeholder: string; enabled: boolean; send: RenderContext["send"];
+}) {
+  const [value, setValue] = useState("");
+  const submit = async () => {
+    const message = value.trim();
+    if (!enabled || !message) return;
+    if (await send(message)) setValue(prev => prev === value ? "" : prev);
+  };
+  return (
+    <View style={{ flexDirection: "row", alignItems: "center", flexGrow: 1, minWidth: 160, gap: 6 }}>
+      <TextInput
+        testID="genui-other-input"
+        accessibilityLabel={placeholder}
+        placeholder={placeholder}
+        placeholderTextColor={colors.foregroundMuted}
+        value={value}
+        editable={enabled}
+        maxLength={32000}
+        onChangeText={setValue}
+        onSubmitEditing={() => void submit()}
+        returnKeyType="send"
+        style={[styles.input, { flex: 1, minWidth: 0, color: colors.foreground, borderColor: colors.border, backgroundColor: colors.surface0 }]}
+      />
+      <ActionButton label="发送" primary colors={colors} testID="genui-other-send"
+        disabled={!enabled || !value.trim()} onPress={() => void submit()} />
+    </View>
+  );
+}
+
 function renderValue(value: unknown, context: RenderContext, key: number | string = 0): ReactNode {
   const content = isNode(value) ? renderNode(value, context)
-    : <Text selectable style={{ color: context.colors.foreground }}>{display(value)}</Text>;
+    : <Text selectable style={{ color: context.colors.foreground }}>{linkedText(display(value), context.colors)}</Text>;
   return <View key={key} style={styles.item}>{content}</View>;
 }
 
@@ -589,14 +657,21 @@ function BoardColumns({ items, columns, context }: { items: GenUiValue[]; column
 }
 
 function GenUiTable({ node, context }: { node: GenUiNode; context: RenderContext }) {
-  const { colors } = context;
+  const { args, named } = node;
+  const columns = list(args[0] ?? named.columns ?? named.headers);
+  const rows = list(args[1] ?? named.rows).map(list);
+  return <ResponsiveTable columns={columns} rows={rows} colors={context.colors}
+    renderCell={(value, index) => renderValue(value, context, index)} />;
+}
+
+export function ResponsiveTable({ columns, rows, colors, renderCell }: {
+  columns: GenUiValue[];
+  rows: GenUiValue[][];
+  colors: Colors;
+  renderCell: (value: GenUiValue, index: number, row: string | number) => ReactNode;
+}) {
   const [viewportWidth, setViewportWidth] = useState(0);
-  const { columns, rows, measurements } = useMemo(() => {
-    const { args, named } = node;
-    const columns = list(args[0] ?? named.columns ?? named.headers);
-    const rows = list(args[1] ?? named.rows).map(list);
-    return { columns, rows, measurements: measureGenUiTable(columns, rows) };
-  }, [node]);
+  const measurements = useMemo(() => measureGenUiTable(columns, rows), [columns, rows]);
   const table = sizeGenUiTable(measurements, viewportWidth);
   if (!table.widths.length) return null;
 
@@ -617,7 +692,7 @@ function GenUiTable({ node, context }: { node: GenUiNode; context: RenderContext
           >
             {header && !isNode(value)
               ? <Text style={[styles.heading, { color: colors.foreground }]}>{display(value)}</Text>
-              : renderValue(value, context, index)}
+              : renderCell(value, index, key)}
           </View>
         );
       })}
@@ -688,7 +763,7 @@ function renderNode(node: GenUiNode, context: RenderContext): ReactNode {
       return <View style={[styles.divider, { backgroundColor: colors.border }]} />;
     case "Text": {
       const tone = named.tone ?? options(args[1]).tone ?? args[1];
-      return <Text selectable style={{ color: tone == null ? colors.foreground : toneColor(colors, tone) }}>{display(args[0] ?? named.text)}</Text>;
+      return <Text selectable style={{ color: tone == null ? colors.foreground : toneColor(colors, tone) }}>{linkedText(display(args[0] ?? named.text), colors)}</Text>;
     }
     case "Callout":
       return (
@@ -707,14 +782,21 @@ function renderNode(node: GenUiNode, context: RenderContext): ReactNode {
           >{display(args[0] ?? named.label)}</Text>
         </View>
       );
-    case "Metric":
+    case "Chart":
+      return <GenUiChart node={node} colors={colors} />;
+    case "Other":
+      return <OtherReply colors={colors} enabled={context.canSend && !context.busy} send={context.send}
+        placeholder={display(named.placeholder ?? args[1] ?? args[0] ?? named.label) || "其他问题…"} />;
+    case "Metric": {
+      const tone = named.tone ?? args[3];
       return (
         <View style={styles.stack}>
           {text(args[0] ?? named.label, true)}
-          <Text selectable style={[styles.metric, { color: colors.foreground }]}>{display(args[1] ?? named.value)}</Text>
+          <Text selectable style={[styles.metric, { color: tone && tone !== "neutral" ? toneColor(colors, tone) : colors.foreground }]}>{display(args[1] ?? named.value)}</Text>
           {!!display(named.note ?? args[2]) && text(named.note ?? args[2], true)}
         </View>
       );
+    }
     case "Table":
       return <GenUiTable node={node} context={context} />;
     case "List":
@@ -1008,8 +1090,17 @@ function renderNode(node: GenUiNode, context: RenderContext): ReactNode {
           ))}
         </View>
       );
-    default:
-      return <Text selectable style={{ color: colors.foregroundMuted }}>{name} is unavailable here.</Text>;
+    default: {
+      const detail = [...args.map(display), ...Object.entries(named).map(([key, v]) => key + "=" + display(v))]
+        .filter(Boolean).join(" · ").slice(0, 96);
+      return (
+        <View testID="genui-unknown" style={[styles.callout, { borderColor: colors.border, backgroundColor: colors.surface2 }]}>
+          <Text numberOfLines={2} style={{ color: colors.foregroundMuted, fontSize: 12 }}>
+            {name} 暂不支持{detail ? " · " + detail : ""}
+          </Text>
+        </View>
+      );
+    }
   }
 }
 
@@ -1024,18 +1115,21 @@ function GenUiContent({ source, theme, fallback, onSend }: InlineGenUiBlockProps
     [overrides, parsed],
   );
 
-  const send = (message: string) => {
-    if (!onSend || inFlight.current || !message.trim()) return;
+  const send = async (message: string) => {
+    if (!onSend || inFlight.current || !message.trim()) return false;
     inFlight.current = true;
     setBusy(true);
     setFailed(false);
-    Promise.resolve()
-      .then(() => onSend(message))
-      .catch(() => setFailed(true))
-      .finally(() => {
-        inFlight.current = false;
-        setBusy(false);
-      });
+    try {
+      await onSend(message);
+      return true;
+    } catch {
+      setFailed(true);
+      return false;
+    } finally {
+      inFlight.current = false;
+      setBusy(false);
+    }
   };
 
   const context: RenderContext = {

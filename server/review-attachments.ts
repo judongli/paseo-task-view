@@ -4,7 +4,8 @@ import { randomUUID } from "node:crypto";
 import { lstat, mkdir, open, unlink } from "node:fs/promises";
 import path from "node:path";
 import { crc32 } from "node:zlib";
-import { type Delivery, type PlanNode, type ReviewImage, reviewImagesSchema } from "../shared/plan-contracts";
+import { type ReviewImage, reviewImagesSchema } from "../shared/plan-contracts";
+import type { Thing } from "../shared/route-contracts";
 
 const extensions = { "image/png": "png", "image/jpeg": "jpg", "image/gif": "gif", "image/webp": "webp" };
 
@@ -144,13 +145,10 @@ export async function withReviewAttachments<T>(
 }
 
 // The stored reason includes the user's comment followed by the server-generated paths.
-export function buildReviewFeedbackMessage(
-  delivery: Pick<Delivery, "id" | "title">,
-  goal: Pick<PlanNode, "title" | "failureReason">,
-) {
+export function buildReviewFeedbackMessage(thing: Pick<Thing, "id" | "title" | "failureReason">) {
   return [
-    `交付「${delivery.title}」（deliveryId: ${delivery.id}）的目标「${goal.title}」已被打回，请查看附图并继续修改。`,
-    goal.failureReason,
+    `事「${thing.title}」（thingId: ${thing.id}）已被打回，请查看附图并继续修改。`,
+    thing.failureReason,
   ].join("\n");
 }
 

@@ -1,4 +1,6 @@
-export type TaskBucket = "active" | "paused" | "completed";
+import { TASK_BUCKET_META_KEY, type TaskBucket } from "../shared/secretary-contracts";
+
+export type { TaskBucket };
 
 export function clampMenu(
   x: number,
@@ -16,7 +18,8 @@ export function clampMenu(
 }
 
 export function bucketMetadata(bucket: TaskBucket) {
-  return { "paseo.taskBucket": bucket === "active" ? null : bucket };
+  // "active" is stored as null so historical workspaces stay valid.
+  return { [TASK_BUCKET_META_KEY]: bucket === "active" ? null : bucket };
 }
 
 export function cleanRename(draft: string, original: string): string | null {
@@ -30,4 +33,18 @@ export function archiveStep(confirming: boolean, childCount: number) {
     label: childCount > 0 ? `确认归档？（含 ${childCount} 个子工作区）` : "确认归档？",
     shouldArchive: true,
   };
+}
+
+/**
+ * Closes the menu first and defers the follow-up action to a macrotask so React
+ * passive effects (e.g. RN Web's ModalFocusTrap cleanup restoring focus to the
+ * trigger button) finish before the rename input mounts and claims focus.
+ */
+export function closeThenDefer(
+  onClose: () => void,
+  action: () => void,
+  schedule: (fn: () => void) => unknown = (fn) => setTimeout(fn, 0),
+): void {
+  onClose();
+  schedule(action);
 }

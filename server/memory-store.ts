@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import {
   MAX_MEMORY_FILE_BYTES,
+  MAX_TASK_MEMORY_BYTES,
   secretaryMemoryDreamScheduleSchema,
   type SecretaryMemoryDreamSchedule,
   type SecretaryMemoryFile,
@@ -125,6 +126,79 @@ function withTitle(content: string, title?: string): string {
   return lines.join(content.includes("\r\n") ? "\r\n" : "\n");
 }
 
+const TASK_END = "<!-- /task -->";
+const TASK_START = /^<!-- task:([a-zA-Z0-9_-]{1,256}) -->$/;
+export type TaskRetention = "keep" | "completed" | "archive";
+export const isTaskArchive = (name: string) => /^tasks-archive(?:-\d+)?\.md$/.test(name);
+
+function checkSize(content: string, limit = MAX_MEMORY_FILE_BYTES) {
+  const size = Buffer.byteLength(content);
+  if (size > limit) throw new Error(`MEMORY_FILE_TOO_LARGE: 当前 ${size} 字节，上限 ${limit} 字节，请压缩后重试。`);
+}
+
+// Offsets refer to the original string, including CRLF and an optional final newline.
+// Legacy anchors own only their attached paragraph. Never infer IDs from titles.
+function taskSections(content: string) {
+  const rows = [...content.matchAll(/(?:^|(?<=\n))[^\r\n]*/g)];
+  const lines = rows.map(row => row[0]);
+  const prose = proseLines(lines);
+  const markers = prose.filter(i => TASK_START.test(lines[i].trim()) || lines[i].trim() === TASK_END);
+  const sections = [];
+  for (let n = 0; n < markers.length; n++) {
+    const i = markers[n];
+    const id = TASK_START.exec(lines[i].trim())?.[1];
+    if (!id) continue;
+    const next = markers[n + 1] ?? lines.length;
+    const closed = lines[next]?.trim() === TASK_END;
+    let last = i;
+    if (closed) last = next;
+    else while (last + 1 < next && lines[last + 1].trim() && !/^ {0,3}#{1,6}\s/.test(lines[last + 1])) last++;
+    const start = rows[i].index!;
+    const end = rows[last].index! + lines[last].length;
+    sections.push({ id, start, end, closed, raw: content.slice(start, end) });
+  }
+  return sections;
+}
+
+export function migrateTaskMemory(content: string): string {
+  const newline = content.includes("\r\n") ? "\r\n" : "\n";
+  const sections = taskSections(content);
+  if (!sections.length && content && !content.startsWith("<!-- task-overview -->")) {
+    return "<!-- task-overview -->" + newline + content;
+  }
+  for (const section of sections.reverse()) {
+    if (!section.closed) content = content.slice(0, section.end) + newline + TASK_END + content.slice(section.end);
+  }
+  return content;
+}
+
+export function taskSectionPage(content: string, workspaceId?: string, offset = 0) {
+  const body = workspaceId === undefined ? content : taskSections(content).filter(s => s.id === workspaceId)
+    .map(s => s.raw.split(/\r?\n/).slice(1, s.closed ? -1 : undefined).join("\n")).join("\n\n");
+  const page = truncate(body.slice(offset), 2000);
+  return { workspaceId, content: page, nextOffset: offset + page.length < body.length ? offset + page.length : null };
+}
+
+// Only a complete workspace listing can classify missing roots as archived.
+// Recently completed neighbors are eligible only under size pressure.
+function compactTasks(content: string, retention: ReadonlyMap<string, TaskRetention>) {
+  const sections = taskSections(content);
+  const move = new Set(sections.filter(s => (retention.get(s.id) ?? "archive") === "archive"));
+  let bytes = Buffer.byteLength(content);
+  for (const s of move) bytes -= Buffer.byteLength(s.raw);
+  for (const s of sections) {
+    if (bytes <= MAX_TASK_MEMORY_BYTES) break;
+    if (retention.get(s.id) === "completed") {
+      move.add(s);
+      bytes -= Buffer.byteLength(s.raw);
+    }
+  }
+  for (const s of sections.reverse()) {
+    if (move.has(s)) content = content.slice(0, s.start) + content.slice(s.end);
+  }
+  return { content, blocks: [...move].map(s => s.raw) };
+}
+
 type TaskOutcome = {
   workspaceId: string;
   title: string;
@@ -181,7 +255,7 @@ function updateOutcome(content: string, block: ReturnType<typeof outcomeBlock>):
   const newline = content.includes("\r\n") ? "\r\n" : "\n";
   const lines = content.split(/\r?\n/);
   const anchorIndex = proseLines(lines).find((index) => lines[index].trim() === block.anchor);
-  if (anchorIndex === undefined) return appendMarkdownBlock(content, [block.anchor, ...block.lines], newline);
+  if (anchorIndex === undefined) return appendMarkdownBlock(content, [block.anchor, ...block.lines, TASK_END], newline);
 
   const start = anchorIndex + 1;
   let end = start;
@@ -283,7 +357,7 @@ export class MemoryStore {
     try {
       const stat = await file.stat();
       if (!stat.isFile()) throw new Error("MEMORY_INVALID_FILE: 记忆文件必须是普通文件。");
-      const tooLarge = () => new Error("MEMORY_FILE_TOO_LARGE: 文件不能超过 " + maxBytes + " 字节。");
+      const tooLarge = () => new Error(`MEMORY_FILE_TOO_LARGE: 当前 ${stat.size} 字节，上限 ${maxBytes} 字节。`);
       if (stat.size > maxBytes) throw tooLarge();
       const buffer = Buffer.alloc(stat.size + 1);
       let length = 0;
@@ -393,9 +467,7 @@ export class MemoryStore {
         content = input.content;
       }
       content = withTitle(content, input.title);
-      if (Buffer.byteLength(content) > MAX_MEMORY_FILE_BYTES) {
-        throw new Error("MEMORY_FILE_TOO_LARGE: 文件不能超过 " + MAX_MEMORY_FILE_BYTES + " 字节。");
-      }
+      checkSize(content);
       if (existing?.content === content) return existing;
       await this.atomicWrite(name, content, {
         createOnly: input.createOnly,
@@ -418,6 +490,93 @@ export class MemoryStore {
     return this.edit(input);
   }
 
+  private async publishTaskFile(name: string, prior: SecretaryMemoryFile | null, content: string) {
+    if (prior?.content === content) return prior;
+    checkSize(content);
+    await this.atomicWrite(name, content, {
+      createOnly: !prior,
+      beforeRename: async () => {
+        if ((await this.readDocument(name))?.revision !== prior?.revision) throw new MemoryConflictError();
+      },
+    });
+    const saved = await this.readDocument(name);
+    if (!saved || saved.content !== content) throw new MemoryConflictError();
+    return saved;
+  }
+
+  // Publish history before removing anything. Replaying after an interrupted move
+  // recognizes the exact block already copied, including in rotated archives.
+  private async archiveSections(blocks: string[]) {
+    if (!blocks.length) return;
+    for (let part = 1; ; part++) {
+      const name = part === 1 ? "tasks-archive.md" : `tasks-archive-${part}.md`;
+      const prior = await this.readDocument(name);
+      let content = prior?.content ?? "# 任务历史归档\n";
+      let count = 0;
+      for (const block of blocks) {
+        if (!content.includes(block)) {
+          const next = appendMarkdownBlock(content, [block], "\n");
+          if (Buffer.byteLength(next) > MAX_MEMORY_FILE_BYTES) {
+            if (!prior && !count) checkSize(next);
+            break;
+          }
+          content = next;
+        }
+        count++;
+      }
+      await this.publishTaskFile(name, prior, content);
+      blocks = blocks.slice(count);
+      if (!blocks.length) return;
+    }
+  }
+
+  prepareTaskMemory(tasks?: ReadonlyMap<string, TaskRetention>) {
+    return this.enqueue(async () => {
+      await this.ensureDirectory();
+      const prior = await this.readDocument(TASK_MEMORY_NAME);
+      if (!prior) return null;
+      let content = migrateTaskMemory(prior.content);
+      if (tasks) {
+        const compacted = compactTasks(content, tasks);
+        await this.archiveSections(compacted.blocks);
+        content = compacted.content;
+      }
+      return this.publishTaskFile(TASK_MEMORY_NAME, prior, content);
+    });
+  }
+
+  writeTaskSection(
+    workspaceId: string, body: string | null, baseRevision?: string, retention?: ReadonlyMap<string, TaskRetention>,
+  ) {
+    return this.enqueue(async () => {
+      if (!/^[a-zA-Z0-9_-]{1,256}$/.test(workspaceId) ||
+          (body !== null && (!body.trim() || /<!--\s*\/?task(?:\s|:)|^ {0,3}(`{3,}|~{3,})/im.test(body)))) {
+        throw new Error("MEMORY_INVALID_TASK: 请提供有效工作区和非空正文，勿包含任务锚点或代码围栏。");
+      }
+      await this.ensureDirectory();
+      const prior = await this.readDocument(TASK_MEMORY_NAME);
+      if (prior?.revision !== baseRevision) throw new MemoryConflictError();
+      let content = prior ? migrateTaskMemory(prior.content) : DEFAULT_TASK_MEMORY;
+      const newline = content.includes("\r\n") ? "\r\n" : "\n";
+      const matches = taskSections(content).filter(s => s.id === workspaceId);
+      const block = [`<!-- task:${workspaceId} -->`, body?.trim() ?? "", TASK_END].join(newline);
+      if (body === null) await this.archiveSections(matches.map(s => s.raw));
+      else if (!matches.length) content = appendMarkdownBlock(content, [block], newline);
+      for (const s of [...matches].reverse()) {
+        const replacement = body !== null && s === matches[0] ? block : "";
+        content = content.slice(0, s.start) + replacement + content.slice(s.end);
+      }
+      if (retention && Buffer.byteLength(content) > MAX_TASK_MEMORY_BYTES) {
+        const compacted = compactTasks(content, retention);
+        checkSize(compacted.content, MAX_TASK_MEMORY_BYTES);
+        await this.archiveSections(compacted.blocks);
+        content = compacted.content;
+      }
+      checkSize(content, MAX_TASK_MEMORY_BYTES);
+      return this.publishTaskFile(TASK_MEMORY_NAME, prior, content);
+    });
+  }
+
   recordTaskOutcome(entry: TaskOutcome): Promise<SecretaryMemoryFile> {
     return this.enqueue(async () => {
       const block = outcomeBlock(entry);
@@ -426,11 +585,10 @@ export class MemoryStore {
         try {
           const index = await this.ensureIndex();
           const tasks = await this.readDocument(TASK_MEMORY_NAME);
-          const nextTasks = updateOutcome(tasks?.content || DEFAULT_TASK_MEMORY, block);
+          const nextTasks = migrateTaskMemory(updateOutcome(tasks?.content || DEFAULT_TASK_MEMORY, block));
           const nextIndex = indexTaskMemory(index.content);
-          if ([nextTasks, nextIndex].some((content) => Buffer.byteLength(content) > MAX_MEMORY_FILE_BYTES)) {
-            throw new Error("MEMORY_FILE_TOO_LARGE: 文件不能超过 " + MAX_MEMORY_FILE_BYTES + " 字节。");
-          }
+          checkSize(nextTasks, MAX_TASK_MEMORY_BYTES);
+          checkSize(nextIndex);
           for (const [name, previous, content] of [
             [TASK_MEMORY_NAME, tasks, nextTasks],
             [MEMORY_INDEX_NAME, index, nextIndex],

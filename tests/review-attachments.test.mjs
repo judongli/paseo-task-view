@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, readFile, readdir, rename, rm, stat, symlink } from "no
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
-import { TaskPlanStore } from "../server/plan-store.ts";
+import { RouteStore } from "../server/route-store.ts";
 import { buildReviewFeedbackMessage, reviewRecipient } from "../server/review-attachments.ts";
 import { reviewImagesSchema } from "../shared/plan-contracts.ts";
 
@@ -15,7 +15,6 @@ const webp = { mimeType: "image/webp", data: "UklGRiQAAABXRUJQVlA4IBgAAAAwAQCdAS
 const images = [png, jpeg, gif, webp];
 const rootId = "task";
 const submission = {
-  nodeId: "goal",
   criteriaResults: [{ id: "preview", passed: false, evidence: "Preview available." }],
   report: { summary: "Ready for review." },
 };
@@ -23,22 +22,24 @@ const submission = {
 async function fixture(t) {
   const directory = await mkdtemp(path.join(os.tmpdir(), "review-images-"));
   t.after(() => rm(directory, { recursive: true, force: true }));
-  const store = new TaskPlanStore(directory);
-  await store.createDelivery(rootId, {
+  const store = new RouteStore(directory);
+  await store.createThing(rootId, {
     title: "Preview",
     goal: "Render a preview",
     acceptanceCriteria: [{ id: "preview", kind: "manual", text: "Check layout" }],
+    steps: [{ id: "build", title: "Preview renders", handoff: "A rendered preview" }],
   });
-  const { plan } = await store.submitReview(rootId, submission, "author");
-  const input = { nodeId: "goal", reviewId: plan.nodes[0].reviewId, approved: false, images };
+  await store.stepAction(rootId, { stepId: "build", action: "complete", summary: "Rendered." });
+  const { book: plan, thing } = await store.submitReview(rootId, submission, "author");
+  const input = { reviewId: thing.reviewId, approved: false, images };
   return { store, plan, input, directory, assets: path.join(directory, "review-attachments") };
 }
 
 test("rejection stores private image files, persists paths only, and clears references on resubmission", async (t) => {
   const { store, input, directory, assets } = await fixture(t);
-  const rejected = await store.reviewGoal(rootId, { ...input, comment: "  Fix spacing  " });
-  const [node] = rejected.nodes;
-  assert.equal(node.status, "failed");
+  const rejected = await store.reviewThing(rootId, { ...input, comment: "  Fix spacing  " });
+  const [node] = rejected.things;
+  assert.equal(node.reviewStatus, "rejected");
   assert.equal(node.reviewAgentId, "author");
   const paths = node.rejectionImagePaths;
   assert.equal(paths.length, images.length);
@@ -53,11 +54,12 @@ test("rejection stores private image files, persists paths only, and clears refe
   }
   const persisted = await readFile(path.join(directory, rootId + ".json"), "utf8");
   for (const { data } of images) assert.ok(!persisted.includes(data));
-  const reloaded = new TaskPlanStore(directory);
-  assert.deepEqual(await reloaded.getPlan(rootId), rejected);
-  const { plan } = await reloaded.submitReview(rootId, submission);
-  assert.deepEqual(plan.nodes[0].rejectionImagePaths, []);
-  assert.equal(plan.nodes[0].failureReason, null);
+  const reloaded = new RouteStore(directory);
+  assert.deepEqual(await reloaded.getBook(rootId), rejected);
+  const { thing } = await reloaded.submitReview(rootId, submission);
+  assert.deepEqual(thing.rejectionImagePaths, []);
+  assert.equal(thing.failureReason, null);
+  assert.equal(thing.reviewStatus, "pending");
 });
 
 test("review images are limited by type, canonical base64, count, per-file bytes and combined bytes", () => {
@@ -70,8 +72,8 @@ test("review images are limited by type, canonical base64, count, per-file bytes
 
 test("stale or approved reviews and malformed images create no files or state change", async (t) => {
   const { store, plan, input, directory } = await fixture(t);
-  await assert.rejects(store.reviewGoal(rootId, { ...input, reviewId: "stale" }), /reviewId/);
-  await assert.rejects(store.reviewGoal(rootId, { ...input, approved: true }), /验收通过/);
+  await assert.rejects(store.reviewThing(rootId, { ...input, reviewId: "stale" }), /reviewId/);
+  await assert.rejects(store.reviewThing(rootId, { ...input, approved: true }), /验收通过/);
   const giant = Buffer.from(gif.data, "base64");
   giant.writeUInt16LE(65535, 6);
   for (const invalid of [
@@ -79,10 +81,10 @@ test("stale or approved reviews and malformed images create no files or state ch
     { ...gif, data: giant.toString("base64") },
     ...images.map(({ mimeType, data }) => ({ mimeType, data: Buffer.from(data, "base64").subarray(0, -4).toString("base64") })),
   ]) {
-    await assert.rejects(store.reviewGoal(rootId, { ...input, images: [png, invalid] }), /图片/);
+    await assert.rejects(store.reviewThing(rootId, { ...input, images: [png, invalid] }), /图片/);
   }
   assert.deepEqual(await readdir(directory), [rootId + ".json"]);
-  assert.deepEqual(await store.getPlan(rootId), plan);
+  assert.deepEqual(await store.getBook(rootId), plan);
 });
 
 test("rejection refuses a symlinked image directory and rolls back files on plan persistence failure", async (t) => {
@@ -90,28 +92,27 @@ test("rejection refuses a symlinked image directory and rolls back files on plan
   const outside = path.join(directory, "outside");
   await mkdir(outside);
   await symlink(outside, assets, "dir");
-  await assert.rejects(store.reviewGoal(rootId, input), /目录/);
+  await assert.rejects(store.reviewThing(rootId, input), /目录/);
   assert.deepEqual(await readdir(outside), []);
   await rm(assets);
   // Block the atomic plan rename after the image writes have already completed.
   const destination = path.join(directory, rootId + ".json");
   await rename(destination, destination + ".original");
   await mkdir(destination);
-  await assert.rejects(store.reviewGoal(rootId, input));
+  await assert.rejects(store.reviewThing(rootId, input));
   assert.deepEqual(await readdir(assets), []);
-  assert.deepEqual(await store.getPlan(rootId), plan);
+  assert.deepEqual(await store.getBook(rootId), plan);
 });
 
-test("Leader receives delivery context, optional feedback and ordered absolute paths without inline data", async (t) => {
+test("Leader receives thing context, optional feedback and ordered absolute paths without inline data", async (t) => {
   for (const comment of [undefined, "Please check contrast"]) {
     const { store, input } = await fixture(t);
-    const { deliveries: [delivery] } = await store.reviewGoal(rootId, { ...input, comment });
-    const [goal] = delivery.nodes;
-    const message = buildReviewFeedbackMessage(delivery, goal);
+    const { things: [thing] } = await store.reviewThing(rootId, { ...input, comment });
+    const message = buildReviewFeedbackMessage(thing);
     const [header, feedback, ...paths] = message.split("\n");
-    for (const label of [delivery.id, delivery.title, goal.title]) assert.ok(header.includes(label));
+    for (const label of [thing.id, thing.title]) assert.ok(header.includes(label));
     assert.equal(feedback, comment ?? "用户打回修改");
-    assert.deepEqual(paths, goal.rejectionImagePaths);
+    assert.deepEqual(paths, thing.rejectionImagePaths);
     for (const image of images) assert.ok(!message.includes(image.data));
   }
 });

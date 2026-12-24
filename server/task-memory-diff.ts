@@ -1,3 +1,4 @@
+import type { ReflowEvent } from "./task-reflow";
 import type { PaseoWorkspace } from "@getpaseo/client";
 import { createHash } from "node:crypto";
 import { z } from "zod";
@@ -35,6 +36,7 @@ const snapshotTaskSchema = z.object({
 });
 export const taskMemorySnapshotSchema = z.object({
   version: z.literal(2),
+  reflowCheckpoint: z.string().datetime().optional(),
   tasks: z.array(snapshotTaskSchema),
   pendingBaseline: z.array(z.string()).optional(),
 });
@@ -71,6 +73,7 @@ type TaskMemoryTaskDelta = {
   completedAt?: string;
   nodeStatusCounts?: Partial<Record<PlanNodeStatus, number>>;
   nodes: TaskMemoryNodeDelta[];
+  reflow?: ReflowEvent[];
 };
 
 export type TaskMemoryDelta = {

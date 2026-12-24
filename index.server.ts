@@ -20,13 +20,21 @@ import {
 } from "./server/git-fs";
 import { PinnedTargetStore } from "./server/store";
 import { buildReviewFeedbackMessage, reviewRecipient } from "./server/review-attachments";
-import { TaskPlanStore } from "./server/plan-store";
+import { RouteStore } from "./server/route-store";
+import {
+  recordTaskMapDigestSent,
+  taskMapAttachmentForNextMessage,
+  taskMapAttachmentForRelay,
+} from "./server/task-map-attachment";
+import { backfillTaskMapLeaders, isLeaderWorkspace, syncTaskMapMetadata } from "./server/task-map-leader";
+import { taskMapDigestRpc, taskMapDigestSentRpc, taskMapSearchRpc } from "./shared/task-map-contracts";
 import { AgendaStore } from "./server/agenda-store";
 import { MemoDocStore, promoteMemoTask, syncMemoChecklist, upsertAgendaItem } from "./server/memo-store";
 import { isDreamScheduleDue, MemoryStore } from "./server/memory-store";
 import { MEMORY_DREAM_LABEL, MemoryDream } from "./server/memory-dream";
 import { connectLocalDreamPaseo } from "./server/local-dream-paseo";
-import { JevPolicyRouter } from "./server/jev-router";
+import { questionsByWorkspace, respondToQuestion } from "./server/secretary-questions";
+import { runReflow, TaskReflow } from "./server/task-reflow";
 import { readTimelineMessage, readTimelineType } from "./server/timeline-utils";
 import {
   isActiveSecretaryWorkspace,
@@ -44,12 +52,14 @@ import {
   findSecretaryAgent,
   getSavedSecretaryModeId,
   getSecretaryModelCatalog,
+  handoffSecretarySession,
   SECRETARY_DISPATCH_GUIDANCE,
   SECRETARY_LEADER_MESSAGE_GUIDANCE,
   SECRETARY_MEMORY_READ_GUIDANCE,
   SECRETARY_SAVED_PROMPT_LABEL,
   SECRETARY_SAVED_PROMPT_VERSION,
   SECRETARY_TASK_CONTEXT_GUIDANCE,
+  SECRETARY_TODO_DOC_GUIDANCE,
   updateSecretaryModel,
 } from "./server/secretary-agent";
 import {
@@ -60,21 +70,22 @@ import {
   type OfficialAgentProfile,
 } from "./server/plan-agent-tools";
 import {
-  deletePlanNodeRpc,
-  focusDeliveryRpc,
   getPlanRpc,
   readReportImageRpc,
-  allDeliveriesDone,
-  requireDelivery,
-  reviewGoalRpc,
-  toggleCriterionRpc,
   type ReportScreenshot,
-  type TaskPlan,
-  updateNodeStatusRpc,
-  upsertPlanNodesRpc,
   watchAllPlanSummariesSubscription,
   watchPlanSubscription,
 } from "./shared/plan-contracts";
+import {
+  closeThingRpc,
+  focusThingRpc,
+  getRouteRpc,
+  requireThing,
+  reviewThingRpc,
+  toggleStepCriterionRpc,
+  watchRouteSubscription,
+} from "./shared/route-contracts";
+import { projectRouteBook } from "./shared/route-projection";
 import {
   clearReadInboxRpc,
   deleteAgendaItemRpc,
@@ -83,6 +94,7 @@ import {
   getSecretaryFeedRpc,
   getSecretaryModelCatalogRpc,
   isTaskAgentRunning,
+  leaderMessageUnread,
   listAgendaRpc,
   listMemoDocsRpc,
   listSecretaryInboxRpc,
@@ -90,15 +102,25 @@ import {
   promoteMemoTaskRpc,
   readMemoImageRpc,
   replyToLeaderRpc,
+  respondSecretaryQuestionRpc,
+  watchSecretaryQuestions,
   resolveTaskLiveState,
   resolveTaskRunningState,
   SECRETARY_ROLE_LABEL,
   SECRETARY_ROLE_VALUE,
   type LeaderRosterEntry,
-  type LeaderRosterLiveState,
+  pendingWorkspaceIds,
+  taskStatePriority,
+  reconcileTaskState,
+  getSecretaryTaskStatesRpc,
+  compareLeaderRosterEntries,
+  readTaskBucketFromMetadata,
+  getTodoDocRpc,
+  handoffSecretarySessionRpc,
   type RunningLeader,
   saveMemoDocRpc,
   saveMemoImageRpc,
+  saveTodoDocRpc,
   secretaryMemoryDeleteRpc,
   secretaryMemoryDreamConfigGetRpc,
   secretaryMemoryDreamConfigSetRpc,
@@ -110,39 +132,34 @@ import {
   type SecretaryChatMessage,
   type SecretaryInboxItem,
   type SecretaryInboxKind,
-  updateJevConfigRpc,
   updateSecretaryModelRpc,
   upsertAgendaItemRpc,
   watchAgendaSubscription,
   watchMemoDocsSubscription,
+  watchTodoDocSubscription,
 } from "./shared/secretary-contracts";
 
 const store = new PinnedTargetStore();
-const planStore = new TaskPlanStore();
+const planStore = new RouteStore();
 const agendaStore = new AgendaStore();
 const memoStore = new MemoDocStore();
 const memoryStore = new MemoryStore();
 const memoMigration = memoStore.migrateLegacyMemos(agendaStore).catch(() => {});
-const jevRouter = new JevPolicyRouter();
-const planTools = createPlanAgentTools(planStore);
+// Jev auto-routing is retired; the feed keeps a fixed "off" status for contract compatibility.
+const JEV_DISABLED_STATUS = {
+  configured: false,
+  endpoint: "",
+  model: "",
+  lastStatus: "untested" as const,
+  lastLatencyMs: null,
+  lastError: null,
+};
+const taskReflow = new TaskReflow();
+const planTools = createPlanAgentTools(planStore, taskReflow);
 const secretaryTools = createSecretaryAgentTools(agendaStore, planStore, memoStore, memoryStore);
 const memoryLookupTools = secretaryTools.filter(({ name }) =>
   name === "secretary_memory_list" || name === "secretary_memory_read"
 );
-
-async function completeAgendaForVerifiedGoal(
-  plan: TaskPlan,
-  workspaceId: string,
-  rootId: string,
-): Promise<void> {
-  // Agenda entries belong to the workspace, so a single approval cannot close other work.
-  if (!allDeliveriesDone(plan)) return;
-  await memoMigration;
-  const syncChecklist = syncMemoChecklist(memoStore);
-  await Promise.all([...new Set([workspaceId, rootId])].map((id) =>
-    agendaStore.completeByWorkspaceId(id, syncChecklist),
-  ));
-}
 
 function describeRunningActivity(entries: readonly { item?: unknown }[], isSecretary = false): string {
   for (let i = entries.length - 1; i >= 0; i--) {
@@ -155,7 +172,8 @@ function describeRunningActivity(entries: readonly { item?: unknown }[], isSecre
       if (isSecretary) {
         if (name.includes("tasks_overview")) return "正在读取全局任务…";
         if (name.includes("read_leader_messages")) return "正在读取 Leader 对话…";
-        if (name.includes("agenda")) return "正在更新待办…";
+        if (name.includes("todo") || name.includes("agenda")) return "正在更新待办…";
+        if (name.includes("memo")) return "正在更新随记…";
         if (name.includes("reply_leader")) return "正在转达给 Leader…";
         if (name.includes("dispatch_task")) return "正在创建新任务…";
       }
@@ -195,16 +213,8 @@ const GROUP_PRIORITY: Record<TargetGroup, number> = {
   manual: 2,
 };
 
-const LEADER_ROSTER_PRIORITY: Record<LeaderRosterLiveState, number> = {
-  needs_input: 0,
-  running: 1,
-  pending_review: 2,
-  failed: 3,
-  attention: 4,
-  idle: 5,
-};
 export default function contribute(server: PluginServerContext) {
-  const memoryDream = new MemoryDream(memoryStore, { planStore, memoStore });
+  const memoryDream = new MemoryDream(memoryStore, { planStore, memoStore, reflow: taskReflow });
   let scheduledPaseo: PaseoApi | undefined;
   let stopped = false;
   const ticks = new Map<"dream" | "tasks", Promise<void>>();
@@ -237,6 +247,22 @@ export default function contribute(server: PluginServerContext) {
     }).finally(() => { ticks.delete(kind); });
     ticks.set(kind, pending);
   };
+  // Stamp Leaders that are already running; the open hook only reaches agents when they (re)open.
+  const taskMapBackfill = setTimeout(() => {
+    void (async () => {
+      if (stopped) return;
+      if (scheduledPaseo) return void (await backfillTaskMapLeaders(scheduledPaseo));
+      const connection = await connectLocalDreamPaseo();
+      try {
+        await backfillTaskMapLeaders(connection.paseo);
+      } finally {
+        await connection.close();
+      }
+    })().catch(() => {
+      if (!stopped) console.warn("进展图待办：补写 Leader 标记失败，Leader 重开时会自动补上。");
+    });
+  }, 5_000);
+  taskMapBackfill.unref();
   const tickDream = () => tick("dream");
   const dreamStartup = setTimeout(tickDream, 30_000);
   const dreamInterval = setInterval(tickDream, 15 * 60_000);
@@ -258,7 +284,7 @@ export default function contribute(server: PluginServerContext) {
   });
   server.handle(secretaryMemoryDreamRpc, (input, { paseo }) => {
     scheduledPaseo = paseo;
-    return memoryDream.run(paseo, input);
+    return input.taskSync ? memoryDream.startTaskSync(paseo) : memoryDream.run(paseo, input);
   });
   server.handle(secretaryMemoryDreamConfigGetRpc, async (_input, { paseo }) => {
     scheduledPaseo = paseo;
@@ -562,6 +588,19 @@ export default function contribute(server: PluginServerContext) {
   );
 
   // ─── Task Progress Map RPCs & Live Subscription ────────────────────────────
+  server.handle(taskMapDigestRpc, async ({ workspaceId }, { paseo }) => {
+    const rootId = await resolveTaskRootWorkspaceId(paseo, workspaceId);
+    // Read-only: the composer may fetch this repeatedly (attach + refresh); the hash is recorded
+    // only when a message actually carries the digest out (task_map.digest_sent / relay).
+    const { text, digest, compressed } = await taskMapAttachmentForNextMessage(paseo, planStore, rootId);
+    return { text, count: digest.count, rootId, hash: digest.hash, compressed };
+  });
+  server.handle(taskMapDigestSentRpc, async ({ workspaceId, hash }, { paseo }) => {
+    const rootId = await resolveTaskRootWorkspaceId(paseo, workspaceId);
+    return { ok: await recordTaskMapDigestSent(paseo, rootId, hash) };
+  });
+  server.handle(taskMapSearchRpc, async () => ({ items: [] }));
+
   server.handle(getPlanRpc, async ({ workspaceId }, { paseo }) => {
     const rootId = await resolveTaskRootWorkspaceId(paseo, workspaceId);
     const plan = await planStore.getPlan(rootId);
@@ -573,9 +612,9 @@ export default function contribute(server: PluginServerContext) {
     const initial = await planStore.getPlan(rootId);
     if (signal.aborted) return;
     await push({ plan: initial });
-    const unsub = planStore.subscribe(rootId, (plan) => {
+    const unsub = planStore.subscribe(rootId, (book) => {
       if (!signal.aborted) {
-        void push({ plan }).catch(() => {});
+        void push({ plan: projectRouteBook(book) }).catch(() => {});
       }
     });
     await new Promise<void>((resolve) => {
@@ -610,71 +649,77 @@ export default function contribute(server: PluginServerContext) {
     unsub();
   });
 
-  server.handle(focusDeliveryRpc, async ({ workspaceId, deliveryId }, { paseo }) => {
+  server.handle(getRouteRpc, async ({ workspaceId }, { paseo }) => {
     const rootId = await resolveTaskRootWorkspaceId(paseo, workspaceId);
-    return { plan: await planStore.focusDelivery(rootId, deliveryId) };
+    return { book: await planStore.getBook(rootId) };
   });
 
-  server.handle(upsertPlanNodesRpc, async ({ workspaceId, ...input }, { paseo }) => {
+  server.handle(watchRouteSubscription, async ({ workspaceId }, { paseo, push, signal }) => {
     const rootId = await resolveTaskRootWorkspaceId(paseo, workspaceId);
-    return { plan: await planStore.upsertNodes(rootId, input) };
+    const initial = await planStore.getBook(rootId);
+    if (signal.aborted) return;
+    await push({ book: initial });
+    const unsub = planStore.subscribe(rootId, (book) => {
+      if (!signal.aborted) void push({ book }).catch(() => {});
+    });
+    await new Promise<void>((resolve) => {
+      if (signal.aborted) {
+        resolve();
+        return;
+      }
+      signal.addEventListener("abort", () => resolve(), { once: true });
+    });
+    unsub();
   });
 
-  server.handle(toggleCriterionRpc, async ({ workspaceId, ...input }, { paseo }) => {
+  server.handle(focusThingRpc, async ({ workspaceId, thingId }, { paseo }) => {
     const rootId = await resolveTaskRootWorkspaceId(paseo, workspaceId);
-    return { plan: await planStore.toggleCriterion(rootId, input) };
+    return { book: await planStore.focusThing(rootId, thingId) };
   });
 
-  server.handle(updateNodeStatusRpc, async ({ workspaceId, ...input }, { paseo }) => {
+  const removeArchiveHook = server.addHook("workspace.archive.after", ({ workspace }, { paseo }) =>
+    runReflow(async () => {
+      if (readTaskParentWorkspaceId(workspace.metadata)) return;
+      await taskReflow.archive(await planStore.getBook(workspace.id), paseo);
+    }));
+
+  server.handle(closeThingRpc, async ({ workspaceId, ...input }, { paseo }) => {
     const rootId = await resolveTaskRootWorkspaceId(paseo, workspaceId);
-    return { plan: await planStore.updateNodeStatus(rootId, input) };
+    const { book } = await planStore.closeThing(rootId, input);
+    return { book };
+  });
+
+  server.handle(toggleStepCriterionRpc, async ({ workspaceId, thingId, ...input }, { paseo }) => {
+    const rootId = await resolveTaskRootWorkspaceId(paseo, workspaceId);
+    return { book: await planStore.toggleCriterion(rootId, { ...input, deliveryId: thingId }) };
   });
 
   server.handle(
-    reviewGoalRpc,
-    async ({ workspaceId, ...input }, { paseo }) => {
+    reviewThingRpc,
+    async ({ workspaceId, thingId: deliveryId, ...input }, { paseo }) => {
       const rootId = await resolveTaskRootWorkspaceId(paseo, workspaceId);
       const images = !input.approved && input.images?.length ? input.images : undefined;
       let recipient: string | undefined;
       if (images) {
-        const delivery = requireDelivery(await planStore.getPlan(rootId), input.deliveryId);
-        const target = delivery.nodes.find((node) => node.id === input.nodeId && node.reviewId === input.reviewId);
-        if (!target) throw new Error("提审版本已过期，请查看最新报告。");
+        const target = requireThing(await planStore.getBook(rootId), deliveryId);
+        if (target.reviewId !== input.reviewId) throw new Error("提审版本已过期，请查看最新报告。");
         recipient = reviewRecipient(await listSecretaryAgents(paseo), rootId, target.reviewAgentId);
         if (!recipient) throw new Error("无法唯一确定提审的 Leader，暂未打回。请让对应对话重新提审。");
       }
-      const plan = await planStore.reviewGoal(rootId, input);
-      const delivery = requireDelivery(plan, input.deliveryId);
+      const book = await planStore.reviewThing(rootId, { thingId: deliveryId, ...input });
+      void runReflow(() => taskReflow.review(book, { thingId: deliveryId, ...input }, paseo));
       let deliveryWarning: string | undefined;
       if (images && recipient) {
-        const rejected = delivery.nodes.find((node) => node.id === input.nodeId)!;
         try {
-          await paseo.agents.ref(recipient).send(buildReviewFeedbackMessage(delivery, rejected), { images });
+          await paseo.agents.ref(recipient).send(buildReviewFeedbackMessage(requireThing(book, deliveryId)), { images });
         } catch {
           // The rejection is already committed. Retrying this RPC would replay a stale review.
           deliveryWarning = "已打回并保存图片，但未能确认 Leader 收到反馈。请检查对话，必要时复制节点中的意见和图片路径补发。";
         }
       }
-      const goal = input.approved && delivery.nodes.find((node) =>
-        node.id === input.nodeId && node.role === "goal" && node.status === "done"
-      );
-      if (goal) {
-        void (async () => {
-          const workspace = await paseo.workspaces.ref(rootId).refresh().catch(() => null);
-          await memoryStore.recordTaskOutcome({
-            workspaceId: rootId,
-            title: workspace?.title?.trim() || delivery.title.trim() || workspace?.name || goal.title,
-            project: workspace?.projectDisplayName,
-            branch: goal.branch || workspace?.gitRuntime?.currentBranch,
-            goalTitle: goal.title,
-            summary: goal.report?.summary?.trim() || goal.verificationSummary,
-            completedAt: goal.updatedAt,
-          });
-        })().catch(() => {});
-      }
+      // Task sync merges review and plan evidence in one section write.
       await agendaStore.setReadMarker(rootId, new Date().toISOString()).catch(() => {});
-      if (goal) await completeAgendaForVerifiedGoal(plan, workspaceId, rootId);
-      return { plan, deliveryWarning };
+      return { book, deliveryWarning };
     },
   );
 
@@ -704,12 +749,6 @@ export default function contribute(server: PluginServerContext) {
       dataUrl: `data:${mime};base64,${buf.toString("base64")}`,
       fileName: path.basename(absPath),
     };
-  });
-
-  server.handle(deletePlanNodeRpc, async ({ workspaceId, deliveryId, nodeId }, { paseo }) => {
-    const rootId = await resolveTaskRootWorkspaceId(paseo, workspaceId);
-    const plan = await planStore.removeNodes(rootId, [nodeId], deliveryId);
-    return { plan };
   });
 
   // ─── Secretary Agenda & Inbox RPCs ────────────────────────────────────────
@@ -748,6 +787,47 @@ export default function contribute(server: PluginServerContext) {
     await memoMigration;
     const agenda = await agendaStore.deleteItem(id);
     return { agenda };
+  });
+
+  server.handle(getTodoDocRpc, async () => {
+    await memoMigration;
+    return { doc: await memoStore.getTodoDoc() };
+  });
+
+  server.handle(saveTodoDocRpc, async ({ content, baseRevision }) => {
+    await memoMigration;
+    return memoStore.replaceTodoDoc({ content, baseRevision });
+  });
+
+  server.handle(watchTodoDocSubscription, async (_input, { push, signal }) => {
+    await memoMigration;
+    if (signal.aborted) return;
+    let receivedUpdate = false;
+    let pendingPush = Promise.resolve();
+    const unsubscribe = memoStore.subscribeTodo((doc) => {
+      receivedUpdate = true;
+      pendingPush = pendingPush.then(async () => {
+        if (!signal.aborted) await push({ doc });
+      }).catch(() => {});
+    });
+    try {
+      const doc = await memoStore.getTodoDoc();
+      if (!receivedUpdate && !signal.aborted) {
+        pendingPush = pendingPush.then(async () => {
+          if (!signal.aborted) await push({ doc });
+        });
+      }
+      await new Promise<void>((resolve) => {
+        if (signal.aborted) {
+          resolve();
+          return;
+        }
+        signal.addEventListener("abort", () => resolve(), { once: true });
+      });
+    } finally {
+      unsubscribe();
+      await pendingPush;
+    }
   });
 
   server.handle(listMemoDocsRpc, async () => {
@@ -810,6 +890,31 @@ export default function contribute(server: PluginServerContext) {
     }
   });
 
+  // Invalidate after committed mutations. Push no messages or permission contents.
+  const stateListeners = new Set<() => void>();
+  const notifyState = () => { for (const listener of stateListeners) listener(); };
+  const unsubscribePlans = planStore.subscribeAll(notifyState);
+  const unsubscribeReads = agendaStore.subscribeReadChanges(notifyState);
+  const removeQuestionHook = server.addHook("agent.permission.before", async ({ request }) => {
+    if (request.kind === "question") notifyState();
+  });
+  const removeResolutionHook = server.addHook("agent.permission.after", async () => notifyState());
+  server.handle(watchSecretaryQuestions, async (_, { push, signal }) => {
+    if (signal.aborted) return;
+    const listener = () => { void push({}).catch(() => {}); };
+    stateListeners.add(listener);
+    try {
+      await new Promise<void>(resolve => signal.addEventListener("abort", () => resolve(), { once: true }));
+    } finally {
+      stateListeners.delete(listener);
+    }
+  });
+  server.handle(respondSecretaryQuestionRpc, async (input) => {
+    const result = await respondToQuestion(input);
+    notifyState();
+    return result;
+  });
+
   server.handle(replyToLeaderRpc, async ({ agentId, workspaceId, message }, { paseo }) => {
     await paseo.agents.ref(agentId).send(message);
     if (workspaceId) {
@@ -827,27 +932,56 @@ export default function contribute(server: PluginServerContext) {
   });
 
   server.handle(clearReadInboxRpc, async ({ workspaceIds }, { paseo }) => {
-    let targetIds = workspaceIds ?? [];
-    if (targetIds.length === 0) {
-      const inbox = await collectSecretaryInbox(paseo);
-      targetIds = inbox.items.filter((i) => !i.unread).map((i) => i.workspaceId);
-    }
+    // Recheck the current snapshot: an old client selection may now contain new work.
+    const inbox = await collectSecretaryInbox(paseo, true);
+    const pending = pendingWorkspaceIds(inbox.items);
+    const selected = workspaceIds?.length ? new Set(workspaceIds) : null;
+    const targetIds = inbox.items.map(i => i.workspaceId)
+      .filter(id => !pending.has(id) && (!selected || selected.has(id)));
     const clearedCount = await agendaStore.clearReadFeedAndReceipts(targetIds);
+    notifyState();
     return { clearedCount };
   });
 
-  const collectSecretaryInbox = async (paseo: Parameters<Parameters<typeof server.handle>[1]>[1]["paseo"]) => {
-    const [workspaces, agents, summaries, readMarkers, savedFeed] = await Promise.all([
+  // Idle workspaces can number in the hundreds. A directory change invalidates
+  // the quiet probe, but is never itself evidence of a reply.
+  type Tail = { lastLeaderMessage: string | null; lastAssistantTimestamp: string | null;
+    lastUserMessage: string | null; timelineUserAt: string | null };
+  const quietProbes = new Map<string, { revision: string; expires: number; tail: Tail }>();
+  const timelineReads = new Map<string, Promise<readonly unknown[]>>();
+  async function leaderTail(paseo: PaseoApi, agentId: string) {
+    const pending = timelineReads.get(agentId);
+    if (pending) return pending;
+    const read = paseo.agents.ref(agentId).timeline.refetch({ direction: "tail", limit: 6, wholeTurns: true })
+      .then(page => page.entries ?? []);
+    timelineReads.set(agentId, read);
+    try {
+      return await read;
+    } finally {
+      timelineReads.delete(agentId);
+    }
+  }
+  function latestTimestamp(a?: string | null, b?: string | null) {
+    if (!a || !b) return a || b || null;
+    return Date.parse(a) >= Date.parse(b) ? a : b;
+  }
+  const collectSecretaryInbox = async (paseo: PaseoApi, preview = false, watching?: readonly string[]) => {
+    const [workspaces, agents, summaries, readState, savedFeed] = await Promise.all([
       listSecretaryWorkspaces(paseo).catch(() => []),
       listSecretaryAgents(paseo).catch(() => []),
       planStore.listPlanSummaries(),
-      agendaStore.getReadMarkers(),
+      agendaStore.getReadState(),
       agendaStore.getSavedFeedItems(),
     ]);
 
+    function markerFor(id: string) {
+      const value = readState[id];
+      return typeof value === "string" ? value : null;
+    }
     const summaryByRoot = new Map(summaries.map((s) => [s.taskRootWorkspaceId, s]));
 
     const leaderByWs = selectSecretaryLeaders(agents);
+    const questions = questionsByWorkspace(agents);
 
     // Resolve each workspace -> its task root workspace ID (so child worktree workers roll up to the root task)
     const wsById = new Map(workspaces.map((w) => [w.id, w]));
@@ -884,7 +1018,7 @@ export default function contribute(server: PluginServerContext) {
       (typeof agents)[number][]
     >();
     for (const a of agents) {
-      if (a.background || !a.workspaceId) continue;
+      if (!a.workspaceId || a.internal || (a.background && !a.labels?.["paseo.parent-agent-id"])) continue;
       if (a.labels?.[SECRETARY_ROLE_LABEL] === SECRETARY_ROLE_VALUE) continue;
       const rootId = resolveRootId(a.workspaceId);
       rootsWithFamilyAgents.add(rootId);
@@ -896,6 +1030,9 @@ export default function contribute(server: PluginServerContext) {
       runningWorkersByRoot.set(rootId, list);
     }
 
+    for (const [id, probe] of quietProbes) {
+      if (probe.expires <= Date.now()) quietProbes.delete(id);
+    }
     const rootWorkspaces = workspaces.filter(isActiveSecretaryWorkspace);
     const activeWsById = new Map(rootWorkspaces.map((ws) => [ws.id, ws]));
     const rosterById = new Map<string, LeaderRosterEntry>();
@@ -921,7 +1058,10 @@ export default function contribute(server: PluginServerContext) {
       priority: number;
       leader: (typeof agents)[number] | null;
       summary: (typeof summaries)[number] | undefined;
-      isRunning: boolean;
+      leaderRunning: boolean;
+      replyOnly: boolean;
+      quiet: boolean;
+      cached?: Tail;
     }[] = [];
 
     for (const ws of rootWorkspaces) {
@@ -944,7 +1084,8 @@ export default function contribute(server: PluginServerContext) {
         runningCandidateWorkspaces.push({ ws, leader, leaderRunning, runningWorkers });
       }
 
-      const liveState = resolveTaskLiveState({ rawStatus, leader, isRunning, summary });
+      const liveState = questions.has(ws.id) ? "needs_input" :
+        resolveTaskLiveState({ rawStatus, leader, isRunning, summary });
       rosterById.set(ws.id, {
         workspaceId: ws.id,
         workspaceTitle: ws.title?.trim() || ws.name || ws.projectDisplayName,
@@ -957,22 +1098,28 @@ export default function contribute(server: PluginServerContext) {
         done: summary?.done ?? 0,
         total: summary?.total ?? 0,
         updatedAt: leader?.updatedAt ?? ws.activityAt ?? ws.createdAt ?? null,
+        priority: readTaskBucketFromMetadata(ws.metadata) === "priority",
       });
 
-      if (liveState !== "running" && liveState !== "idle") {
+      // The workspace can still say "running" after the Leader finishes.
+      // Probe the Leader timeline even if the host sent no attention flag.
+      const replyOnly = liveState === "running" || liveState === "idle";
+      const quiet = replyOnly && !isRunning && !childWsRunning && rawStatus !== "running" && !leader?.attentionTimestamp;
+      if (preview && watching && quiet && !watching.includes(ws.id)) continue;
+      if (leader && !quiet) quietProbes.delete(leader.id);
+      if (!replyOnly || (leader && !leaderRunning)) {
+        const probe = leader && quiet ? quietProbes.get(leader.id) : null;
+        const cached = probe && probe.revision === leader?.updatedAt ? probe.tail : undefined;
+        const kind = replyOnly ? "attention" : liveState;
         candidates.push({
-          ws,
-          kind: liveState,
-          priority: LEADER_ROSTER_PRIORITY[liveState],
-          leader,
-          summary,
-          isRunning,
+          ws, kind, priority: taskStatePriority[kind],
+          leader, summary, leaderRunning, replyOnly, quiet, cached,
         });
       }
     }
 
     const runningLeaders: RunningLeader[] = await Promise.all(
-      runningCandidateWorkspaces.map(async ({ ws, leader, leaderRunning, runningWorkers }) => {
+      (preview ? [] : runningCandidateWorkspaces).map(async ({ ws, leader, leaderRunning, runningWorkers }) => {
         const primaryWorker =
           runningWorkers.length > 0
             ? [...runningWorkers].sort((a, b) =>
@@ -1018,8 +1165,22 @@ export default function contribute(server: PluginServerContext) {
       return bTime.localeCompare(aTime);
     });
 
-    const items: SecretaryInboxItem[] = await Promise.all(
-      candidates.map(async ({ ws, kind, leader, summary, isRunning }) => {
+    function isUnread(
+      workspaceId: string, leaderRunning: boolean, messageAt: string | null, lastUserAt: string | null,
+    ) {
+      const marker = readState[workspaceId];
+      if (typeof marker === "object" && marker?.unreadAt &&
+        (!lastUserAt || Date.parse(lastUserAt) < Date.parse(marker.unreadAt))) return !leaderRunning;
+      const stored = markerFor(workspaceId);
+      const effective = latestTimestamp(stored, lastUserAt);
+      if (!preview && effective && effective !== stored && messageAt && Date.parse(effective) >= Date.parse(messageAt)) {
+        void agendaStore.setReadMarker(workspaceId, effective, true).catch(() => {});
+      }
+      return leaderMessageUnread(leaderRunning, messageAt, effective);
+    }
+
+    const items = await Promise.all(
+      candidates.map(async ({ ws, kind, leader, summary, leaderRunning, replyOnly, quiet, cached }) => {
         let goalNodeId: string | null = null;
         let goalTitle: string | null = summary?.goalTitle ?? null;
         let reportSummary: string | null = null;
@@ -1051,12 +1212,12 @@ export default function contribute(server: PluginServerContext) {
         let lastLeaderMessage: string | null = null;
         let lastAssistantTimestamp: string | null = null;
         let lastUserMessage: string | null = null;
-        if (leader) {
+        let timelineUserAt: string | null = null;
+        if (cached) {
+          ({ lastLeaderMessage, lastAssistantTimestamp, lastUserMessage, timelineUserAt } = cached);
+        } else if (leader) {
           try {
-            const tl = await paseo.agents
-              .ref(leader.id)
-              .timeline.refetch({ direction: "tail", limit: 6, wholeTurns: true });
-            const entries = (tl as { entries?: readonly { item?: unknown }[] })?.entries ?? [];
+            const entries = await leaderTail(paseo, leader.id);
             for (let i = entries.length - 1; i >= 0; i--) {
               const message = readTimelineMessage(entries[i]);
               if (!message) continue;
@@ -1065,40 +1226,55 @@ export default function contribute(server: PluginServerContext) {
                 lastLeaderMessage = text.length > 16000 ? `${text.slice(0, 16000)}…` : text;
                 lastAssistantTimestamp = timestamp;
               } else if (!lastUserMessage && role === "user") {
+                timelineUserAt = timestamp;
                 lastUserMessage = text.length > 260 ? `${text.slice(0, 260)}…` : text;
               }
               if (lastLeaderMessage && lastUserMessage) break;
             }
+            if (quiet && leader.updatedAt) {
+              quietProbes.set(leader.id, {
+                revision: leader.updatedAt, expires: Date.now() + 30_000,
+                tail: { lastLeaderMessage, lastAssistantTimestamp, lastUserMessage, timelineUserAt },
+              });
+            }
           } catch {
-            // Timeline may be unavailable
+            // A failed read must not mask a previously saved reply.
           }
         }
 
-        // Ironclad Rule: NEVER use leader.updatedAt (which ticks on every tool call while running).
-        // Use actual assistant reply / attention timestamp, and while running NEVER show as unread.
-        const attentionTs =
-          (leader as { attentionTimestamp?: string | null } | null)?.attentionTimestamp ?? null;
-        const messageAt =
-          lastAssistantTimestamp ?? attentionTs ?? savedFeed[ws.id]?.updatedAt ?? ws.createdAt ?? null;
-        const lastUserAt =
-          (leader as { lastUserMessageAt?: string | null } | null)?.lastUserMessageAt ?? null;
-        const storedReadAt = readMarkers[ws.id] ?? null;
-        const repliedAfterMessage = Boolean(
-          lastUserAt && messageAt && lastUserAt >= messageAt,
-        );
-        const effectiveReadAt =
-          repliedAfterMessage && (!storedReadAt || lastUserAt! > storedReadAt)
-            ? lastUserAt
-            : storedReadAt;
-        if (repliedAfterMessage && effectiveReadAt && effectiveReadAt !== storedReadAt) {
-          void agendaStore.setReadMarker(ws.id, effectiveReadAt).catch(() => {});
+        // An empty or unavailable timeline must not manufacture a notification
+        // from workspace creation/activity, or shadow a saved reply.
+        if (replyOnly && !lastAssistantTimestamp && !leader?.attentionTimestamp) return null;
+        const saved = savedFeed[ws.id];
+        if (!lastLeaderMessage && saved && (!leader || saved.agentId === leader.id)) {
+          lastLeaderMessage = saved.lastLeaderMessage;
+          lastAssistantTimestamp = saved.lastLeaderMessageAt ?? (saved.lastLeaderMessage ? saved.updatedAt : null);
+          lastUserMessage ??= saved.lastUserMessage;
         }
-        const unread = isRunning
-          ? false
-          : !effectiveReadAt || (messageAt !== null && messageAt > effectiveReadAt);
-
+        // A Worker stopping can move the workspace back to attention. Only
+        // actual replies and independent review/failure events advance the clock.
+        let messageAt = latestTimestamp(lastAssistantTimestamp, leader?.attentionTimestamp);
+        if (kind === "pending_review" || kind === "failed") {
+          for (const delivery of fullPlan?.deliveries ?? []) {
+            for (const node of delivery.nodes) {
+              if (node.status === kind && (!messageAt || node.updatedAt > messageAt)) messageAt = node.updatedAt;
+            }
+          }
+          if (kind === "failed" && ws.status === "failed" && ws.statusEnteredAt &&
+            (!messageAt || ws.statusEnteredAt > messageAt)) messageAt = ws.statusEnteredAt;
+        }
+        // Never use leader.updatedAt: it also changes on tool calls.
+        messageAt ??= saved?.updatedAt ?? ws.createdAt ?? null;
+        const lastUserAt = latestTimestamp(leader?.lastUserMessageAt, timelineUserAt);
+        const unread = isUnread(ws.id, leaderRunning, messageAt, lastUserAt);
+        if (replyOnly && !unread && !saved) return null;
+        const questionCards = questions.get(ws.id);
+        const unreadReply = unread && Boolean(lastLeaderMessage) &&
+          (!lastAssistantTimestamp || (lastAssistantTimestamp > (markerFor(ws.id) ?? "") &&
+            lastAssistantTimestamp > (lastUserAt ?? "")));
         return {
           workspaceId: ws.id,
+          questionCards,
           hostId: null,
           workspaceTitle: ws.title?.trim() || ws.name || ws.projectDisplayName,
           projectDisplayName: ws.projectDisplayName,
@@ -1116,7 +1292,8 @@ export default function contribute(server: PluginServerContext) {
           reportSummary,
           reportScreenshots,
           updatedAt: messageAt,
-          unread,
+          unreadReply: unreadReply || (kind === "attention" && unread),
+          unread: unread || (!leaderRunning && Boolean(questionCards?.length)),
         };
       }),
     );
@@ -1124,13 +1301,18 @@ export default function contribute(server: PluginServerContext) {
     // Filter out already-read live items that were explicitly cleared by the user
     // (i.e. not unread and not present in savedFeed). Newer messages (unread=true) always enter.
     const visibleLiveItems = items.filter(
-      (it) => it.unread || Object.prototype.hasOwnProperty.call(savedFeed, it.workspaceId),
+      (it): it is NonNullable<typeof it> => it !== null &&
+        (it.kind !== "attention" || it.unread || Object.prototype.hasOwnProperty.call(savedFeed, it.workspaceId)),
     );
 
     // Persist newly observed live Leader notifications so refreshing or Leader status
     // transitions (attention -> running -> idle) never lose the message from the feed.
-    if (visibleLiveItems.length > 0) {
-      await agendaStore.saveFeedItems(visibleLiveItems).catch(() => {});
+    if (!preview && visibleLiveItems.length > 0) {
+      // A pending form is live session state, never a historical message or a read marker.
+      const messages = visibleLiveItems.filter(it => !it.questionCards?.length || it.unreadReply);
+      await agendaStore.saveFeedItems(messages.map(({ questionCards, unreadReply, ...item }) =>
+        questionCards?.length ? { ...item, kind: "attention" as const } : item
+      )).catch(() => {});
     }
 
     const liveIds = new Set(visibleLiveItems.map((it) => it.workspaceId));
@@ -1144,29 +1326,15 @@ export default function contribute(server: PluginServerContext) {
       const summary = summaryByRoot.get(ws.id);
       const lastUserAt =
         (leader as { lastUserMessageAt?: string | null } | null)?.lastUserMessageAt ?? null;
-      const storedReadAt = readMarkers[ws.id] ?? null;
-      const updatedAt = archived.updatedAt;
-      const repliedInWorkspace = Boolean(
-        lastUserAt && updatedAt && lastUserAt >= updatedAt,
-      );
-      const effectiveReadAt =
-        repliedInWorkspace && (!storedReadAt || lastUserAt! > storedReadAt)
-          ? lastUserAt
-          : storedReadAt;
-      if (repliedInWorkspace && effectiveReadAt && effectiveReadAt !== storedReadAt) {
-        void agendaStore.setReadMarker(ws.id, effectiveReadAt).catch(() => {});
-      }
-      const isArchivedRunning =
-        ws.status === "running" ||
-        leader?.status === "running" ||
-        leader?.status === "initializing";
-      const unread = isArchivedRunning
-        ? false
-        : !effectiveReadAt || (updatedAt !== null && updatedAt > effectiveReadAt);
+      const replyAt = archived.kind === "attention" ? archived.updatedAt : archived.lastLeaderMessageAt;
+      const unread = !!replyAt && isUnread(ws.id, isTaskAgentRunning(leader?.status), replyAt, lastUserAt);
       const livePlan =
-        summary && summary.total > 0 ? await getActivePlan(ws.id).catch(() => null) : null;
+        !preview && summary && summary.total > 0 ? await getActivePlan(ws.id).catch(() => null) : null;
       mergedItems.push({
         ...archived,
+        kind: "attention",
+        unreadReply: unread && (archived.kind === "attention" || Boolean(archived.lastLeaderMessage &&
+          (archived.lastLeaderMessageAt ?? archived.updatedAt ?? "") > (markerFor(ws.id) ?? ""))),
         workspaceTitle: ws.title?.trim() || ws.name || ws.projectDisplayName,
         agentId: leader?.id ?? archived.agentId,
         planProgress:
@@ -1176,11 +1344,23 @@ export default function contribute(server: PluginServerContext) {
       });
     }
 
+    // Apply the read decision even for cleared cards (no inbox entry).
+    // A historical review/question must never turn back into live work.
+    const unreadIds = new Set(mergedItems.filter(item => item.unread).map(item => item.workspaceId));
+    for (const entry of rosterById.values()) {
+      entry.liveState = reconcileTaskState(entry.liveState, entry.runningAgentCount > 0, unreadIds.has(entry.workspaceId));
+    }
+    if (preview) {
+      return {
+        items: mergedItems.map(item => ({ ...item, plan: null, reportScreenshots: [] })),
+        runningCount, runningLeaders: [], leaderRoster: [...rosterById.values()], mentionableLeaders: [],
+      };
+    }
     const runningWsSet = new Set(runningLeaders.map((r) => r.workspaceId));
     const runningById = new Map(runningLeaders.map((r) => [r.workspaceId, r]));
     const leaderRoster = await Promise.all(
       Array.from(rosterById.values(), async (entry) => {
-        const running = entry.liveState === "running" ? runningById.get(entry.workspaceId) : undefined;
+        const running = runningById.get(entry.workspaceId);
         const plan = summaryByRoot.has(entry.workspaceId) ? await getActivePlan(entry.workspaceId) : null;
         const updatedAt = plan && (!entry.updatedAt || plan.updatedAt > entry.updatedAt)
           ? plan.updatedAt
@@ -1194,10 +1374,7 @@ export default function contribute(server: PluginServerContext) {
         };
       }),
     );
-    leaderRoster.sort((a, b) =>
-      LEADER_ROSTER_PRIORITY[a.liveState] - LEADER_ROSTER_PRIORITY[b.liveState] ||
-      (b.updatedAt ?? "").localeCompare(a.updatedAt ?? ""),
-    );
+    leaderRoster.sort(compareLeaderRosterEntries);
     const mentionableLeaders = rootWorkspaces
       .map((ws) => {
         const leader = leaderByWs.get(ws.id);
@@ -1220,17 +1397,22 @@ export default function contribute(server: PluginServerContext) {
     return { items: mergedItems, runningCount, runningLeaders, leaderRoster, mentionableLeaders };
   };
 
-  server.handle(listSecretaryInboxRpc, async (_input, { paseo }) => {
-    const res = await collectSecretaryInbox(paseo);
+  server.handle(getSecretaryTaskStatesRpc, async (_input, { paseo }) => {
+    const { leaderRoster } = await collectSecretaryInbox(paseo, true);
+    return { states: leaderRoster.map(({ workspaceId, liveState, runningAgentCount, runningWorkerCount }) =>
+      ({ workspaceId, liveState, runningAgentCount, runningWorkerCount })) };
+  });
+
+  server.handle(listSecretaryInboxRpc, async ({ preview, watching }, { paseo }) => {
+    const res = await collectSecretaryInbox(paseo, preview, watching ?? []);
     return { items: res.items, runningCount: res.runningCount };
   });
 
   server.handle(getSecretaryFeedRpc, async (_input, { paseo }) => {
-    const [inboxRes, secAgent, receipts, jevStatus] = await Promise.all([
+    const [inboxRes, secAgent, receipts] = await Promise.all([
       collectSecretaryInbox(paseo),
       findSecretaryAgent(paseo),
       agendaStore.getReceipts(),
-      jevRouter.getStatus(),
     ]);
 
     const secretaryMessages: SecretaryChatMessage[] = [];
@@ -1281,40 +1463,25 @@ export default function contribute(server: PluginServerContext) {
       leaderRoster: inboxRes.leaderRoster,
       mentionableLeaders: inboxRes.mentionableLeaders,
       runningCount: inboxRes.runningCount,
-      jevStatus,
+      jevStatus: JEV_DISABLED_STATUS,
     };
   });
 
-  server.handle(sendSecretaryMessageRpc, async ({ message, images, explicitTarget, forceSecretary }, { paseo }) => {
+  server.handle(sendSecretaryMessageRpc, async ({ message, images, explicitTarget, forceSecretary, isRedirect }, { paseo }) => {
     const cleanImages = images && images.length > 0 ? images : undefined;
     const effectiveText = message.trim() || (cleanImages ? "[图片]" : "");
     if (!effectiveText) {
       throw new Error("消息不能为空");
     }
 
-    // Layer 0: Explicit force-secretary (e.g., Jev correction button "改发给秘书")
-    if (forceSecretary) {
-      const secId = await ensureSecretaryAgent(paseo);
-      const sessionMode = await getSavedSecretaryModeId();
-      await paseo.agents.ref(secId).send(effectiveText, {
-        ...(sessionMode ? { sessionMode } : {}),
-        ...(cleanImages ? { images: cleanImages } : {}),
-      });
-      return {
-        routedTo: "secretary" as const,
-        via: "quote" as const,
-        targetWorkspaceId: null,
-        targetTitle: null,
-        secretaryAgentId: secId,
-        confidence: 1,
-        latencyMs: 0,
-        jevError: null,
-      };
-    }
-
-    // Layer 1: Explicit @mention / quote-reply (0ms, zero model calls)
-    if (explicitTarget) {
-      await paseo.agents.ref(explicitTarget.agentId).send(effectiveText, {
+    // Deterministic 0ms routing: an explicit target (the Leader currently in view, or an
+    // @-picked one) goes straight to that Leader; everything else goes to the Secretary.
+    if (explicitTarget && !forceSecretary) {
+      // The Leader gets the same task-map todo as the native composer attachment.
+      const todo = await taskMapAttachmentForRelay(paseo, planStore, explicitTarget.workspaceId)
+        .then((attachment) => attachment.text)
+        .catch(() => "");
+      await paseo.agents.ref(explicitTarget.agentId).send(effectiveText + todo, {
         ...(cleanImages ? { images: cleanImages } : {}),
       });
       await agendaStore
@@ -1344,56 +1511,6 @@ export default function contribute(server: PluginServerContext) {
       };
     }
 
-    // Layer 2: Jev System One policy router — ONLY run when there are visible UNREAD Leader cards on screen.
-    // If no unread Leader cards exist, skip Jev completely (0ms) and route directly to Secretary Agent.
-    const inboxRes = await collectSecretaryInbox(paseo);
-    const routeCandidates = inboxRes.items
-      .filter((it): it is SecretaryInboxItem & { agentId: string } => it.unread && Boolean(it.agentId))
-      .map((it) => ({
-        workspaceId: it.workspaceId,
-        agentId: it.agentId,
-        workspaceTitle: it.workspaceTitle,
-        goalTitle: it.goalTitle,
-        branch: it.branch,
-        kind: it.kind,
-        unread: it.unread,
-        snippet:
-          it.reportSummary || it.lastLeaderMessage || it.goalTitle || it.workspaceTitle,
-      }));
-
-    const decision = await jevRouter.routeMessage(effectiveText, routeCandidates);
-    if (decision.target === "leader") {
-      await paseo.agents.ref(decision.agentId).send(effectiveText, {
-        ...(cleanImages ? { images: cleanImages } : {}),
-      });
-      await agendaStore
-        .setReadMarker(decision.workspaceId, new Date().toISOString())
-        .catch(() => {});
-      await agendaStore
-        .appendReceipt({
-          text: cleanImages
-            ? `${effectiveText}${effectiveText === "[图片]" ? "" : ` [${cleanImages.length} 张图片]`}`
-            : effectiveText,
-          targetWorkspaceId: decision.workspaceId,
-          targetTitle: decision.workspaceTitle,
-          via: "jev",
-          confidence: decision.confidence,
-          latencyMs: decision.latencyMs,
-        })
-        .catch(() => {});
-      return {
-        routedTo: "leader" as const,
-        via: "jev" as const,
-        targetWorkspaceId: decision.workspaceId,
-        targetTitle: decision.workspaceTitle,
-        secretaryAgentId: null,
-        confidence: decision.confidence,
-        latencyMs: decision.latencyMs,
-        jevError: null,
-      };
-    }
-
-    // Layer 3: Dedicated hidden Secretary Agent
     const secId = await ensureSecretaryAgent(paseo);
     const sessionMode = await getSavedSecretaryModeId();
     await paseo.agents.ref(secId).send(effectiveText, {
@@ -1402,19 +1519,14 @@ export default function contribute(server: PluginServerContext) {
     });
     return {
       routedTo: "secretary" as const,
-      via: decision.via,
+      via: forceSecretary ? ("quote" as const) : ("fallback" as const),
       targetWorkspaceId: null,
       targetTitle: null,
       secretaryAgentId: secId,
-      confidence: decision.confidence,
-      latencyMs: decision.latencyMs,
-      jevError: decision.error ?? null,
+      confidence: 1,
+      latencyMs: 0,
+      jevError: null,
     };
-  });
-
-  server.handle(updateJevConfigRpc, async (input) => {
-    const jevStatus = await jevRouter.saveConfig(input);
-    return { jevStatus };
   });
 
   server.handle(getSecretaryModelCatalogRpc, async (_input, { paseo }) => {
@@ -1425,7 +1537,16 @@ export default function contribute(server: PluginServerContext) {
     return updateSecretaryModel(paseo, input);
   });
 
+  server.handle(handoffSecretarySessionRpc, async (_input, { paseo }) => {
+    return handoffSecretarySession(paseo);
+  });
+
   // ─── Inject Tools & Protocol: Secretary vs Leader Sessions ───────────────
+  // agent.open.before cannot change metadata, so Leaders are stamped once they exist.
+  const removeTaskMapCreateHook = server.addHook("agent.create.after", async ({ agent }, { paseo }) => {
+    scheduledPaseo = paseo;
+    await syncTaskMapMetadata(paseo, agent).catch(() => {});
+  });
   const removeOpenHook = server.addHook("agent.open.before", async ({ request }, { paseo }) => {
     const dreamToken = request.labels[MEMORY_DREAM_LABEL];
     if (dreamToken) {
@@ -1446,11 +1567,12 @@ export default function contribute(server: PluginServerContext) {
       const existingNames = new Set(request.tools.map((t) => t.name));
       const additions = secretaryTools.filter((t) => !existingNames.has(t.name));
       const promptVersion = request.labels[SECRETARY_SAVED_PROMPT_LABEL];
-      const needsDispatchGuidance = promptVersion === "true";
-      const needsTaskContextGuidance = needsDispatchGuidance || promptVersion === "2";
+      const needsTaskContextGuidance = promptVersion === "true" || promptVersion === "2";
       const hasLegacyPrompt = needsTaskContextGuidance || promptVersion === "3";
       const needsLeaderMessageGuidance = hasLegacyPrompt || promptVersion === "4";
-      const savedPrompt = needsLeaderMessageGuidance || promptVersion === SECRETARY_SAVED_PROMPT_VERSION;
+      const needsTodoDocGuidance = needsLeaderMessageGuidance || promptVersion === "5";
+      const needsDispatchGuidance = needsTodoDocGuidance || promptVersion === "6" || promptVersion === "7";
+      const savedPrompt = needsDispatchGuidance || promptVersion === SECRETARY_SAVED_PROMPT_VERSION;
       return {
         ...request,
         tools: [...request.tools, ...additions],
@@ -1461,6 +1583,7 @@ export default function contribute(server: PluginServerContext) {
           ...(needsTaskContextGuidance ? [SECRETARY_TASK_CONTEXT_GUIDANCE] : []),
           ...(hasLegacyPrompt ? [SECRETARY_MEMORY_READ_GUIDANCE] : []),
           ...(needsLeaderMessageGuidance ? [SECRETARY_LEADER_MESSAGE_GUIDANCE] : []),
+          ...(needsTodoDocGuidance ? [SECRETARY_TODO_DOC_GUIDANCE] : []),
           ...(!savedPrompt ? [buildSecretarySystemPrompt()] : []),
         ],
       };
@@ -1478,10 +1601,7 @@ export default function contribute(server: PluginServerContext) {
     const workspacesRes = await paseo.workspaces.list().catch(() => ({ entries: [] }));
     const currentWs = workspacesRes.entries.find((ws) => ws.id === request.workspaceId)
       ?? await paseo.workspaces.ref(request.workspaceId).refresh().catch(() => null);
-    if (
-      currentWs &&
-      (currentWs.parentWorkspaceId || readTaskParentWorkspaceId(currentWs.metadata))
-    ) {
+    if (!isLeaderWorkspace(currentWs)) {
       return;
     }
 
@@ -1511,10 +1631,18 @@ export default function contribute(server: PluginServerContext) {
   return async () => {
     stopped = true;
     clearTimeout(dreamStartup);
+    clearTimeout(taskMapBackfill);
     clearInterval(dreamInterval);
     clearInterval(taskSyncInterval);
     await memoryDream.close();
     await Promise.all(ticks.values());
+    removeQuestionHook();
+    removeResolutionHook();
+    unsubscribePlans();
+    unsubscribeReads();
+    stateListeners.clear();
+    removeArchiveHook();
     removeOpenHook();
+    removeTaskMapCreateHook();
   };
 }

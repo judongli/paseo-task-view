@@ -1,4 +1,5 @@
 import React, { useEffect } from "react";
+import { registerTaskMapComposer } from "./client/task-map-composer-item";
 import type {
   PluginClientContext,
   PluginSidebarItemProps,
@@ -16,7 +17,7 @@ import {
   toggleSecretaryScreen,
 } from "./client/secretary-nav-bridge";
 import { SecretaryScreen } from "./client/secretary-screen";
-import { TaskSidebarView } from "./client/sidebar-view";
+import { SidebarRoot } from "./client/sidebar-root";
 
 const EXPLORER_PANEL_IDS = ["task-map", "task-memos"] as const;
 
@@ -92,11 +93,12 @@ function SecretarySidebarHeaderItem({ currentScreen, openScreen }: PluginSidebar
 }
 
 export default function contribute(client: PluginClientContext) {
+  const removeTaskMapComposer = registerTaskMapComposer(client);
   const getWorkspaceLayout = (workspaceId: string) =>
     getWorkspaceLayoutFromClient(client, workspaceId);
 
   const SidebarViewWrapper = (props: PluginSidebarViewProps) => (
-    <TaskSidebarView {...props} getWorkspaceLayout={getWorkspaceLayout} />
+    <SidebarRoot {...props} getWorkspaceLayout={getWorkspaceLayout} />
   );
 
   // 0) First-class full-page Secretary Screen + native sidebar header entry + Cmd+K command
@@ -255,6 +257,7 @@ export default function contribute(client: PluginClientContext) {
   if (supportsWorkspaceLayout) void seatExistingTabs().catch(() => {});
 
   return () => {
+    removeTaskMapComposer();
     disposed = true;
     unsubWorkspaces();
     for (const id of new Set([...retryTimers.keys(), ...waitingLayouts.keys()])) stopWaitingForLayout(id);

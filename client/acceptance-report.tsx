@@ -94,7 +94,7 @@ export function ReportTitle({ node, embedded, theme }: { node: PlanNode; embedde
 }
 
 /** Everything that used to be a wall of text, folded away by default. */
-export function DetailsFold({ node, dependencyTitles, summaryRest, preview, leftovers, theme, onOpenLightbox, defaultOpen = false }: {
+export function DetailsFold({ node, dependencyTitles, summaryRest, preview, leftovers, theme, onOpenLightbox, defaultOpen = false, briefShown = false }: {
   node: PlanNode;
   dependencyTitles: string[];
   summaryRest: string;
@@ -103,6 +103,8 @@ export function DetailsFold({ node, dependencyTitles, summaryRest, preview, left
   theme: PluginTheme;
   onOpenLightbox: OpenLightbox;
   defaultOpen?: boolean;
+  /** The step's goal and method already sit in the node brief above; don't repeat them here. */
+  briefShown?: boolean;
 }) {
   const { colors } = theme;
   const [open, setOpen] = useState(defaultOpen);
@@ -121,14 +123,14 @@ export function DetailsFold({ node, dependencyTitles, summaryRest, preview, left
       </Pressable>
       {open ? (
         <View style={styles.foldBody}>
-          {node.goal.trim() ? <Text style={[styles.goal, { color: colors.foreground }]}>{node.goal}</Text> : null}
-          {split.plan.trim() ? (
+          {!briefShown && node.goal.trim() ? <Text style={[styles.goal, { color: colors.foreground }]}>{node.goal}</Text> : null}
+          {!briefShown && split.plan.trim() ? (
             <View style={[styles.planBox, { backgroundColor: colors.surface1, borderColor: colors.border }]}>
               <Text style={[styles.label, { color: colors.foregroundMuted }]}>方案</Text>
               <ReportMarkdown text={split.plan} theme={theme} />
             </View>
           ) : null}
-          {split.notDoing.length > 0 ? (
+          {!briefShown && split.notDoing.length > 0 ? (
             <View testID="report-not-doing" style={[styles.notDoing, { borderColor: AMBER, backgroundColor: `${AMBER}1a` }]}>
               <Text style={[styles.notDoingTitle, { color: AMBER }]}>明确不做</Text>
               {split.notDoing.map((item, i) => (

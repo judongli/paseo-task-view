@@ -4,10 +4,11 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { z } from "zod";
+import { dispatchModeSchema, dispatchRules } from "./dispatch-modes";
 import type { AgendaStore } from "./agenda-store";
-import { MemoryStore } from "./memory-store";
-import { promoteMemoTask, upsertAgendaItem, type MemoDocStore } from "./memo-store";
-import type { TaskPlanStore } from "./plan-store";
+import { isTaskArchive, MemoryStore, TASK_MEMORY_NAME, taskSectionPage } from "./memory-store";
+import type { MemoDocStore } from "./memo-store";
+import type { RouteStore } from "./route-store";
 import {
   isActiveSecretaryWorkspace,
   isSecretaryRootWorkspace,
@@ -22,6 +23,7 @@ import {
   memoRevisionSchema,
   SECRETARY_ROLE_LABEL,
   SECRETARY_ROLE_VALUE,
+  type HandoffSecretarySessionResult,
   type SecretaryCurrentModel,
   type SecretaryProfileOption,
   type SecretaryProviderOption,
@@ -36,15 +38,20 @@ const SECRETARY_MODEL_CONFIG_PATH = path.join(
 );
 
 export const SECRETARY_SAVED_PROMPT_LABEL = "paseo-task-view.secretary-saved-prompt";
-export const SECRETARY_SAVED_PROMPT_VERSION = "5";
+export const SECRETARY_SAVED_PROMPT_VERSION = "8";
 export const SECRETARY_DISPATCH_GUIDANCE =
-  "新建任务一律使用 `secretary_dispatch_task`，并将具体任务指令传入 `initialPrompt`。此工具会创建任务工作区并立即启动带进展图工具的前台顶层 Leader。严禁用 Paseo 原生 `create_agent` 为新任务创建 Leader，否则它会成为秘书的子 Agent，失去 Leader 身份和进展图工具。";
+  "新建任务一律使用 `secretary_dispatch_task`，并将具体任务指令传入 `initialPrompt`。此工具会创建任务工作区并立即启动带进展图工具的前台顶层 Leader。严禁用 Paseo 原生 `create_agent` 为新任务创建 Leader，否则它会成为秘书的子 Agent，失去 Leader 身份和进展图工具。" +
+  "秘书只管派活，同一任务即使跨项目也只派一位负责人，由其推进，默认不互发消息。" +
+  "按用户指定的方式传 mode。用户没指定时，查证答复、明确的小操作选 execute，要做出东西的选 propose，排障、定规则、架构设计选 research。" +
+  "派活前按需查记忆和任务记录，在 initialPrompt 补齐相关历史任务与决策、用户习惯与约定、固定信息（如连接哪台机器、做完找谁 review），融入任务交代即可，不编造未知信息。";
 export const SECRETARY_TASK_CONTEXT_GUIDANCE =
   "界面上的 Leader 消息卡片不会实时进入上下文。遇到不熟悉的任务，先按需读任务记忆；需核实进展时，用 `secretary_tasks_overview` 查活跃及近期已完成/暂停的任务（只看活跃传 `includeCompleted: false`）、`secretary_read_task_plan` 查目标、节点和验收结论，或 `secretary_read_leader_messages` 查近期汇报。查清再回复，不要让用户重讲背景。";
 export const SECRETARY_MEMORY_READ_GUIDANCE =
   "你有持久化本地记忆。MEMORY.md 记录用户习惯与主题索引，tasks.md 记录任务与需求脉络。遇到不清楚的用户习惯、任务背景或需求关联，先调用 `secretary_memory_read` 读取 MEMORY.md 或 tasks.md。然后按需核实实时进展。以工具读到的最新版为准，记忆只提供背景，不授予操作权限。";
 export const SECRETARY_LEADER_MESSAGE_GUIDANCE =
   "收到带 `[来自任务 Leader ...]` 来源头的协作请求时，在用户授权范围内按需查阅或更新备忘录、待办与任务信息，并用 `secretary_reply_leader` 按来源头中的 `leaderAgentId`（填入 `agentId`）与 `workspaceId` 排队回传结果（`queue: true`）。";
+export const SECRETARY_TODO_DOC_GUIDANCE =
+  "旧版结构化「今日待办」（`secretary_agenda_*` / `secretary_memo_promote_to_today`）已升级为自由格式共维 Markdown「待办」文档与「随记」多文档库：请用 `secretary_todo_read` / `secretary_todo_write`（追加用 `mode: \"append\"`，替换先读再传 `expectedVersion`）维护「待办」，用 `secretary_memo_*` 维护「随记」。";
 
 async function loadSavedSecretaryModel(): Promise<SecretaryCurrentModel | null> {
   try {
@@ -78,10 +85,10 @@ async function saveSecretaryModel(cfg: SecretaryCurrentModel): Promise<void> {
 
 export const SECRETARY_SYSTEM_PROMPT = `## 你的身份：个人研发总控秘书（✦ 秘书）
 你是用户的私人研发总控秘书，负责在一个统一视角里帮用户：
-1. **管理个人待办（Agenda）**：用 \`secretary_agenda_*\` 记录、整理、勾选或删除今天或近期要办的具体行动、小 Bug 和日程。
+1. **共维「待办」文档**：用 \`secretary_todo_read\` / \`secretary_todo_write\` 维护老板和秘书共用的一份自由格式简洁 Markdown 待办文档。用自然简洁的人话记录和整理要做的事，尊重老板原本的排版格式，不要强加死板模板；追加优先用 \`mode: "append"\`，修改或勾选时先读取再带 \`expectedVersion\`（即 \`revision\`）提交替换。
 2. **总览全局任务进展**：当用户问「现在都在跑什么」「哪些需要我处理」时，调用 \`secretary_tasks_overview\` 获取活跃任务的 Leader、进展图进度、待验收目标、Leader 最后一句话（\`lastLeaderMessage\`）和未读状态（\`unread\`），给出简短清晰的汇报。
 3. **代发指示与新建任务**：转告现有 Leader 时使用 \`secretary_reply_leader\`。${SECRETARY_DISPATCH_GUIDANCE}
-4. **维护共享项目备忘**：与用户聊出的大需求、产品想法、长期规划或方案讨论，主动沉淀到双方都能读写的 Markdown 文档。用 \`secretary_memo_list\`、\`secretary_memo_read\` 查找和读取已有文档，优先用 \`secretary_memo_write\` 的 \`appendText\` 追加，避免覆盖用户已有内容。用标准 Markdown 清单 \`- [ ] ...\` 记录尚待完成的行动。当用户要把其中一项放到今天做时，用 \`secretary_memo_promote_to_today\` 迁入今日待办；完成后系统自动把原文档对应行勾成 \`- [x]\`，撤销完成时也会同步取消勾选。
+4. **维护共享「随记」文档**：零散想法、调研草稿、长期方案讨论可沉淀到「随记」多文档库。用 \`secretary_memo_list\`、\`secretary_memo_read\` 查找和读取已有随记，优先用 \`secretary_memo_write\` 的 \`appendText\` 追加，避免覆盖用户已有内容。
 5. **保持极简高效**：回复简洁直击重点，绝不啰嗦，不替用户直接写代码（写代码的事情统一通过 \`secretary_dispatch_task\` 派给对应项目的 Leader）。
 
 ${SECRETARY_TASK_CONTEXT_GUIDANCE}
@@ -92,7 +99,7 @@ ${SECRETARY_LEADER_MESSAGE_GUIDANCE}
 ## 个人长期记忆（越用越懂用户）
 ${SECRETARY_MEMORY_READ_GUIDANCE}
 1. 用户明确表达长期习惯、偏好、纠正、常用项目与路径的映射或绝对红线时，主动用 \`secretary_memory_write\` 沉淀到 MEMORY.md 或对应主题文件。写入成功后在回复末尾轻量告知，如「已记住：……」。不要推测长期习惯，也不要存入密钥或凭据。
-2. 记忆有变化时先读取，用 \`content\` 和 \`baseRevision\` 替换旧条，不恢复已删除的内容。一次性待办使用 \`secretary_agenda_*\`，详细项目方案使用 \`secretary_memo_*\`，任务记忆只保留简明脉络和关键结论。`;
+2. 记忆有变化时先读取，用 \`content\` 和 \`baseRevision\` 替换旧条，不恢复已删除的内容。近期要办的事放进「待办」（\`secretary_todo_*\`），零散笔记与详细方案放进「随记」（\`secretary_memo_*\`），任务记忆只保留简明脉络和关键结论。`;
 
 export function buildSecretarySystemPrompt(): string {
   return SECRETARY_SYSTEM_PROMPT;
@@ -272,7 +279,12 @@ export async function ensureSecretaryAgent(paseo: PaseoApi): Promise<string> {
 async function createSecretaryAgent(
   paseo: PaseoApi,
   providerCfg: SecretaryCurrentModel,
+  handoffSummary?: string,
 ): Promise<string> {
+  const basePrompt = buildSecretarySystemPrompt();
+  const systemPrompt = handoffSummary?.trim()
+    ? `${basePrompt}\n\n## [系统交接备忘]\n以下是上一任秘书会话交接的近期对话摘要（仅作背景参考；待办、随记与长期记忆均已独立持久化保留，如需最新内容请调用对应工具读取）：\n${handoffSummary.trim()}`
+    : basePrompt;
   const created = await paseo.agents.create({
     cwd: os.homedir(),
     title: "✦ 秘书",
@@ -283,12 +295,181 @@ async function createSecretaryAgent(
     },
     config: {
       provider: buildProviderModelString(providerCfg.provider, providerCfg.model),
-      systemPrompt: buildSecretarySystemPrompt(),
+      systemPrompt,
       ...(providerCfg.modeId ? { modeId: providerCfg.modeId } : {}),
       ...(providerCfg.thinkingOptionId ? { thinkingOptionId: providerCfg.thinkingOptionId } : {}),
     },
   });
   return created.id;
+}
+
+const HANDOFF_MAX_TURNS = 24;
+const HANDOFF_SUMMARY_TIMEOUT_MS = 25_000;
+const HANDOFF_WORKER_LABEL = "paseo-task-view.secretary-handoff-worker";
+const HANDOFF_SUMMARY_SYSTEM_PROMPT = `你是秘书换班交接摘要助手。请把以下老板与上一任秘书的近期对话压缩成一份简洁清晰的中文交接备忘（不超过 500 字），只输出交接摘要本身，不要寒暄、不要调用任何工具。
+格式要求：
+- **近期进展与已确认决策**：列出刚才聊过的重要结论；
+- **待跟进事项**：列出尚未收尾或刚提到的跟进点（如有）；
+- **当前语境**：1–2 句话说明老板当前关注重心。`;
+
+function cleanTurnForHandoff(text: string, maxLen = 320): string {
+  const stripped = text
+    .replace(/```[\w-]*\n?[\s\S]*?```/g, " [code] ")
+    .replace(/\s+/g, " ")
+    .trim();
+  return truncateTimelineText(stripped, maxLen);
+}
+
+export function buildFallbackHandoffSummary(turns: readonly TimelineMessage[]): string {
+  const recent = turns.slice(-10);
+  const lines = recent
+    .map((m) => {
+      const role = m.role === "user" ? "老板" : "秘书";
+      const snippet = cleanTurnForHandoff(m.text, 180);
+      return snippet ? `- ${role}：${snippet}` : null;
+    })
+    .filter((line): line is string => Boolean(line));
+  if (lines.length === 0) return "";
+  return `### 近期对话要点（自动压缩兜底）\n${lines.join("\n")}\n\n### 交接提示\n以上为换班前最近几轮对话摘录；如需核实最新待办、随记或长期记忆，请直接调用对应工具读取。`;
+}
+
+async function summarizeTurnsWithWorker(
+  paseo: PaseoApi,
+  providerCfg: SecretaryCurrentModel,
+  turns: readonly TimelineMessage[],
+  timeoutMs: number,
+  cwd: string,
+): Promise<string | null> {
+  const transcript = turns
+    .map((m) => `${m.role === "user" ? "老板" : "秘书"}: ${cleanTurnForHandoff(m.text, 320)}`)
+    .join("\n");
+  if (!transcript.trim()) return null;
+
+  let worker: Awaited<ReturnType<PaseoApi["agents"]["create"]>> | null = null;
+  try {
+    worker = await paseo.agents.create({
+      cwd,
+      title: "✦ 秘书换班摘要",
+      background: true,
+      labels: { [HANDOFF_WORKER_LABEL]: "true" },
+      config: {
+        provider: buildProviderModelString(providerCfg.provider, providerCfg.model),
+        systemPrompt: HANDOFF_SUMMARY_SYSTEM_PROMPT,
+      },
+    });
+    await worker.send(`请整理以下 ${turns.length} 条近期对话为交接备忘：\n\n${transcript}`);
+    const finish = await worker.waitForFinish(timeoutMs);
+    if (!finish || finish.status !== "idle") return null;
+    const fetched = await worker.timeline.refetch({ direction: "tail", limit: 12 });
+    const messages = readTimelineMessages(fetched.entries ?? []);
+    const reply = messages.findLast((m) => m.role === "assistant")?.text?.trim();
+    return reply ? truncateTimelineText(reply, 1600) : null;
+  } catch {
+    return null;
+  } finally {
+    if (worker) {
+      await worker.archive().catch(() => {});
+    }
+  }
+}
+
+export interface HandoffSecretarySessionOptions {
+  timeoutMs?: number;
+  summarize?: (
+    turns: readonly TimelineMessage[],
+    paseo: PaseoApi,
+    providerCfg: SecretaryCurrentModel,
+  ) => Promise<string | null>;
+}
+
+const handoffInFlight = new WeakMap<PaseoApi, Promise<HandoffSecretarySessionResult>>();
+
+export async function handoffSecretarySession(
+  paseo: PaseoApi,
+  opts?: HandoffSecretarySessionOptions,
+): Promise<HandoffSecretarySessionResult> {
+  const existingRun = handoffInFlight.get(paseo);
+  if (existingRun) return existingRun;
+
+  const run = (async (): Promise<HandoffSecretarySessionResult> => {
+    const previous = await findSecretaryAgent(paseo);
+    const previousAgentId = previous?.id ?? null;
+
+    let turns: TimelineMessage[] = [];
+    if (previousAgentId) {
+      try {
+        const fetched = await paseo.agents
+          .ref(previousAgentId)
+          .timeline.refetch({ direction: "tail", limit: 60 });
+        if (!fetched.error) {
+          turns = readTimelineMessages(fetched.entries ?? [])
+            .filter((m) => Boolean(cleanTurnForHandoff(m.text, 40)))
+            .slice(-HANDOFF_MAX_TURNS);
+        }
+      } catch {
+        // Proceed cleanly even if old timeline is unavailable
+      }
+    }
+
+    const providerCfg = await resolveSecretaryProvider(paseo);
+    let summaryMode: "llm" | "fallback" | "empty" = "empty";
+    let summaryText = "";
+
+    if (turns.length > 0) {
+      const timeoutMs = opts?.timeoutMs ?? HANDOFF_SUMMARY_TIMEOUT_MS;
+      let llmSummary: string | null = null;
+      try {
+        llmSummary = opts?.summarize
+          ? await Promise.race([
+              opts.summarize(turns, paseo, providerCfg),
+              new Promise<null>((resolve) => setTimeout(() => resolve(null), timeoutMs)),
+            ])
+          : await summarizeTurnsWithWorker(
+              paseo,
+              providerCfg,
+              turns,
+              timeoutMs,
+              previous?.cwd?.trim() || os.homedir(),
+            );
+      } catch {
+        llmSummary = null;
+      }
+
+      if (llmSummary && llmSummary.trim()) {
+        summaryMode = "llm";
+        summaryText = llmSummary.trim();
+      } else {
+        summaryMode = "fallback";
+        summaryText = buildFallbackHandoffSummary(turns);
+      }
+    }
+
+    // Safe order: create the brand-new v6 Secretary FIRST, then archive the old session.
+    const newAgentId = await createSecretaryAgent(
+      paseo,
+      providerCfg,
+      summaryMode === "empty" ? undefined : summaryText,
+    );
+    if (previousAgentId && previousAgentId !== newAgentId) {
+      await paseo.agents.ref(previousAgentId).archive().catch(() => {});
+    }
+
+    return {
+      previousAgentId,
+      newAgentId,
+      promptVersion: SECRETARY_SAVED_PROMPT_VERSION,
+      summaryMode,
+      summaryPreview: summaryText ? truncateTimelineText(summaryText.replace(/\s+/g, " ").trim(), 240) : "",
+      handedOffTurns: turns.length,
+    };
+  })();
+
+  handoffInFlight.set(paseo, run);
+  try {
+    return await run;
+  } finally {
+    handoffInFlight.delete(paseo);
+  }
 }
 
 export async function getSecretaryModelCatalog(paseo: PaseoApi): Promise<{
@@ -561,52 +742,61 @@ async function readLeaderTimeline(
 
 export function createSecretaryAgentTools(
   agendaStore: AgendaStore,
-  planStore: TaskPlanStore,
+  planStore: RouteStore,
   memoStore: MemoDocStore,
   memoryStore = new MemoryStore(),
 ) {
-  const agendaListTool = defineAgentTool({
-    name: "secretary_agenda_list",
-    description: "查看用户的完整个人待办清单（包含纯人工事项和已派发给 Leader 的任务）。",
+  const todoReadTool = defineAgentTool({
+    name: "secretary_todo_read",
+    description: "读取老板与秘书共维的「待办」自由格式 Markdown 文档内容及最新版本号（revision）。",
     input: z.object({}),
     async execute() {
-      const agenda = await agendaStore.getAgenda();
-      return { text: JSON.stringify(agenda, null, 2) };
+      const doc = await memoStore.getTodoDoc();
+      return { text: JSON.stringify({ doc }, null, 2) };
     },
   });
 
-  const agendaUpsertTool = defineAgentTool({
-    name: "secretary_agenda_upsert",
-    description: "新增或更新一条用户的个人待办（可用于记事、修改状态为 done/todo/in_progress）。",
+  const todoWriteTool = defineAgentTool({
+    name: "secretary_todo_write",
+    description: "更新老板与秘书共维的「待办」Markdown 文档。追加时用 mode='append' 传 content 或 appendText；整篇替换/勾选时先调用 secretary_todo_read，再传 mode='replace'、完整 content 和读取到的 revision 作为 expectedVersion。",
     input: z.object({
-      id: z.string().optional().describe("更新已有待办时传入 id，新建时省略"),
-      title: z.string().min(1).describe("待办标题"),
-      status: z.enum(["todo", "in_progress", "done"]).optional(),
-      bucket: z.literal("today").optional(),
-      notes: z.string().optional(),
-      dueLabel: z.string().optional(),
+      mode: z.enum(["append", "replace"]).optional().describe("append 表示末尾追加，replace 表示整篇替换"),
+      content: z.string().optional().describe("replace 时为完整 Markdown；append 时也可传要追加的文本"),
+      appendText: z.string().min(1).optional().describe("要追加到待办文档末尾的 Markdown 文本"),
+      expectedVersion: memoRevisionSchema.optional().describe("replace 时传入 secretary_todo_read 返回的 revision 防覆盖冲突"),
+      baseRevision: memoRevisionSchema.optional().describe("expectedVersion 的兼容别名"),
     }),
-    async execute(input) {
-      const res = await upsertAgendaItem(agendaStore, memoStore, input);
-      return { text: JSON.stringify({ ok: true, item: res.item }, null, 2) };
-    },
-  });
-
-  const agendaDeleteTool = defineAgentTool({
-    name: "secretary_agenda_delete",
-    description: "删除一条用户的个人待办。",
-    input: z.object({
-      id: z.string().min(1),
-    }),
-    async execute({ id }) {
-      await agendaStore.deleteItem(id);
-      return { text: JSON.stringify({ ok: true, deletedId: id }) };
+    async execute({ mode, content, appendText, expectedVersion, baseRevision }) {
+      const effectiveMode = mode ?? (appendText !== undefined ? "append" : "replace");
+      if (effectiveMode === "append") {
+        const textToAppend = appendText ?? content;
+        if (!textToAppend || !textToAppend.trim()) {
+          return { isError: true, text: "追加待办时请提供非空的 appendText 或 content。" };
+        }
+        const doc = await memoStore.appendTodoDoc(textToAppend);
+        return { text: JSON.stringify({ ok: true, doc }, null, 2) };
+      }
+      if (content === undefined) {
+        return { isError: true, text: "替换待办文档时请提供完整 content。" };
+      }
+      const rev = expectedVersion ?? baseRevision;
+      if (!rev) {
+        return { isError: true, text: "替换待办文档前请先调用 secretary_todo_read，并传入其中的 revision 作为 expectedVersion。" };
+      }
+      const result = await memoStore.replaceTodoDoc({ content, baseRevision: rev });
+      if (result.status === "conflict") {
+        return {
+          isError: true,
+          text: "待办文档已被更新，请重新调用 secretary_todo_read 合并修改后再提交。",
+        };
+      }
+      return { text: JSON.stringify({ ok: true, doc: result.doc }, null, 2) };
     },
   });
 
   const memoListTool = defineAgentTool({
     name: "secretary_memo_list",
-    description: "列出共享 Markdown 长期记忆文档、摘要和清单完成进度。",
+    description: "列出共享「随记」Markdown 文档列表、摘要和清单进度（不含专属待办文档）。",
     input: z.object({}),
     async execute() {
       const docs = await memoStore.listDocs();
@@ -616,62 +806,48 @@ export function createSecretaryAgentTools(
 
   const memoReadTool = defineAgentTool({
     name: "secretary_memo_read",
-    description: "读取指定共享长期记忆文档的完整 Markdown 内容。",
+    description: "读取指定共享「随记」文档的完整 Markdown 内容。",
     input: z.object({
-      docId: z.string().trim().min(1).describe("从 secretary_memo_list 获取的文档 ID"),
+      docId: z.string().trim().min(1).describe("从 secretary_memo_list 获取的随记文档 ID"),
     }),
     async execute({ docId }) {
       const doc = await memoStore.getDoc(docId);
-      if (!doc) return { isError: true, text: `备忘文档不存在：${docId}` };
+      if (!doc) return { isError: true, text: `随记文档不存在：${docId}` };
       return { text: JSON.stringify({ doc }, null, 2) };
     },
   });
 
   const memoWriteTool = defineAgentTool({
     name: "secretary_memo_write",
-    description: "新建时提供 Markdown content；追加时提供 id 和 appendText；替换已有文档时提供 id、content 和刚读取到的 revision 作为 baseRevision。",
+    description: "新建随记时提供 Markdown content；追加时提供 id 和 appendText；替换已有随记时提供 id、content 和刚读取到的 revision 作为 baseRevision。",
     input: z.object({
-      id: z.string().trim().min(1).optional().describe("更新或追加时传入已有文档 ID；新建时省略"),
+      id: z.string().trim().min(1).optional().describe("更新或追加时传入已有随记 ID；新建时省略"),
       baseRevision: memoRevisionSchema.optional().describe("替换时传入 secretary_memo_read 返回的 revision；追加或新建时省略"),
       title: z.string().trim().min(1).optional(),
-      content: z.string().optional().describe("完整 Markdown，替换文档正文"),
+      content: z.string().optional().describe("完整 Markdown，替换随记正文"),
       appendText: z.string().min(1).optional().describe("要追加的 Markdown，不覆盖原有内容"),
     }),
     async execute({ id, title, content, appendText, baseRevision }) {
       if (appendText !== undefined) {
         if (!id || content !== undefined || baseRevision !== undefined || !appendText.trim()) {
-          return { isError: true, text: "追加时须提供已有文档 ID 和非空 appendText，且不要传 content 或 baseRevision。" };
+          return { isError: true, text: "追加时须提供已有随记 ID 和非空 appendText，且不要传 content 或 baseRevision。" };
         }
         const doc = await memoStore.appendDoc({ id, title, appendText });
-        if (!doc) return { isError: true, text: `备忘文档不存在：${id}` };
+        if (!doc) return { isError: true, text: `随记文档不存在：${id}` };
         return { text: JSON.stringify({ ok: true, doc }, null, 2) };
       }
       if (content === undefined) return { isError: true, text: "请提供 content 或 appendText。" };
       if (id) {
-        if (!baseRevision) return { isError: true, text: "请先读取备忘，并传入读取结果中的 revision 作为 baseRevision。" };
+        if (!baseRevision) return { isError: true, text: "请先读取随记，并传入读取结果中的 revision 作为 baseRevision。" };
         const result = await memoStore.replaceDoc({ id, title, content, baseRevision });
         if (result.status === "conflict") {
-          return { isError: true, text: result.doc ? "文档已更新，请重新读取并合并修改后再提交。" : "文档已不存在，未覆盖任何内容。" };
+          return { isError: true, text: result.doc ? "随记已更新，请重新读取并合并修改后再提交。" : "随记已不存在，未覆盖任何内容。" };
         }
         return { text: JSON.stringify({ ok: true, doc: result.doc }, null, 2) };
       }
-      if (baseRevision) return { isError: true, text: "新建备忘时不要传入 baseRevision。" };
+      if (baseRevision) return { isError: true, text: "新建随记时不要传入 baseRevision。" };
       const doc = await memoStore.saveDoc({ title, content });
       return { text: JSON.stringify({ ok: true, doc }, null, 2) };
-    },
-  });
-
-  const memoPromoteTool = defineAgentTool({
-    name: "secretary_memo_promote_to_today",
-    description: "将共享长期记忆文档中一条未勾选的任务移入今日待办；完成今日待办时自动勾选原文档中的任务。",
-    input: z.object({
-      docId: z.string().trim().min(1),
-      taskText: z.string().trim().min(1).describe("原文档中的清单任务文字，不含 - [ ] 前缀"),
-      dueLabel: z.string().trim().optional(),
-    }),
-    async execute(input) {
-      const { item } = await promoteMemoTask(agendaStore, memoStore, input);
-      return { text: JSON.stringify({ ok: true, item }, null, 2) };
     },
   });
 
@@ -903,12 +1079,13 @@ export function createSecretaryAgentTools(
 
   const dispatchTaskTool = defineAgentTool({
     name: "secretary_dispatch_task",
-    description: "在指定项目下创建新任务工作区和带进展图工具的前台顶层 Leader。传 initialPrompt 会立即开始执行，可选同时加入待办。",
+    description: "在指定项目下创建新任务工作区和带进展图工具的前台顶层 Leader。传 initialPrompt 启动首轮，按 mode 推进。",
     input: z.object({
       projectPath: z.string().min(1).describe("项目本地目录绝对路径"),
       title: z.string().min(1).describe("任务标题"),
       addToAgenda: z.boolean().optional().default(true),
-      initialPrompt: z.string().optional().describe("Leader 首轮任务指令，新建并执行任务时传入"),
+      mode: dispatchModeSchema.default("execute").describe("直接做 execute、先出方案 propose、先调研讨论 research"),
+      initialPrompt: z.string().optional().describe("首轮任务指令，补齐相关历史决策、用户约定和固定信息"),
       provider: z.string().trim().optional().describe("覆盖 Paseo 默认提供方，可使用 provider/model 格式"),
       model: z.string().trim().optional().describe("覆盖默认模型"),
       modeId: z.string().trim().optional(),
@@ -916,9 +1093,10 @@ export function createSecretaryAgentTools(
       branchName: z.string().trim().optional().describe("可选，使用指定分支名新建工作树"),
       baseBranch: z.string().trim().optional().describe("可选，新建工作树所基于的分支"),
     }),
-    async execute({ projectPath, title, addToAgenda, initialPrompt, branchName, baseBranch, ...overrides }, { paseo }) {
+    async execute({ projectPath, title, addToAgenda, mode, initialPrompt, branchName, baseBranch, ...overrides }, { paseo }) {
       const { provider, model, config } = await resolveDispatchLeaderConfig(paseo, overrides);
-      const prompt = initialPrompt?.trim();
+      const instruction = initialPrompt?.trim();
+      const prompt = instruction ? `【派活方式 · ${mode}】${dispatchRules[mode]}\n\n${instruction}` : undefined;
       const wsHandle = await paseo.workspaces.create({
         source: branchName || baseBranch
           ? {
@@ -940,14 +1118,6 @@ export function createSecretaryAgentTools(
         background: false,
         ...(prompt ? { prompt } : {}),
       });
-      if (addToAgenda) {
-        await agendaStore.upsertItem({
-          title,
-          kind: "agent",
-          status: "in_progress",
-          workspaceId: wsHandle.id,
-        });
-      }
       const result = {
         ok: true,
         workspaceId: wsHandle.id,
@@ -963,13 +1133,11 @@ export function createSecretaryAgentTools(
 
   return [
     ...createSecretaryMemoryTools(memoryStore),
-    agendaListTool,
-    agendaUpsertTool,
-    agendaDeleteTool,
+    todoReadTool,
+    todoWriteTool,
     memoListTool,
     memoReadTool,
     memoWriteTool,
-    memoPromoteTool,
     tasksOverviewTool,
     readTaskPlanTool,
     readLeaderMessagesTool,
@@ -998,12 +1166,19 @@ export function createSecretaryMemoryTools(memoryStore: MemoryStore) {
   });
   const memoryReadTool = defineAgentTool({
     name: "secretary_memory_read",
-    description: "读取最新的个人长期记忆 Markdown 和 revision，默认读取 MEMORY.md。",
-    input: z.object({ name: memoryName.optional() }),
-    async execute({ name }) {
+    description: "读取记忆，默认 MEMORY.md。tasks.md 和任务归档可按 workspaceId 读取，file.nextOffset 非空时传给 offset 继续，禁止以节选覆盖原文。",
+    input: z.object({
+      name: memoryName.optional(),
+      workspaceId: z.string().min(1).optional(),
+      offset: z.number().int().nonnegative().optional(),
+    }),
+    async execute({ name, workspaceId, offset }) {
       return memoryToolResult(async () => {
-        const file = await memoryStore.readFile(name);
+        const file = await memoryStore.readFile(name ?? (workspaceId ? TASK_MEMORY_NAME : undefined));
         if (!file) throw new Error(`记忆文件不存在：${name}`);
+        if (file.name === TASK_MEMORY_NAME || isTaskArchive(file.name)) {
+          return { file: { ...file, ...taskSectionPage(file.content, workspaceId, offset) } };
+        }
         return { file };
       });
     },

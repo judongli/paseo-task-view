@@ -1,6 +1,19 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { applyBlockShortcut, codeBlock, imageBlock, isTaskMemoryAnchor, parseInlineMarkdown, parseMemoMarkdown, plainBlock, serializeMemoMarkdown } from "../client/memo-markdown.ts";
+import {
+  applyBlockShortcut,
+  applySourceTabIndent,
+  codeBlock,
+  imageBlock,
+  indentListBlock,
+  isTaskMemoryAnchor,
+  MAX_LIST_INDENT,
+  parseInlineMarkdown,
+  parseMemoMarkdown,
+  plainBlock,
+  renumberOrderedLists,
+  serializeMemoMarkdown,
+} from "../client/memo-markdown.ts";
 
 function parse(content) {
   let key = 0;
@@ -145,4 +158,71 @@ test("recognizes ordered lists, dividers and nested tasks as live shortcuts", ()
   assert.equal(task.kind, "task");
   assert.equal(task.indent, 2);
   assert.equal(serializeMemoMarkdown([task]), "    - [ ] 子任务");
+});
+
+test("supports multi-level list indentation up to MAX_LIST_INDENT with lossless round-trip", () => {
+  const md = [
+    "1. 第一级",
+    "  1. 第二级",
+    "    - 第三级",
+    "      * 第四级",
+    "        - [ ] 第五级",
+    "          - [x] 第六级",
+    "            - 第七级（6层缩进）",
+  ].join("\n");
+  const blocks = parse(md);
+  assert.deepEqual(
+    blocks.map((b) => b.indent),
+    [0, 1, 2, 3, 4, 5, MAX_LIST_INDENT],
+  );
+  assert.equal(serializeMemoMarkdown(blocks), md);
+});
+
+test("indentListBlock handles Tab indent, Shift+Tab outdent, and nested ordered renumbering", () => {
+  const md = "1. 第一项\n2. 第二项\n3. 第三项\n4. 第四项";
+  const blocks = parse(md);
+
+  // Tab on item 3 ("3. 第三项") -> becomes "  1. 第三项" under item 2, item 4 becomes "3. 第四项"
+  const indented = indentListBlock(blocks, 2, 1);
+  assert.ok(indented);
+  assert.equal(
+    serializeMemoMarkdown(indented),
+    "1. 第一项\n2. 第二项\n  1. 第三项\n3. 第四项",
+  );
+
+  // Pressing Tab again on item 3 cannot exceed prev.indent + 1 (stays at indent 1 -> returns null)
+  assert.equal(indentListBlock(indented, 2, 1), null);
+
+  // Shift+Tab on item 3 -> restores back to "3. 第三项" and "4. 第四项"
+  const outdented = indentListBlock(indented, 2, -1);
+  assert.ok(outdented);
+  assert.equal(serializeMemoMarkdown(outdented), md);
+
+  // Task items indent & outdent cleanly while preserving checked state
+  const tasks = parse("- [ ] 父任务\n- [x] 子任务");
+  const nestedTask = indentListBlock(tasks, 1, 1);
+  assert.ok(nestedTask);
+  assert.equal(serializeMemoMarkdown(nestedTask), "- [ ] 父任务\n  - [x] 子任务");
+  const backTask = indentListBlock(nestedTask, 1, -1);
+  assert.ok(backTask);
+  assert.equal(serializeMemoMarkdown(backTask), "- [ ] 父任务\n- [x] 子任务");
+});
+
+test("applySourceTabIndent indents and outdents single or multiple selected lines in source mode", () => {
+  const src = "1. A\n2. B\n3. C";
+  // Indent single line ("2. B")
+  const r1 = applySourceTabIndent(src, { start: 6, end: 6 }, false);
+  assert.equal(r1.text, "1. A\n  2. B\n3. C");
+  assert.deepEqual(r1.selection, { start: 8, end: 8 });
+
+  // Outdent back
+  const r2 = applySourceTabIndent(r1.text, r1.selection, true);
+  assert.equal(r2.text, src);
+  assert.deepEqual(r2.selection, { start: 6, end: 6 });
+
+  // Multi-line selection across lines 2 and 3
+  const r3 = applySourceTabIndent(src, { start: 5, end: 14 }, false);
+  assert.equal(r3.text, "1. A\n  2. B\n  3. C");
+  assert.equal(renumberOrderedLists(parse(r3.text))[1].order, 1);
+  assert.equal(renumberOrderedLists(parse(r3.text))[2].order, 2);
 });

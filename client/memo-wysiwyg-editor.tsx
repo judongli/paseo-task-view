@@ -6,14 +6,18 @@ import * as PluginUi from "@getpaseo/plugin/client/ui";
 import { memoImageMimeTypeSchema, type MemoDoc } from "../shared/secretary-contracts";
 import {
   applyBlockShortcut,
+  applySourceTabIndent,
   codeBlock,
   imageBlock,
+  indentListBlock,
   isChecked,
+  isListBlock,
   isTaskMemoryAnchor,
   normalizeMemoTask,
   parseInlineMarkdown,
   parseMemoMarkdown,
   plainBlock,
+  renumberOrderedLists,
   serializeMemoMarkdown,
   setChecked,
   type InlineToken,
@@ -48,10 +52,10 @@ type MemoSpecificProps = {
   onSaveImage: (input: { docId: string; data: string; mimeType: typeof memoImageMimeTypeSchema._output; alt?: string }) => Promise<{ relativePath: string; markdown: string }>;
   onReadImage: (relativePath: string) => Promise<{ dataUrl: string; mimeType: string } | null>;
   onPreviewImage: (dataUrl: string, alt: string) => void;
-  onBack: () => void;
-  onDelete: () => Promise<void>;
-  onPromote: (taskText: string) => Promise<void>;
-  todayTaskTexts: ReadonlySet<string>;
+  onBack?: () => void;
+  onDelete?: () => Promise<void>;
+  onPromote?: (taskText: string) => Promise<void>;
+  todayTaskTexts?: ReadonlySet<string>;
 };
 
 type MemoryEditorProps = {
@@ -515,6 +519,23 @@ const MemoEditor = forwardRef<MemoEditorHandle, MemoEditorProps>(function MemoEd
       return;
     }
 
+    if (lines.length === 2 && lines[0] === "" && lines[1] === "" && isListBlock(original)) {
+      const currentIndent = "indent" in original ? (original.indent ?? 0) : 0;
+      if (currentIndent > 0) {
+        const outdented = indentListBlock(blocks, index, -1);
+        if (outdented) {
+          requestFocus(key, 0);
+          changeBlocks(outdented);
+          return;
+        }
+      }
+      const next = [...blocks];
+      next[index] = plainBlock(key, "", original.ending);
+      requestFocus(key, 0);
+      changeBlocks(renumberOrderedLists(next));
+      return;
+    }
+
     const ending = original.ending || preferredEnding(blocks);
     const replacement = lines.map((line, lineIndex) => {
       const lineEnding = lineIndex === lines.length - 1 ? original.ending : ending;
@@ -533,7 +554,7 @@ const MemoEditor = forwardRef<MemoEditorHandle, MemoEditorProps>(function MemoEd
     const newOffset = rawOffset === undefined ? blockText(tail).length
       : Math.max(0, Math.min(blockText(tail).length, rawOffset - rawStart - (lastLine.length - blockText(tail).length)));
     requestFocus(tail.key, newOffset);
-    changeBlocks([...blocks.slice(0, index), ...replacement, ...blocks.slice(index + 1)]);
+    changeBlocks(renumberOrderedLists([...blocks.slice(0, index), ...replacement, ...blocks.slice(index + 1)]));
   }
 
   function replaceBlock(key: number, block: MemoBlock) {
@@ -553,6 +574,21 @@ const MemoEditor = forwardRef<MemoEditorHandle, MemoEditorProps>(function MemoEd
       return selections.current.get(key) ?? null;
     }
     return selections.current.get(key) ?? { start: 0, end: 0 };
+  }
+
+  function indentBlock(key: number, delta: 1 | -1) {
+    const blocks = currentBlocks.current;
+    const index = blocks.findIndex((block) => block.key === key);
+    if (index < 0) return false;
+    const block = blocks[index];
+    if (!isListBlock(block)) return false;
+    const selection = blockSelection(key);
+    const next = indentListBlock(blocks, index, delta);
+    if (next) {
+      requestFocus(key, selection ?? blockText(block).length);
+      changeBlocks(next);
+    }
+    return true;
   }
 
   function backspace(key: number) {
@@ -692,21 +728,51 @@ const MemoEditor = forwardRef<MemoEditorHandle, MemoEditorProps>(function MemoEd
     });
   }
 
-  const webHandlers = useRef({ addImages, backspace, moveFocus });
+  const sourceInputRef = useRef<TextInput | null>(null);
+  const webHandlers = useRef({ addImages, backspace, indentBlock, moveFocus, changeContent });
   useLayoutEffect(() => {
-    webHandlers.current = { addImages, backspace, moveFocus };
+    webHandlers.current = { addImages, backspace, indentBlock, moveFocus, changeContent };
   });
 
   useEffect(() => {
-    if (!onWeb || source || disabled) return;
+    if (!onWeb || disabled) return;
     const view = editorView.current as unknown as WebView | null;
     if (!view?.addEventListener) return;
     const onKeyDown = (value: unknown) => {
       const event = value as WebKeyEvent;
-      if (event.defaultPrevented || event.isComposing || event.keyCode === 229 || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+      if (event.defaultPrevented || event.isComposing || event.keyCode === 229 || event.altKey || event.ctrlKey || event.metaKey) return;
+
+      if (source) {
+        if (event.key !== "Tab") return;
+        const srcInput = sourceInputRef.current as unknown as WebInput | null;
+        if (!srcInput || srcInput !== event.target) return;
+        const start = typeof srcInput.selectionStart === "number" ? srcInput.selectionStart : draft.current.length;
+        const end = typeof srcInput.selectionEnd === "number" ? srcInput.selectionEnd : start;
+        const result = applySourceTabIndent(draft.current, { start, end }, Boolean(event.shiftKey));
+        event.preventDefault();
+        event.stopPropagation();
+        if (result.text !== draft.current) {
+          webHandlers.current.changeContent(result.text);
+        }
+        requestAnimationFrame(() => {
+          srcInput.setSelectionRange?.(result.selection.start, result.selection.end);
+        });
+        return;
+      }
+
       const key = editingBlock.current;
       const input = key === null ? undefined : inputs.current.get(key);
       if (key === null || !input || input !== event.target) return;
+
+      if (event.key === "Tab") {
+        const handled = webHandlers.current.indentBlock(key, event.shiftKey ? -1 : 1);
+        if (!handled) return;
+        event.preventDefault();
+        event.stopPropagation();
+        return;
+      }
+
+      if (event.shiftKey) return;
       const handled = event.key === "Backspace" ? webHandlers.current.backspace(key)
         : event.key === "ArrowUp" || event.key === "ArrowDown"
           ? webHandlers.current.moveFocus(key, event.key === "ArrowUp" ? -1 : 1, (input as unknown as WebInput).clientHeight)
@@ -716,6 +782,7 @@ const MemoEditor = forwardRef<MemoEditorHandle, MemoEditorProps>(function MemoEd
       event.stopPropagation();
     };
     const onPaste = (value: unknown) => {
+      if (source) return;
       const event = value as WebEvent & { clipboardData?: ClipboardTransfer };
       const images = clipboardImages(event.clipboardData);
       if (!images.length) return;
@@ -724,7 +791,7 @@ const MemoEditor = forwardRef<MemoEditorHandle, MemoEditorProps>(function MemoEd
       webHandlers.current.addImages(images, activeBlock.current);
     };
     // RNW overwrites TextInput's onKeyDown with its own onKeyPress adapter.
-    // Intercept block-boundary navigation before the browser handles the key.
+    // Intercept block-boundary navigation and Tab indent before the browser handles the key.
     view.addEventListener("keydown", onKeyDown, true);
     if (!memoryMode) view.addEventListener("paste", onPaste, true);
     return () => {
@@ -747,7 +814,7 @@ const MemoEditor = forwardRef<MemoEditorHandle, MemoEditorProps>(function MemoEd
   }
 
   async function promote(block: MemoBlock) {
-    if (!memo || promoting.has(block.key)) return;
+    if (!memo?.onPromote || promoting.has(block.key)) return;
     setPromoting((previous) => new Set([...previous, block.key]));
     try {
       if (!(await flush().then(() => true, () => false)) || !mounted.current) return;
@@ -766,12 +833,12 @@ const MemoEditor = forwardRef<MemoEditorHandle, MemoEditorProps>(function MemoEd
   }
 
   async function deleteDoc() {
-    if (!memo) return;
+    if (!memo?.onDelete) return;
     setDeleting(true);
     try {
       if (await flushPending().then(() => true, () => false)) await memo.onDelete();
     } catch (error) {
-      if (mounted.current) onError(errorMessage(error, "备忘删除失败"));
+      if (mounted.current) onError(errorMessage(error, "随记删除失败"));
     } finally {
       if (mounted.current) setDeleting(false);
     }
@@ -797,7 +864,7 @@ const MemoEditor = forwardRef<MemoEditorHandle, MemoEditorProps>(function MemoEd
   return (
     <View ref={editorView} testID="memo-wysiwyg-editor" {...(onWeb && !source ? { dataSet: { memoRichEditor: "true" } } : {})} style={[styles.editor, { backgroundColor: colors.surface0 }]}>
       <View testID="memo-editor-toolbar" style={[styles.toolbar, { borderBottomColor: colors.border }]}>
-        {memo && <>
+        {memo?.onBack && <>
           <ToolbarButton icon="ArrowLeft" fallback="←" label="返回列表" colors={colors} onPress={memo.onBack} disabled={disabled} />
           <View style={[styles.toolbarDivider, { backgroundColor: colors.border }]} />
         </>}
@@ -875,7 +942,7 @@ const MemoEditor = forwardRef<MemoEditorHandle, MemoEditorProps>(function MemoEd
               setSource(!source);
             }}
           />
-          {memo && <ToolbarButton
+          {memo?.onDelete && <ToolbarButton
             icon="Trash2"
             fallback="×"
             label="删除"
@@ -885,15 +952,16 @@ const MemoEditor = forwardRef<MemoEditorHandle, MemoEditorProps>(function MemoEd
           />}
         </View>
       </View>
-      {confirmDelete && (
+      {confirmDelete && memo?.onDelete && (
         <View style={[styles.confirm, { backgroundColor: colors.surface1 }]}>
-          <Text style={[styles.status, styles.label, { color: colors.foreground }]}>确定删除这篇备忘？此操作不可撤销。</Text>
+          <Text style={[styles.status, styles.label, { color: colors.foreground }]}>确定删除这篇随记？此操作不可撤销。</Text>
           <EditorButton label="取消" color={colors.foregroundMuted} disabled={deleting} onPress={() => setConfirmDelete(false)} />
           <EditorButton label="确认删除" color={colors.statusDanger} disabled={deleting} onPress={() => void deleteDoc()} />
         </View>
       )}
       {source ? (
         <TextInput
+          ref={sourceInputRef}
           accessibilityLabel="Markdown 源码"
           testID="memo-markdown-source"
           {...monoWebProps}
@@ -945,7 +1013,7 @@ const MemoEditor = forwardRef<MemoEditorHandle, MemoEditorProps>(function MemoEd
                 activate(block.key);
                 replaceBlock(block.key, setChecked(block, !isChecked(block)));
               }}
-              onPromote={memo ? () => void promote(block) : undefined}
+              onPromote={memo?.onPromote ? () => void promote(block) : undefined}
             />
           ))}
           {memo && <View style={styles.addTask}>
@@ -1065,7 +1133,7 @@ function MemoLine({ block, colors, disabled, editing, inToday, promoting, inputR
         headingStyle && styles.headingLine,
         block.kind === "quote" && [styles.quote, { borderLeftColor: colors.border }],
         block.kind === "code" && [styles.codeLine, { backgroundColor: colors.surface1 }],
-        indent > 0 && { paddingLeft: indent * 18 },
+        indent > 0 && { paddingLeft: indent * 20 },
       ]}
     >
       {task && (
@@ -1086,7 +1154,11 @@ function MemoLine({ block, colors, disabled, editing, inToday, promoting, inputR
           {checked && <Text style={[styles.tick, { color: colors.surface0 }]}>✓</Text>}
         </Pressable>
       )}
-      {block.kind === "list" && <Text onPress={disabled ? undefined : onEdit} style={[styles.bullet, { color: colors.foregroundMuted }]}>•</Text>}
+      {block.kind === "list" && (
+        <Text onPress={disabled ? undefined : onEdit} style={[styles.bullet, { color: colors.foregroundMuted }]}>
+          {["•", "◦", "▪"][indent % 3]}
+        </Text>
+      )}
       {block.kind === "ordered" && <Text onPress={disabled ? undefined : onEdit} style={[styles.ordered, { color: colors.foregroundMuted }]}>{block.order}.</Text>}
       <View style={styles.lineBody}>
         {editing ? (

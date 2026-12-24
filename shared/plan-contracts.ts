@@ -14,6 +14,13 @@ export type PlanNodeStatus = z.infer<typeof planNodeStatusSchema>;
 export const planNodeRoleSchema = z.enum(["path", "goal"]);
 export type PlanNodeRole = z.infer<typeof planNodeRoleSchema>;
 
+/** Why an archived delivery was put away. Paused deliveries stay visible in the digest as 暂缓. */
+export const deliveryArchiveReasonSchema = z.enum(["superseded", "dropped", "paused"]);
+export type DeliveryArchiveReason = z.infer<typeof deliveryArchiveReasonSchema>;
+
+export const DELIVERY_ARCHIVE_REASON_DESCRIPTION =
+  "收起原因：superseded＝被新交付取代（开新图时直接用 supersedesDeliveryIds 更顺手）；dropped＝确定不做了；paused＝用户明确说先放着（待办里以「暂缓」显示）。不传表示不区分原因（旧行为）。恢复（archived: false）时自动清除。";
+
 export const acceptanceCriterionSchema = z.object({
   id: z.string().min(1),
   text: z.string().min(1),
@@ -87,6 +94,8 @@ export const planNodeSchema = z.object({
   rejectionImagePaths: z.array(z.string().min(1)).optional(),
   failureReason: z.string().nullable().default(null),
   notes: z.string().nullable().default(null),
+  // One sentence about what the user is being waited on for, set on path steps only.
+  waitingOnUser: z.string().nullable().default(null),
   createdAt: z.string(),
   updatedAt: z.string(),
 });
@@ -98,11 +107,18 @@ export const deliverySchema = z.object({
   title: z.string().default(""),
   summary: z.string().default(""),
   parentDeliveryId: deliveryIdSchema.nullable().optional(),
+  archivedAt: z.string().nullable().optional(),
+  archiveReason: deliveryArchiveReasonSchema.nullable().optional(),
+  supersededBy: deliveryIdSchema.nullable().optional(),
   nodes: z.array(planNodeSchema).default([]),
   createdAt: z.string(),
   updatedAt: z.string(),
 });
 export type Delivery = z.infer<typeof deliverySchema>;
+
+export function isDeliveryArchived(delivery: Pick<Delivery, "archivedAt">): boolean {
+  return Boolean(delivery.archivedAt);
+}
 
 const planBookSchema = z.object({
   taskRootWorkspaceId: z.string().min(1),
@@ -115,7 +131,10 @@ export type PlanBook = z.infer<typeof planBookSchema>;
 
 // The top-level graph is a read projection, never a second source of truth.
 export function projectPlan(book: PlanBook) {
-  const focused = book.deliveries.find((d) => d.id === book.focusDeliveryId) ?? book.deliveries.at(0);
+  const focused =
+    book.deliveries.find((d) => d.id === book.focusDeliveryId) ??
+    book.deliveries.find((d) => !d.archivedAt) ??
+    book.deliveries.at(0);
   return {
     ...book,
     focusDeliveryId: focused?.id ?? null,
@@ -158,19 +177,34 @@ export function requireDelivery(plan: PlanBook, deliveryId?: string): Delivery {
 }
 
 export function allDeliveriesDone(plan: PlanBook): boolean {
-  const populated = plan.deliveries.filter(({ nodes }) => nodes.length > 0);
-  return populated.length > 0 && populated.every(({ nodes }) =>
+  const populated = plan.deliveries.filter(({ nodes, archivedAt }) => !archivedAt && nodes.length > 0);
+  // A paused delivery is parked, not finished: it keeps the task open until resumed or closed.
+  const pausedUnfinished = plan.deliveries.some(
+    ({ archivedAt, archiveReason, nodes }) =>
+      Boolean(archivedAt) && archiveReason === "paused" &&
+      !nodes.some((node) => node.role === "goal" && node.status === "done"),
+  );
+  return populated.length > 0 && !pausedUnfinished && populated.every(({ nodes }) =>
     nodes.some((node) => node.role === "goal" && node.status === "done")
   );
 }
 
 export function deliveryDirectory(plan: PlanBook) {
-  return plan.deliveries.map(({ id, title, nodes, parentDeliveryId }) => ({
-    id, title,
-    goalStatus: nodes.find((n) => n.role === "goal")?.status ?? null,
-    parentDeliveryId: parentDeliveryId ?? null,
-    pendingReviewCount: nodes.filter((n) => n.role === "goal" && n.status === "pending_review").length,
-  }));
+  return plan.deliveries.map(
+    ({ id, title, nodes, parentDeliveryId, archivedAt, archiveReason, supersededBy, updatedAt }) => ({
+      id,
+      title,
+      goalStatus: nodes.find((n) => n.role === "goal")?.status ?? null,
+      parentDeliveryId: parentDeliveryId ?? null,
+      archivedAt: archivedAt ?? null,
+      archiveReason: archiveReason ?? null,
+      supersededBy: supersededBy ?? null,
+      updatedAt,
+      pendingReviewCount: archivedAt
+        ? 0
+        : nodes.filter((n) => n.role === "goal" && n.status === "pending_review").length,
+    }),
+  );
 }
 
 export const SCREENSHOT_CAPTION_DESCRIPTION =
@@ -199,7 +233,7 @@ export const reportScreenshotInputSchema = z.object({
 });
 export type ReportScreenshotInput = z.infer<typeof reportScreenshotInputSchema>;
 
-const criterionInputSchema = z.object({
+export const criterionInputSchema = z.object({
   id: z.string().trim().min(1).optional(),
   text: z.string().trim().min(1).describe("验收点标题写成大白话短句（20 字以内），让用户一看就懂，比如「点重命名后能直接改名」。技术细节、数字、文件名放进 description 或 evidence。"),
   kind: z.enum(["auto", "manual"]).optional(),
@@ -207,51 +241,13 @@ const criterionInputSchema = z.object({
   howToVerify: z.array(z.string().trim().min(1)).optional().describe("人工项写 2–4 步用户可照做的验证操作（auto 项一般留空）"),
 });
 
-const previewInputSchema = z.object({
+export const previewInputSchema = z.object({
   summary: z.string().trim().default(""),
   screenshots: z.array(reportScreenshotInputSchema).default([]),
 }).refine(
   (preview) => preview.summary.trim() || preview.screenshots.length,
   "请提供预览说明、样例输出或截图。",
 ).describe("目标方案预览，summary 放效果说明或样例，screenshots 放预览图路径、说明、关联 criterionIds 及可选 focus 关键区域");
-
-export const upsertNodeInputSchema = z.object({
-  id: z.string().trim().min(1),
-  title: z.string().trim().min(1),
-  role: planNodeRoleSchema.optional(),
-  goal: z.string().trim().optional(),
-  method: z.string().trim().optional().describe(NODE_METHOD_DESCRIPTION),
-  preview: previewInputSchema.nullable().optional(),
-  dependsOn: z.array(z.string().trim().min(1)).optional(),
-  acceptanceCriteria: z.array(criterionInputSchema).optional(),
-  workspaceId: z.string().trim().nullable().optional(),
-  branch: z.string().trim().nullable().optional(),
-  workerAgentId: z.string().trim().nullable().optional(),
-  notes: z.string().trim().nullable().optional(),
-}).superRefine((node, ctx) => {
-  if (node.role !== "goal") return;
-  if (!node.goal) {
-    ctx.addIssue({ code: "custom", path: ["goal"], message: "目标节点必须填写非空的目标说明（goal）。" });
-  }
-  if (!node.acceptanceCriteria?.length) {
-    ctx.addIssue({ code: "custom", path: ["acceptanceCriteria"], message: "目标节点至少需要一条验收标准（acceptanceCriteria）。" });
-  }
-});
-export type UpsertNodeInput = z.infer<typeof upsertNodeInputSchema>;
-
-export const createDeliveryInputSchema = z.object({
-  title: z.string().trim().min(1),
-  summary: z.string().trim().optional(),
-  parentDeliveryId: deliveryIdSchema.nullable().optional(),
-  goal: z.string().trim().min(1, "请填写非空的目标说明（goal）。"),
-  method: z.string().trim().optional().describe(NODE_METHOD_DESCRIPTION),
-  preview: previewInputSchema.optional(),
-  acceptanceCriteria: z.array(criterionInputSchema).min(1, "请至少提供一条验收标准（acceptanceCriteria）。"),
-  paths: z.array(upsertNodeInputSchema.refine((node) => node.role !== "goal" && node.id !== "goal", {
-    message: "paths 仅包含路径节点，goal 是保留的目标 ID。",
-  })).optional(),
-});
-export type CreateDeliveryInput = z.infer<typeof createDeliveryInputSchema>;
 
 // Missing evidence and report fields are assessed together in the store.
 export const submitReviewInputSchema = z.object({
@@ -304,76 +300,6 @@ export const watchPlanSubscription = defineSubscription({
   }),
 });
 
-export const focusDeliveryRpc = defineRpc({
-  name: "plan.focus_delivery",
-  input: z.object({
-    workspaceId: z.string().min(1),
-    deliveryId: deliveryIdSchema,
-  }),
-  output: z.object({ plan: taskPlanSchema }),
-});
-
-export const upsertPlanNodesRpc = defineRpc({
-  name: "plan.upsert_nodes",
-  input: z.object({
-    deliveryId: deliveryIdSchema.optional(),
-    workspaceId: z.string().min(1),
-    title: z.string().trim().optional(),
-    summary: z.string().trim().optional(),
-    nodes: z.array(upsertNodeInputSchema),
-  }),
-  output: z.object({
-    plan: taskPlanSchema,
-  }),
-});
-
-export const toggleCriterionRpc = defineRpc({
-  name: "plan.toggle_criterion",
-  input: z.object({
-    deliveryId: deliveryIdSchema.optional(),
-    workspaceId: z.string().min(1),
-    nodeId: z.string().min(1),
-    criterionId: z.string().min(1),
-    reviewId: z.string().trim().min(1).optional(),
-    passed: z.boolean(),
-    evidence: z.string().trim().nullable().optional(),
-  }),
-  output: z.object({
-    plan: taskPlanSchema,
-  }),
-});
-
-export const updateNodeStatusRpc = defineRpc({
-  name: "plan.update_node_status",
-  input: z.object({
-    deliveryId: deliveryIdSchema.optional(),
-    workspaceId: z.string().min(1),
-    nodeId: z.string().min(1),
-    status: planNodeStatusSchema,
-    reason: z.string().trim().nullable().optional(),
-  }),
-  output: z.object({
-    plan: taskPlanSchema,
-  }),
-});
-
-export const reviewGoalRpc = defineRpc({
-  name: "plan.review_goal",
-  input: z.object({
-    deliveryId: deliveryIdSchema.optional(),
-    workspaceId: z.string().min(1),
-    nodeId: z.string().min(1),
-    reviewId: z.string().trim().min(1),
-    approved: z.boolean(),
-    comment: z.string().trim().nullable().optional(),
-    images: reviewImagesSchema.optional(),
-  }).refine((input) => !input.approved || !input.images?.length, "仅打回修改时可以附图"),
-  output: z.object({
-    plan: taskPlanSchema,
-    deliveryWarning: z.string().optional(),
-  }),
-});
-
 export const readReportImageRpc = defineRpc({
   name: "plan.read_image",
   input: z.object({
@@ -404,18 +330,6 @@ export const watchAllPlanSummariesSubscription = defineSubscription({
   input: z.object({}),
   event: z.object({
     summaries: z.array(taskPlanSummarySchema),
-  }),
-});
-
-export const deletePlanNodeRpc = defineRpc({
-  name: "plan.delete_node",
-  input: z.object({
-    deliveryId: deliveryIdSchema.optional(),
-    workspaceId: z.string().min(1),
-    nodeId: z.string().min(1),
-  }),
-  output: z.object({
-    plan: taskPlanSchema,
   }),
 });
 
