@@ -10,7 +10,7 @@ export function TaskRouteView({ workspaceId, ...props }: Props) {
   const { book, loading, error, accept } = useRouteBook(workspaceId);
   if (!book) {
     return (
-      <View style={styles.empty}>
+      <View style={[styles.empty, props.embedded ? styles.emptyEmbedded : null]}>
         {loading ? <ActivityIndicator color={props.theme.colors.accent} /> : (
           <Text style={[styles.text, { color: props.theme.colors.statusDanger }]}>{error}</Text>
         )}
@@ -22,5 +22,6 @@ export function TaskRouteView({ workspaceId, ...props }: Props) {
 
 const styles = StyleSheet.create({
   empty: { flex: 1, alignItems: "center", justifyContent: "center", padding: 14 },
+  emptyEmbedded: { flex: 0, minHeight: 96 },
   text: { fontSize: 11, lineHeight: 16 },
 });

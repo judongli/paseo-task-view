@@ -31,6 +31,8 @@ export interface RoutePanelProps {
   onBookChange?: (book: RouteBook) => void;
   onSendToLeader?: (text: string) => void;
   headerActions?: React.ReactNode;
+  /** Height follows content and the panel does not scroll itself (hosted inside another scroller). */
+  embedded?: boolean;
 }
 
 function statusColor(status: LedgerStatus, theme: PluginTheme): string {
@@ -160,7 +162,16 @@ export function RoutePanel(props: RoutePanelProps) {
   return <RoutePanelContent key={props.book.taskRootWorkspaceId} {...props} />;
 }
 
-function RoutePanelContent({ book, theme, liveActivityLabel, onReviewed, onBookChange, onSendToLeader, headerActions }: RoutePanelProps) {
+function PanelBody({ embedded, children }: { embedded?: boolean; children: React.ReactNode }) {
+  if (embedded) return <View style={styles.scroll}>{children}</View>;
+  return (
+    <ScrollView style={styles.flex} contentContainerStyle={styles.scroll} keyboardShouldPersistTaps="handled">
+      {children}
+    </ScrollView>
+  );
+}
+
+function RoutePanelContent({ book, theme, liveActivityLabel, onReviewed, onBookChange, onSendToLeader, headerActions, embedded }: RoutePanelProps) {
   const { colors } = theme;
   const actions = useBookActions(book.taskRootWorkspaceId, onBookChange);
   const [pickedId, setPickedId] = useState<string | null>(null);
@@ -287,7 +298,7 @@ function RoutePanelContent({ book, theme, liveActivityLabel, onReviewed, onBookC
   ].filter(Boolean);
 
   return (
-    <View testID="task-progress-map" style={[styles.flex, { backgroundColor: colors.surface0 }]}>
+    <View testID="task-progress-map" style={[embedded ? styles.embedded : styles.flex, { backgroundColor: colors.surface0 }]}>
       <View style={[styles.header, { borderBottomColor: colors.border }]}>
         <View style={styles.flex}>
           <Text style={[styles.headerTitle, { color: colors.foreground }]}>进展图</Text>
@@ -319,7 +330,7 @@ function RoutePanelContent({ book, theme, liveActivityLabel, onReviewed, onBookC
           ) : null}
         </View>
       ) : (
-        <ScrollView style={styles.flex} contentContainerStyle={styles.scroll} keyboardShouldPersistTaps="handled">
+        <PanelBody embedded={embedded}>
           <View testID="route-ledger" style={styles.ledger}>
             {renderRows(ledger.live)}
             {!ledger.live.length ? (
@@ -353,7 +364,7 @@ function RoutePanelContent({ book, theme, liveActivityLabel, onReviewed, onBookC
               renderReport={() => detailFor(selected, goalNode(selected), selected.reviewStatus === "accepted", true, decisionSections(selected))}
             />
           ) : null}
-        </ScrollView>
+        </PanelBody>
       )}
 
       {menu ? (
@@ -491,6 +502,7 @@ function RouteOfThing({
 
 const styles = StyleSheet.create({
   flex: { flex: 1, minWidth: 0 },
+  embedded: { minWidth: 0 },
   header: {
     flexDirection: "row", alignItems: "center", gap: 8, paddingHorizontal: 12, paddingVertical: 9, borderBottomWidth: 1,
   },

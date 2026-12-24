@@ -108,6 +108,7 @@ import {
   type FeedKeyboardEvent,
 } from "./secretary-scroll-spy";
 import { TaskRouteView } from "./task-route-view";
+import { FaceDots, LeaderCardFlip, type LeaderFeedHandle } from "./leader-card-flip";
 import { MemoLibraryView, type MemoLibraryHandle } from "./memo-library-view";
 import { TodoDocView, type TodoDocHandle } from "./todo-doc-view";
 import { MemoryDrawer } from "./memory-drawer";
@@ -1303,8 +1304,22 @@ function useLeaderFeedNavigation({
     highlightAnimation.current?.stop();
   }, [cancelSpy]);
 
+  // While a card flips faces its height changes on purpose; that must not look like new
+  // content to follow, nor like the user scrolling.
+  const suspendFollow = useCallback((ms: number) => {
+    followingEnd.current = false;
+    scrollingToEnd.current = false;
+    endJump.current = null;
+    cancelSpy();
+    suppressedUntil.current = Math.max(suppressedUntil.current, Date.now() + ms);
+  }, [cancelSpy]);
+  const feedHandle = useMemo<LeaderFeedHandle>(() => ({
+    suspend: suspendFollow,
+    getScroller: () => getWebFeed(),
+  }), [getWebFeed, suspendFollow]);
+
   return {
-    cardId, visibleCardId, highlightId, highlightOpacity, onScroll, scrollToEnd, selectFromMap, syncCurrent,
+    cardId, visibleCardId, highlightId, highlightOpacity, onScroll, scrollToEnd, selectFromMap, syncCurrent, feedHandle,
     setViewportHeight: (height: number) => {
       nativeViewport.current.height = height;
       layoutChanged();
@@ -2049,7 +2064,7 @@ export function SecretaryScreen({ theme, navigation, variant = "screen", dockVis
     cardId: focusedFeedCardId, visibleCardId, highlightId: highlightedLeaderId, highlightOpacity,
     onScroll: handleFeedScroll, onScrollBeginDrag: handleFeedScrollBeginDrag, scrollToEnd: scrollFeedToEnd,
     selectFromMap: selectMapLeader, setCardLayout, setColumnLayout, syncCurrent: syncCurrentLeader,
-    setViewportHeight, setContentSize,
+    setViewportHeight, setContentSize, feedHandle,
   } = useLeaderFeedNavigation({
     scrollRef: feedScrollRef,
     orderedIds: leaderCardIds,
@@ -3570,6 +3585,7 @@ export function SecretaryScreen({ theme, navigation, variant = "screen", dockVis
                     );
                   }
 
+                  const flippable = Boolean(item.plan || rosterPlanIds.has(item.workspaceId));
                   return (
                     <View
                       key={entry.key}
@@ -3585,109 +3601,128 @@ export function SecretaryScreen({ theme, navigation, variant = "screen", dockVis
                         },
                       ]}
                     >
-                      <View
-                        testID="secretary-leader-header"
-                        style={[
-                          styles.leaderHeader,
-                          { backgroundColor: leaderSlate.header, borderBottomColor: leaderSlate.border },
-                        ]}
-                      >
-                        <View style={styles.leaderIdentity}>
+                      <LeaderCardFlip
+                        flippable={flippable}
+                        feed={feedHandle}
+                        renderMap={() => (
+                          <TaskRouteView
+                            embedded
+                            workspaceId={item.workspaceId}
+                            theme={theme}
+                            onReviewed={() => void refreshFeed(true)}
+                          />
+                        )}
+                        renderHeader={(face, toggleFace) => (
                           <View
+                            testID="secretary-leader-header"
                             style={[
-                              styles.leaderAvatar,
-                              { backgroundColor: leaderSlate.mark, borderColor: leaderSlate.border },
+                              styles.leaderHeader,
+                              { backgroundColor: leaderSlate.header, borderBottomColor: leaderSlate.border },
                             ]}
                           >
-                            <Text style={[styles.leaderAvatarChar, { color: leaderSlate.text }]}>
-                              {item.workspaceTitle.slice(0, 1).toUpperCase()}
-                            </Text>
-                          </View>
-
-                          <Text
-                            numberOfLines={1}
-                            style={[styles.senderName, styles.leaderName, { color: theme.colors.foreground }]}
-                          >
-                            {item.workspaceTitle}
-                          </Text>
-
-                          <View
-                            style={[
-                              styles.kindPill,
-                              { borderColor: item.kind === "attention" ? leaderSlate.border : theme.colors.border },
-                            ]}
-                          >
-                            <View
-                              pointerEvents="none"
-                              style={[styles.kindPillTint, { backgroundColor: meta.tint }]}
-                            />
-                            <Text
-                              style={[
-                                styles.kindPillText,
-                                { color: item.kind === "attention" ? leaderSlate.text : theme.colors.foreground },
-                              ]}
-                            >
-                              {meta.label}
-                            </Text>
-                          </View>
-
-                          {timeStr ? (
-                            <Text style={[styles.senderMeta, { color: theme.colors.foregroundMuted }]}>
-                              {timeStr}
-                            </Text>
-                          ) : null}
-                        </View>
-                      </View>
-                      {item.lastUserMessage || leaderReply ? (
-                        <View style={styles.leaderMessageBody}>
-                          {item.lastUserMessage ? (
-                            <View
-                              style={[
-                                styles.quoteAnchor,
-                                {
-                                  backgroundColor: theme.colors.surface2,
-                                  borderLeftColor: theme.colors.statusSuccess,
-                                },
-                              ]}
-                            >
-                              <Text
-                                numberOfLines={4}
-                                style={[styles.quoteAnchorText, { color: theme.colors.foreground }]}
+                            <View style={styles.leaderIdentity}>
+                              <View
+                                style={[
+                                  styles.leaderAvatar,
+                                  { backgroundColor: leaderSlate.mark, borderColor: leaderSlate.border },
+                                ]}
                               >
-                                <Text style={styles.quoteAnchorLabel}>你：</Text>{item.lastUserMessage}
+                                <Text style={[styles.leaderAvatarChar, { color: leaderSlate.text }]}>
+                                  {item.workspaceTitle.slice(0, 1).toUpperCase()}
+                                </Text>
+                              </View>
+
+                              <Text
+                                numberOfLines={1}
+                                style={[styles.senderName, styles.leaderName, { color: theme.colors.foreground }]}
+                              >
+                                {item.workspaceTitle}
                               </Text>
+
+                              <View
+                                style={[
+                                  styles.kindPill,
+                                  { borderColor: item.kind === "attention" ? leaderSlate.border : theme.colors.border },
+                                ]}
+                              >
+                                <View
+                                  pointerEvents="none"
+                                  style={[styles.kindPillTint, { backgroundColor: meta.tint }]}
+                                />
+                                <Text
+                                  style={[
+                                    styles.kindPillText,
+                                    { color: item.kind === "attention" ? leaderSlate.text : theme.colors.foreground },
+                                  ]}
+                                >
+                                  {meta.label}
+                                </Text>
+                              </View>
+
+                              {timeStr ? (
+                                <Text style={[styles.senderMeta, { color: theme.colors.foregroundMuted }]}>
+                                  {timeStr}
+                                </Text>
+                              ) : null}
+
+                              {flippable ? (
+                                <FaceDots face={face} active={leaderSlate.text} idle={theme.colors.border} onToggle={toggleFace} />
+                              ) : null}
+                            </View>
+                          </View>
+                        )}
+                      >
+                          {item.lastUserMessage || leaderReply ? (
+                            <View style={styles.leaderMessageBody}>
+                              {item.lastUserMessage ? (
+                                <View
+                                  style={[
+                                    styles.quoteAnchor,
+                                    {
+                                      backgroundColor: theme.colors.surface2,
+                                      borderLeftColor: theme.colors.statusSuccess,
+                                    },
+                                  ]}
+                                >
+                                  <Text
+                                    numberOfLines={4}
+                                    style={[styles.quoteAnchorText, { color: theme.colors.foreground }]}
+                                  >
+                                    <Text style={styles.quoteAnchorLabel}>你：</Text>{item.lastUserMessage}
+                                  </Text>
+                                </View>
+                              ) : null}
+
+                              {leaderReply ? (
+                                <ChatRichText
+                                  text={leaderReply}
+                                  agentId={item.agentId}
+                                  theme={theme}
+                                  onSend={item.agentId && !sending ? (text) => handleInlineSend(text, item) : undefined}
+                                />
+                              ) : null}
                             </View>
                           ) : null}
 
-                          {leaderReply ? (
-                            <ChatRichText
-                              text={leaderReply}
-                              agentId={item.agentId}
+                          {item.questionCards?.map(card => (
+                            <SecretaryQuestionCard
+                              key={JSON.stringify([card.agentId, card.requestId, card.version])}
+                              card={card}
                               theme={theme}
-                              onSend={item.agentId && !sending ? (text) => handleInlineSend(text, item) : undefined}
+                              onRespond={async (answers) => {
+                                try {
+                                  await respondQuestion({
+                                    workspaceId: item.workspaceId, agentId: card.agentId,
+                                    requestId: card.requestId, version: card.version, answers,
+                                  });
+                                } finally {
+                                  await refreshFeed(true);
+                                }
+                              }}
                             />
-                          ) : null}
-                        </View>
-                      ) : null}
+                          ))}
 
-                      {item.questionCards?.map(card => (
-                        <SecretaryQuestionCard
-                          key={JSON.stringify([card.agentId, card.requestId, card.version])}
-                          card={card}
-                          theme={theme}
-                          onRespond={async (answers) => {
-                            try {
-                              await respondQuestion({
-                                workspaceId: item.workspaceId, agentId: card.agentId,
-                                requestId: card.requestId, version: card.version, answers,
-                              });
-                            } finally {
-                              await refreshFeed(true);
-                            }
-                          }}
-                        />
-                      ))}
-
+                      </LeaderCardFlip>
                       <View
                         testID="secretary-leader-footer"
                         style={[styles.leaderFooter, { borderTopColor: leaderSlate.border }]}
