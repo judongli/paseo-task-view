@@ -76,7 +76,7 @@ export function isSecretaryRootWorkspace(workspace: PaseoWorkspace): boolean {
 
 export function isActiveSecretaryWorkspace(workspace: PaseoWorkspace): boolean {
   const inactive = (value: unknown) => value === "paused" || value === "completed";
-  // "priority" is an active bucket: it only changes ordering, never visibility.
+  // "autonomous" is an active bucket: it only changes grouping, never visibility. Legacy "priority" reads as active.
   return isSecretaryRootWorkspace(workspace) &&
     isActiveTaskBucket(readTaskBucketFromMetadata(workspace.metadata)) && !inactive(workspace.status);
 }

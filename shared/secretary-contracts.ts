@@ -211,25 +211,26 @@ export const taskStatePriority: Record<LeaderRosterLiveState, number> = {
 };
 
 export const TASK_BUCKET_META_KEY = "paseo.taskBucket";
-export const taskBucketSchema = z.enum(["priority", "active", "paused", "completed"]);
+export const taskBucketSchema = z.enum(["autonomous", "active", "paused", "completed"]);
 export type TaskBucket = z.infer<typeof taskBucketSchema>;
 
 /** Missing or unknown values are "active": historical data stores it as null. */
 export function readTaskBucketFromMetadata(metadata: Record<string, unknown> | null | undefined): TaskBucket {
+  // The legacy stored value "priority" is no longer a bucket, so it falls back to "active".
   const parsed = taskBucketSchema.safeParse(metadata?.[TASK_BUCKET_META_KEY]);
   return parsed.success ? parsed.data : "active";
 }
 
 export function isActiveTaskBucket(bucket: TaskBucket): boolean {
-  return bucket === "priority" || bucket === "active";
+  return bucket === "autonomous" || bucket === "active";
 }
 
 /** Shared by the server and every client list, so all views agree on order. */
 export function compareLeaderRosterEntries(
-  a: Pick<LeaderRosterEntry, "priority" | "liveState" | "updatedAt">,
-  b: Pick<LeaderRosterEntry, "priority" | "liveState" | "updatedAt">,
+  a: Pick<LeaderRosterEntry, "autonomous" | "liveState" | "updatedAt">,
+  b: Pick<LeaderRosterEntry, "autonomous" | "liveState" | "updatedAt">,
 ): number {
-  return Number(b.priority) - Number(a.priority) ||
+  return Number(a.autonomous) - Number(b.autonomous) ||
     taskStatePriority[a.liveState] - taskStatePriority[b.liveState] ||
     (b.updatedAt ?? "").localeCompare(a.updatedAt ?? "");
 }
@@ -320,7 +321,7 @@ export const leaderRosterEntrySchema = z.object({
   done: z.number().int().nonnegative().default(0),
   total: z.number().int().nonnegative().default(0),
   updatedAt: z.string().nullable().default(null),
-  priority: z.boolean().default(false),
+  autonomous: z.boolean().default(false),
 });
 export type LeaderRosterEntry = z.infer<typeof leaderRosterEntrySchema>;
 

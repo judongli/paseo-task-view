@@ -18,7 +18,7 @@ test("menu follows the cursor and keeps a six-pixel viewport inset", () => {
 });
 
 test("bucket changes use the sidebar key and clear it for active tasks", () => {
-  assert.deepEqual(bucketMetadata("priority"), { "paseo.taskBucket": "priority" });
+  assert.deepEqual(bucketMetadata("autonomous"), { "paseo.taskBucket": "autonomous" });
   assert.deepEqual(bucketMetadata("active"), { "paseo.taskBucket": null });
   assert.deepEqual(bucketMetadata("paused"), { "paseo.taskBucket": "paused" });
   assert.deepEqual(bucketMetadata("completed"), { "paseo.taskBucket": "completed" });

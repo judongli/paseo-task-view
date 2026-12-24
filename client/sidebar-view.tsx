@@ -95,7 +95,7 @@ function styleTaskLiveState(liveState: LeaderRosterLiveState, theme: PluginTheme
   };
 }
 
-const PRIORITY_GROUP_PREFIX = "priority:";
+const AUTONOMOUS_GROUP_PREFIX = "autonomous:";
 
 const orderedTaskStates = [...leaderRosterLiveStateSchema.options].sort(
   (a, b) => taskStatePriority[a] - taskStatePriority[b],
@@ -399,22 +399,22 @@ export function TaskSidebarView({
         isRunning: ws.indicator === "running",
         summary: summaryByRoot.get(ws.id),
       });
-      // Priority tasks keep their live state but live in their own section.
-      return bucket === "priority" ? `${PRIORITY_GROUP_PREFIX}${state}` : state;
+      // Autonomous tasks keep their live state but live in their own section.
+      return bucket === "autonomous" ? `${AUTONOMOUS_GROUP_PREFIX}${state}` : state;
     },
     orderBy: (a: PluginWorkspaceSnapshot, b: PluginWorkspaceSnapshot) =>
       (b.lastPromptAt ?? b.createdAt ?? "").localeCompare(a.lastPromptAt ?? a.createdAt ?? ""),
   }), [taskStates, summaryByRoot]);
   const groups = useWorkspaces(rootQuery);
-  const { priorityRefs, pendingRefs, activeRefs, pausedRefs, completedRefs, stateByKey, workspaceRefById } = useMemo(() => {
+  const { autonomousRefs, pendingRefs, activeRefs, pausedRefs, completedRefs, stateByKey, workspaceRefById } = useMemo(() => {
     const byGroup = new Map(groups.map(({ key, items }) => [key, items]));
-    const priorityRefs: WorkspaceRef[] = [];
+    const autonomousRefs: WorkspaceRef[] = [];
     const pendingRefs: WorkspaceRef[] = [];
     const activeRefs: WorkspaceRef[] = [];
     const stateByKey = new Map<string, LeaderRosterLiveState>();
     for (const state of orderedTaskStates) {
-      for (const ref of byGroup.get(`${PRIORITY_GROUP_PREFIX}${state}`) ?? []) {
-        priorityRefs.push(ref);
+      for (const ref of byGroup.get(`${AUTONOMOUS_GROUP_PREFIX}${state}`) ?? []) {
+        autonomousRefs.push(ref);
         stateByKey.set(ref.key, state);
       }
       const section = isPendingTaskState(state) ? pendingRefs : activeRefs;
@@ -429,15 +429,15 @@ export function TaskSidebarView({
     for (const { items } of groups) {
       for (const ref of items) workspaceRefById.set(ref.id, ref);
     }
-    return { priorityRefs, pendingRefs, activeRefs, pausedRefs, completedRefs, stateByKey, workspaceRefById };
+    return { autonomousRefs, pendingRefs, activeRefs, pausedRefs, completedRefs, stateByKey, workspaceRefById };
   }, [groups]);
-  // Cmd+Shift+] order: pending priority tasks first, then ordinary pending tasks.
+  // Cmd+Shift+] order follows the sidebar: ordinary pending tasks, then pending autonomous tasks.
   const navigationRefs = useMemo(
     () => [
-      ...priorityRefs.filter((ref) => isPendingTaskState(stateByKey.get(ref.key) ?? "idle")),
       ...pendingRefs,
+      ...autonomousRefs.filter((ref) => isPendingTaskState(stateByKey.get(ref.key) ?? "idle")),
     ],
-    [pendingRefs, priorityRefs, stateByKey],
+    [pendingRefs, autonomousRefs, stateByKey],
   );
 
   const handleOpenWorkspace = useCallback(
@@ -543,7 +543,7 @@ export function TaskSidebarView({
     />
   );
 
-  const totalCount = priorityRefs.length + pendingRefs.length + activeRefs.length + pausedRefs.length + completedRefs.length;
+  const totalCount = autonomousRefs.length + pendingRefs.length + activeRefs.length + pausedRefs.length + completedRefs.length;
 
   return (
     <View style={[styles.container, { backgroundColor: theme.colors.surface0 }]}>
@@ -575,25 +575,6 @@ export function TaskSidebarView({
           </Text>
         ) : (
           <>
-            {/* Group 0: 优先处理 (user-pinned; keeps live state, neutral styling) */}
-            {priorityRefs.length > 0 ? (
-              <View style={styles.section}>
-                <View style={styles.sectionHeader}>
-                  <Text
-                    testID="task-sidebar-priority-title"
-                    style={[styles.sectionTitle, { color: theme.colors.foreground, fontWeight: "700" }]}
-                  >
-                    优先处理 · {priorityRefs.length}
-                  </Text>
-                </View>
-                {priorityRefs.map(renderRow)}
-              </View>
-            ) : null}
-
-            {priorityRefs.length > 0 && pendingRefs.length + activeRefs.length > 0 ? (
-              <View style={[styles.groupDivider, { backgroundColor: theme.colors.border }]} />
-            ) : null}
-
             {/* Group 1: 待处理 (only appears when tasks need your attention) */}
             {pendingRefs.length > 0 ? (
               <View style={styles.section}>
@@ -606,7 +587,7 @@ export function TaskSidebarView({
               </View>
             ) : null}
 
-            {/* Group 2: 进行中 */}
+            {/* Group 2: 处理 */}
             {activeRefs.length > 0 ? (
               <View style={styles.section}>
                 <View style={styles.sectionHeader}>
@@ -615,6 +596,25 @@ export function TaskSidebarView({
                   </Text>
                 </View>
                 {activeRefs.map(renderRow)}
+              </View>
+            ) : null}
+
+            {autonomousRefs.length > 0 && pendingRefs.length + activeRefs.length > 0 ? (
+              <View style={[styles.groupDivider, { backgroundColor: theme.colors.border }]} />
+            ) : null}
+
+            {/* Leader 自主执行 (user-marked; keeps live state, neutral styling) */}
+            {autonomousRefs.length > 0 ? (
+              <View style={styles.section}>
+                <View style={styles.sectionHeader}>
+                  <Text
+                    testID="task-sidebar-autonomous-title"
+                    style={[styles.sectionTitle, { color: theme.colors.foreground, fontWeight: "700" }]}
+                  >
+                    Leader 自主执行 · {autonomousRefs.length}
+                  </Text>
+                </View>
+                {autonomousRefs.map(renderRow)}
               </View>
             ) : null}
 

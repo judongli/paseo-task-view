@@ -1098,7 +1098,7 @@ export default function contribute(server: PluginServerContext) {
         done: summary?.done ?? 0,
         total: summary?.total ?? 0,
         updatedAt: leader?.updatedAt ?? ws.activityAt ?? ws.createdAt ?? null,
-        priority: readTaskBucketFromMetadata(ws.metadata) === "priority",
+        autonomous: readTaskBucketFromMetadata(ws.metadata) === "autonomous",
       });
 
       // The workspace can still say "running" after the Leader finishes.

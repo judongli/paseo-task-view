@@ -693,8 +693,8 @@ function RightProgressMapPane({
   const [hoveredWsId, setHoveredWsId] = useState<string | null>(null);
   const activeRunning = activeEntry && rosterIsRunning(activeEntry);
   const plan = activeEntry?.plan ?? null;
-  const priorityEntries = leaderRoster.filter((entry) => entry.priority);
-  const normalEntries = leaderRoster.filter((entry) => !entry.priority);
+  const autonomousEntries = leaderRoster.filter((entry) => entry.autonomous);
+  const normalEntries = leaderRoster.filter((entry) => !entry.autonomous);
 
   const renderEntry = (entry: LeaderRosterEntry) => {
           const isSel = entry.workspaceId === activeEntry?.workspaceId;
@@ -887,19 +887,19 @@ function RightProgressMapPane({
         style={[styles.rosterScroll, { borderBottomColor: theme.colors.border }]}
         contentContainerStyle={styles.rosterContent}
       >
-        {priorityEntries.length > 0 ? (
-          <Text
-            testID="secretary-leader-priority-title"
-            style={[styles.rosterGroupTitle, { color: theme.colors.foreground }]}
-          >
-            优先处理 · {priorityEntries.length}
-          </Text>
-        ) : null}
-        {priorityEntries.map(renderEntry)}
-        {priorityEntries.length > 0 && normalEntries.length > 0 ? (
+        {normalEntries.map(renderEntry)}
+        {autonomousEntries.length > 0 && normalEntries.length > 0 ? (
           <View style={[styles.rosterGroupDivider, { backgroundColor: theme.colors.border }]} />
         ) : null}
-        {normalEntries.map(renderEntry)}
+        {autonomousEntries.length > 0 ? (
+          <Text
+            testID="secretary-leader-autonomous-title"
+            style={[styles.rosterGroupTitle, { color: theme.colors.foreground }]}
+          >
+            Leader 自主执行 · {autonomousEntries.length}
+          </Text>
+        ) : null}
+        {autonomousEntries.map(renderEntry)}
       </ScrollView>
 
       {menu && leaderRoster.some((entry) => entry.workspaceId === menu.id) ? (
@@ -1571,7 +1571,7 @@ export function SecretaryScreen({ theme, navigation, variant = "screen", dockVis
       if (bucket === "paused" || bucket === "completed") return [];
       return [{
         ...entry,
-        priority: bucket ? bucket === "priority" : entry.priority,
+        autonomous: bucket ? bucket === "autonomous" : entry.autonomous,
         liveState: reconcileTaskState(entry.liveState, rosterIsRunning(entry), unread.has(entry.workspaceId)),
       }];
     }).sort(compareLeaderRosterEntries);
@@ -1921,7 +1921,7 @@ export function SecretaryScreen({ theme, navigation, variant = "screen", dockVis
       done: nodes.filter((node) => node.status === "done").length,
       total: nodes.length,
       updatedAt: item.updatedAt,
-      priority: bucketById.get(item.workspaceId) === "priority",
+      autonomous: bucketById.get(item.workspaceId) === "autonomous",
     };
   }, [bucketById, focusedMapWsId, inboxItems, leaderRoster]);
   const activeMapEntry =

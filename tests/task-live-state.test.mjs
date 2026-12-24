@@ -150,34 +150,36 @@ test("read timestamps compare instants across timezone offsets", () => {
 test("task bucket metadata reads four states and treats missing or unknown as active", () => {
   const read = (value) => readTaskBucketFromMetadata({ [TASK_BUCKET_META_KEY]: value });
   assert.equal(TASK_BUCKET_META_KEY, "paseo.taskBucket");
-  assert.equal(read("priority"), "priority");
+  assert.equal(read("autonomous"), "autonomous");
+  assert.equal(read("priority"), "active", "legacy stored value reads as active, never autonomous");
   assert.equal(read("paused"), "paused");
   assert.equal(read("completed"), "completed");
   assert.equal(read(null), "active");
   assert.equal(read("bogus"), "active");
   assert.equal(readTaskBucketFromMetadata(undefined), "active");
   assert.equal(readTaskBucketFromMetadata({}), "active");
-  assert.deepEqual(["priority", "active", "paused", "completed"].filter(isActiveTaskBucket), ["priority", "active"]);
+  assert.deepEqual(["autonomous", "active", "paused", "completed"].filter(isActiveTaskBucket), ["autonomous", "active"]);
 });
 
-test("roster order puts priority first, then state rank, then recency", () => {
-  const entry = (id, priority, liveState, updatedAt) => ({ id, priority, liveState, updatedAt });
+test("roster order puts normal entries first, then state rank, then recency; autonomous goes last", () => {
+  const entry = (id, autonomous, liveState, updatedAt) => ({ id, autonomous, liveState, updatedAt });
   const ids = (list) => [...list].sort(compareLeaderRosterEntries).map((e) => e.id);
   assert.deepEqual(ids([
+    entry("auto-needs-input", true, "needs_input", "2026-01-09"),
+    entry("normal-idle", false, "idle", "2026-01-01"),
     entry("normal-input", false, "needs_input", "2026-01-03"),
-    entry("normal-review", false, "pending_review", "2026-01-03"),
-    entry("priority-idle", true, "idle", "2026-01-01"),
-  ]), ["priority-idle", "normal-input", "normal-review"]);
+  ]), ["normal-input", "normal-idle", "auto-needs-input"]);
   assert.deepEqual(ids([
-    entry("priority-running", true, "running", "2026-01-05"),
-    entry("priority-review", true, "pending_review", "2026-01-01"),
-    entry("priority-old-run", true, "running", "2026-01-02"),
-    entry("priority-no-time", true, "running", null),
-  ]), ["priority-review", "priority-running", "priority-old-run", "priority-no-time"]);
+    entry("auto-running", true, "running", "2026-01-05"),
+    entry("auto-review", true, "pending_review", "2026-01-01"),
+    entry("auto-old-run", true, "running", "2026-01-02"),
+    entry("auto-no-time", true, "running", null),
+  ]), ["auto-review", "auto-running", "auto-old-run", "auto-no-time"]);
 });
 
-test("priority workspaces stay active for the secretary directory", () => {
+test("autonomous and legacy priority workspaces stay active for the secretary directory", () => {
   const workspace = (metadata, status = "idle") => ({ id: "w", metadata, status, background: false, parentWorkspaceId: null });
+  assert.equal(isActiveSecretaryWorkspace(workspace({ [TASK_BUCKET_META_KEY]: "autonomous" })), true);
   assert.equal(isActiveSecretaryWorkspace(workspace({ [TASK_BUCKET_META_KEY]: "priority" })), true);
   assert.equal(isActiveSecretaryWorkspace(workspace({ [TASK_BUCKET_META_KEY]: null })), true);
   assert.equal(isActiveSecretaryWorkspace(workspace({ [TASK_BUCKET_META_KEY]: "paused" })), false);

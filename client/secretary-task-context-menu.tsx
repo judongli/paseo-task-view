@@ -106,7 +106,7 @@ export function TaskRenameInput({ workspace, theme, onFinish, onError }: {
   );
 }
 
-const activeBuckets = [["priority", "优先处理"], ["active", "处理"]] as const;
+const activeBuckets = [["active", "处理中"], ["autonomous", "Leader 自主执行"]] as const;
 const inactiveBuckets = [["paused", "已暂停"], ["completed", "已完成"]] as const;
 
 export function SecretaryTaskContextMenu({ target, theme, showOpenWorkspace = true, onClose, onRename, onOpen, onError }: {
