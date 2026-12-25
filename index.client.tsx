@@ -1,95 +1,41 @@
-import React, { useEffect } from "react";
+import React from "react";
 import { registerTaskMapComposer } from "./client/task-map-composer-item";
-import type {
-  PluginClientContext,
-  PluginSidebarItemProps,
-  PluginSidebarViewProps,
-} from "@getpaseo/plugin/client";
-import { SidebarRow } from "@getpaseo/plugin/client/ui";
+import type { PluginClientContext, PluginSidebarViewProps } from "@getpaseo/plugin/client";
 import { mountExplorerBranchSwitchers } from "./client/explorer-branch-switcher";
 import { getWorkspaceLayoutFromClient } from "./client/layout-bridge";
 import { MemoPanel } from "./client/memo-panel";
 import { ProgressMapPanel } from "./client/progress-map-panel";
+import { LeaderOverviewScreen } from "./client/leader-overview-screen";
 import {
-  openSecretaryAgenda,
+  OVERVIEW_SCREEN_ID,
   registerSecretaryScreenOpener,
-  setSecretaryScreenActive,
-  toggleSecretaryScreen,
+  toggleOverviewScreen,
 } from "./client/secretary-nav-bridge";
-import { SecretaryScreen } from "./client/secretary-screen";
 import { SidebarRoot } from "./client/sidebar-root";
 
 const EXPLORER_PANEL_IDS = ["task-map", "task-memos"] as const;
 
-function SecretarySidebarHeaderItem({ currentScreen, openScreen }: PluginSidebarItemProps) {
-  const isActive = currentScreen?.screenId === "secretary";
-
-  useEffect(() => {
-    registerSecretaryScreenOpener(openScreen);
-    return () => {
-      registerSecretaryScreenOpener(null);
+/** ⌘M (also Ctrl/Option+M): open the Leader overview, or return to the last workspace. */
+function installOverviewShortcut(): () => void {
+  const win = globalThis as unknown as {
+    addEventListener?: (t: string, fn: (e: unknown) => void, capture?: boolean) => void;
+    removeEventListener?: (t: string, fn: (e: unknown) => void, capture?: boolean) => void;
+  };
+  if (!win.addEventListener || !win.removeEventListener) return () => {};
+  const onKeyDown = (rawEvent: unknown) => {
+    const event = rawEvent as {
+      key?: string; code?: string; metaKey?: boolean; ctrlKey?: boolean; shiftKey?: boolean; altKey?: boolean;
+      preventDefault?: () => void; stopPropagation?: () => void;
     };
-  }, [openScreen]);
-
-  useEffect(() => {
-    setSecretaryScreenActive(isActive);
-  }, [isActive]);
-
-  useEffect(() => {
-    const win =
-      typeof globalThis !== "undefined"
-        ? (globalThis as unknown as {
-            addEventListener?: (t: string, fn: (e: unknown) => void, capture?: boolean) => void;
-            removeEventListener?: (t: string, fn: (e: unknown) => void, capture?: boolean) => void;
-          })
-        : null;
-    if (!win?.addEventListener || !win?.removeEventListener) return;
-    const onKeyDown = (rawEvent: unknown) => {
-      const event = rawEvent as {
-        key?: string;
-        code?: string;
-        metaKey?: boolean;
-        ctrlKey?: boolean;
-        shiftKey?: boolean;
-        altKey?: boolean;
-        preventDefault?: () => void;
-        stopPropagation?: () => void;
-      };
-      const mod = Boolean(event.metaKey || event.ctrlKey);
-      const isM = event.code === "KeyM" || (event.key ?? "").toLowerCase() === "m";
-      // Cmd+Shift+M (or Ctrl+Shift+M / Option+Shift+M): jump straight to Secretary Agenda & focus quick-add
-      if ((mod && event.shiftKey && !event.altKey && isM) || (event.altKey && event.shiftKey && !mod && isM)) {
-        event.preventDefault?.();
-        event.stopPropagation?.();
-        openSecretaryAgenda();
-        return;
-      }
-      if ((mod && !event.shiftKey && !event.altKey && isM) || (event.altKey && !mod && !event.shiftKey && isM)) {
-        event.preventDefault?.();
-        event.stopPropagation?.();
-        toggleSecretaryScreen();
-      }
-    };
-    win.addEventListener("keydown", onKeyDown, true);
-    return () => {
-      win.removeEventListener?.("keydown", onKeyDown, true);
-    };
-  }, []);
-
-  return (
-    <SidebarRow
-      icon="Sparkles"
-      label="✦ 秘书"
-      active={isActive}
-      onPress={() => {
-        if (isActive) {
-          toggleSecretaryScreen();
-        } else {
-          openScreen({ screenId: "secretary" });
-        }
-      }}
-    />
-  );
+    const isM = event.code === "KeyM" || (event.key ?? "").toLowerCase() === "m";
+    const mod = Boolean(event.metaKey || event.ctrlKey);
+    if (!isM || event.shiftKey || !(mod !== Boolean(event.altKey))) return;
+    event.preventDefault?.();
+    event.stopPropagation?.();
+    toggleOverviewScreen();
+  };
+  win.addEventListener("keydown", onKeyDown, true);
+  return () => win.removeEventListener?.("keydown", onKeyDown, true);
 }
 
 export default function contribute(client: PluginClientContext) {
@@ -101,37 +47,13 @@ export default function contribute(client: PluginClientContext) {
     <SidebarRoot {...props} getWorkspaceLayout={getWorkspaceLayout} />
   );
 
-  // 0) First-class full-page Secretary Screen + native sidebar header entry + Cmd+K command
-  const removeSecretaryScreen = client.addScreen({
-    id: "secretary",
-    title: "✦ 秘书",
-    Component: SecretaryScreen,
-  });
-
-  const removeSecretaryHeaderItem = client.addSidebarHeaderItem({
-    id: "secretary-nav",
-    title: "✦ 秘书",
-    Component: SecretarySidebarHeaderItem,
-  });
-
-  const removeSecretaryCmd = client.addCommandCenterItem({
-    id: "open-secretary",
-    title: "打开 ✦ 秘书 (⌘M)",
-    icon: "Sparkles",
-    context: "global",
-    onSelect({ openScreen }) {
-      openScreen({ screenId: "secretary" });
-    },
-  });
-
-  const removeSecretaryAgendaCmd = client.addCommandCenterItem({
-    id: "open-secretary-agenda",
-    title: "打开 ✦ 秘书待办 (⌘⇧M)",
-    icon: "CheckSquare",
-    context: "global",
-    onSelect() {
-      openSecretaryAgenda();
-    },
+  // 0) Full-page Leader overview, reachable only through ⌘M (no sidebar entry, no Cmd+K item).
+  registerSecretaryScreenOpener((input) => client.openScreen(input));
+  const removeOverviewShortcut = installOverviewShortcut();
+  const removeOverviewScreen = client.addScreen({
+    id: OVERVIEW_SCREEN_ID,
+    title: "◫ 总览",
+    Component: LeaderOverviewScreen,
   });
 
   // 1) Left sidebar: Task Management view
@@ -267,9 +189,8 @@ export default function contribute(client: PluginClientContext) {
     removeProgressMapCmd();
     removeProgressMapPanel();
     removeSidebarView();
-    removeSecretaryAgendaCmd();
-    removeSecretaryCmd();
-    removeSecretaryHeaderItem();
-    removeSecretaryScreen();
+    removeOverviewScreen();
+    removeOverviewShortcut();
+    registerSecretaryScreenOpener(null);
   };
 }

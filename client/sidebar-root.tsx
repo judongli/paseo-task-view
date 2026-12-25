@@ -1,7 +1,8 @@
-import React, { useCallback, useState } from "react";
+import React, { useCallback, useEffect, useState } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import type { PluginSidebarViewProps } from "@getpaseo/plugin/client";
 import { SecretaryDock } from "./secretary-dock";
+import { getDockTargetRequest, subscribeSecretaryNav } from "./secretary-nav-bridge";
 import { loadSidebarMode, saveSidebarMode, type SidebarMode } from "./secretary-dock-logic";
 import { TaskSidebarView, type TaskSidebarViewProps } from "./sidebar-view";
 
@@ -17,6 +18,16 @@ export function SidebarRoot(props: TaskSidebarViewProps) {
   const select = useCallback((next: SidebarMode) => {
     setMode(next);
     saveSidebarMode(next);
+  }, []);
+  // "@ 它说话" from the overview must reveal the Secretary even while the task list is showing.
+  useEffect(() => {
+    let handledSeq = getDockTargetRequest().seq;
+    return subscribeSecretaryNav(() => {
+      const { seq } = getDockTargetRequest();
+      if (seq === handledSeq) return;
+      handledSeq = seq;
+      setMode("secretary");
+    });
   }, []);
   return (
     <View style={[styles.root, { backgroundColor: theme.colors.surface0 }]}>

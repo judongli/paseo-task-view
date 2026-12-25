@@ -87,6 +87,7 @@ import {
 import { SecretaryDockToolbar } from "./secretary-dock-toolbar";
 import { secretaryLayoutFlags, type SecretaryVariant } from "./secretary-dock-logic";
 import {
+  getDockTargetRequest,
   getLastWorkspaceId,
   getSecretaryAgendaFocusSeq,
   getSecretaryFocusSeq,
@@ -1707,6 +1708,20 @@ export function SecretaryScreen({ theme, navigation, variant = "screen", dockVis
   useEffect(() => {
     void loadModelCatalog();
   }, [loadModelCatalog]);
+
+  // The Leader overview can aim the dock composer at a Leader ("@ 它说话").
+  useEffect(() => {
+    if (!isDock) return;
+    let handledSeq = getDockTargetRequest().seq;
+    return subscribeSecretaryNav(() => {
+      const { seq, workspaceId } = getDockTargetRequest();
+      if (seq === handledSeq) return;
+      handledSeq = seq;
+      if (!workspaceId) return;
+      setReplyTargetState(pinLeader(workspaceId));
+      focusComposer();
+    });
+  }, [focusComposer, isDock]);
 
   const didHandleInitialFocus = useRef(false);
   useEffect(() => {

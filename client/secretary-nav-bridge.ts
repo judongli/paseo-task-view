@@ -2,12 +2,17 @@ import type { PluginOpenScreenInput } from "@getpaseo/plugin/client";
 
 type Listener = () => void;
 
+export const OVERVIEW_SCREEN_ID = "overview";
+
 let openScreenFn: ((input: PluginOpenScreenInput) => void) | null = null;
 let returnToLastWorkspaceFn: (() => boolean) | null = null;
 let lastWorkspaceId: string | null = null;
 let isSecretaryActive = false;
 let focusRequestSeq = 0;
 let agendaFocusSeq = 0;
+let isOverviewActive = false;
+let dockTargetSeq = 0;
+let dockTargetWorkspaceId: string | null = null;
 const listeners = new Set<Listener>();
 
 function emit() {
@@ -75,6 +80,35 @@ export function openSecretaryAgenda(): boolean {
   }
   emit();
   return true;
+}
+
+export function setOverviewScreenActive(active: boolean) {
+  if (isOverviewActive === active) return;
+  isOverviewActive = active;
+  emit();
+}
+
+export function getOverviewScreenActive(): boolean {
+  return isOverviewActive;
+}
+
+/** ⌘M: open the Leader overview, or return to the last workspace when it is already open. */
+export function toggleOverviewScreen(): boolean {
+  if (isOverviewActive) return returnToLastWorkspaceFn ? returnToLastWorkspaceFn() : false;
+  if (!openScreenFn) return false;
+  openScreenFn({ screenId: OVERVIEW_SCREEN_ID });
+  return true;
+}
+
+/** Ask the sidebar Secretary dock to aim its composer at a Leader (like typing "@Leader"). */
+export function requestDockTarget(workspaceId: string) {
+  dockTargetWorkspaceId = workspaceId;
+  dockTargetSeq++;
+  emit();
+}
+
+export function getDockTargetRequest(): { seq: number; workspaceId: string | null } {
+  return { seq: dockTargetSeq, workspaceId: dockTargetWorkspaceId };
 }
 
 export function toggleSecretaryScreen(): boolean {

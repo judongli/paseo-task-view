@@ -1,0 +1,341 @@
+<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Leader 总览 · 高保真原型</title>
+<style>
+  :root {
+    --bg: #f6f5f2; --card: #fff; --sunk: #f1f0ec; --fg: #1d1d1b; --muted: #77746d; --faint: #a8a49b;
+    --border: #e3e0d9; --rail: #6b7a8f; --accent: #2f6fde; --ok: #2e9d6a; --warn: #d48a1e;
+    --review: #d97706; --danger: #c8463d; --sel: #eef3fc;
+    --ease: cubic-bezier(0.22, 1, 0.36, 1); --dur: 220ms;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg);
+    font: 13px/1.5 -apple-system, "PingFang SC", system-ui, sans-serif; }
+  button { font: inherit; color: inherit; }
+  .app { display: flex; height: 100vh; }
+
+  /* ── Host sidebar (Paseo) with the Secretary dock, for context only ── */
+  .host { width: 248px; flex: none; border-right: 1px solid var(--border); background: #efede8; display: flex; flex-direction: column; }
+  .host-top { padding: 10px 10px 6px; display: flex; flex-direction: column; gap: 2px; }
+  .nav { display: flex; align-items: center; gap: 8px; padding: 6px 8px; border-radius: 6px; color: var(--muted); cursor: pointer; }
+  .nav:hover { background: #e6e3dc; }
+  .nav.on { background: var(--card); color: var(--fg); font-weight: 600; box-shadow: 0 1px 0 var(--border); }
+  .nav kbd { margin-left: auto; font: 11px ui-monospace, monospace; color: var(--faint); }
+  .dock { flex: 1; margin: 6px 8px 8px; border: 1px solid var(--border); border-radius: 10px; background: var(--card);
+    display: flex; flex-direction: column; overflow: hidden; }
+  .dock-h { padding: 8px 10px; font-size: 12px; font-weight: 600; border-bottom: 1px solid var(--border); display: flex; gap: 6px; }
+  .dock-h span { color: var(--muted); font-weight: 400; }
+  .dock-feed { flex: 1; padding: 10px; display: flex; flex-direction: column; gap: 8px; overflow: hidden; }
+  .msg { font-size: 12px; background: var(--sunk); border-radius: 8px; padding: 6px 8px; color: var(--muted); }
+  .msg b { color: var(--fg); }
+  .composer { margin: 8px; border: 1px solid var(--border); border-radius: 8px; padding: 6px 8px; font-size: 12px; color: var(--faint);
+    display: flex; gap: 6px; align-items: center; transition: border-color var(--dur), box-shadow var(--dur); }
+  .composer.flash { border-color: var(--accent); box-shadow: 0 0 0 3px #2f6fde22; }
+  .target { background: #e7eefb; color: var(--accent); border-radius: 4px; padding: 0 6px; font-weight: 600; white-space: nowrap; }
+
+  /* ── Overview screen ── */
+  .screen { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+  .bar { height: 48px; flex: none; display: flex; align-items: center; gap: 12px; padding: 0 18px; border-bottom: 1px solid var(--border); background: var(--card); }
+  .bar h1 { margin: 0; font-size: 15px; }
+  .counts { display: flex; gap: 6px; }
+  .count { font-size: 11px; padding: 1px 8px; border-radius: 10px; font-weight: 600; }
+  .sp { flex: 1; }
+  .seg { display: flex; background: var(--sunk); border-radius: 7px; padding: 2px; }
+  .seg button { border: 0; background: transparent; padding: 3px 10px; border-radius: 5px; cursor: pointer; color: var(--muted); font-size: 12px; }
+  .seg button.on { background: var(--card); color: var(--fg); box-shadow: 0 1px 2px #0001; font-weight: 600; }
+  .hint { font-size: 11px; color: var(--faint); }
+
+  .body { flex: 1; min-height: 0; display: flex; }
+
+  /* Leader list */
+  .roster { width: 300px; flex: none; overflow-y: auto; border-right: 1px solid var(--border); padding: 8px 10px 24px; }
+  .group { font-size: 11px; color: var(--muted); padding: 10px 4px 4px; display: flex; gap: 6px; }
+  .leader { border: 1px solid transparent; border-left: 3px solid transparent; border-radius: 8px; padding: 8px 10px; cursor: pointer;
+    transition: background var(--dur), border-color var(--dur); }
+  .leader:hover { background: #ecebe6; }
+  .leader.on { background: var(--card); border-color: var(--border); border-left-color: var(--accent); box-shadow: 0 1px 3px #0000000d; }
+  .leader:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+  .l-top { display: flex; align-items: center; gap: 6px; }
+  .l-name { font-weight: 600; flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .chip { font-size: 10.5px; padding: 0 6px; border-radius: 4px; font-weight: 600; white-space: nowrap; }
+  .l-thing { color: var(--muted); font-size: 12px; margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .l-wait { color: var(--warn); font-size: 12px; font-weight: 600; margin-top: 2px; }
+  .l-foot { display: flex; align-items: center; gap: 8px; margin-top: 6px; font-size: 11px; color: var(--faint); }
+  .bar-mini { flex: 1; height: 3px; border-radius: 2px; background: var(--border); overflow: hidden; }
+  .bar-mini i { display: block; height: 100%; border-radius: 2px; }
+  .live { width: 6px; height: 6px; border-radius: 3px; background: var(--ok); animation: pulse 1.6s infinite; }
+  @keyframes pulse { 50% { opacity: .25; } }
+  @media (prefers-reduced-motion: reduce) { .live { animation: none; } * { transition: none !important; } }
+
+  /* Selected Leader's map */
+  .detail { flex: 1; min-width: 0; overflow-y: auto; }
+  .d-head { position: sticky; top: 0; z-index: 1; background: var(--bg); padding: 16px 28px 10px; border-bottom: 1px solid var(--border); }
+  .d-row { display: flex; align-items: center; gap: 10px; }
+  .d-row h2 { margin: 0; font-size: 18px; }
+  .d-meta { color: var(--muted); font-size: 12px; margin-top: 2px; }
+  .btn { border: 1px solid var(--border); background: var(--card); border-radius: 6px; padding: 4px 10px; cursor: pointer; font-size: 12px; }
+  .btn:hover { border-color: var(--accent); color: var(--accent); }
+  .btn:active { transform: translateY(1px); }
+  .btn.pri { background: var(--accent); border-color: var(--accent); color: #fff; }
+  .btn.pri:hover { filter: brightness(1.08); color: #fff; }
+  .tabs { display: flex; gap: 4px; margin-top: 12px; flex-wrap: wrap; }
+  .tab { border: 1px solid var(--border); background: var(--card); border-radius: 14px; padding: 2px 10px; font-size: 12px; cursor: pointer; display: flex; gap: 6px; align-items: center; }
+  .tab.on { border-color: var(--fg); font-weight: 600; }
+  .tab .dot { width: 6px; height: 6px; border-radius: 3px; }
+
+  .map { max-width: 760px; padding: 18px 28px 60px; }
+  .now { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 10px 14px; margin-bottom: 14px; }
+  .now small { color: var(--muted); font-size: 11px; display: block; }
+  .waitbox { background: #fdf4e6; border: 1px solid #f0d6a8; border-radius: 10px; padding: 10px 14px; margin-bottom: 14px; color: #8a5a10; }
+  .waitbox b { color: #6d470c; }
+  .goal { font-size: 15px; font-weight: 600; margin: 4px 0 2px; }
+  .label { font-size: 11px; color: var(--muted); text-transform: none; margin-top: 14px; margin-bottom: 6px; }
+  .steps { list-style: none; margin: 0; padding: 0; }
+  .step { position: relative; padding: 0 0 14px 22px; border-left: 2px solid var(--border); margin-left: 5px; }
+  .step:last-child { border-left-color: transparent; }
+  .step::before { content: ""; position: absolute; left: -7px; top: 3px; width: 12px; height: 12px; border-radius: 6px; background: var(--card); border: 2px solid var(--border); }
+  .step.done::before { background: var(--ok); border-color: var(--ok); }
+  .step.done { border-left-color: var(--ok); }
+  .step.cur::before { background: var(--card); border-color: var(--accent); box-shadow: 0 0 0 3px #2f6fde22; }
+  .step.wait::before { background: var(--warn); border-color: var(--warn); }
+  .s-title { font-weight: 600; }
+  .step.todo .s-title { color: var(--muted); font-weight: 500; }
+  .s-sub { color: var(--muted); font-size: 12px; margin-top: 2px; }
+  .s-sub.ev { color: var(--ok); }
+  .crit { display: flex; flex-direction: column; gap: 6px; }
+  .crit div { display: flex; gap: 8px; align-items: flex-start; }
+  .box { width: 14px; height: 14px; border-radius: 3px; border: 1.5px solid var(--faint); flex: none; margin-top: 2px; }
+  .box.ok { background: var(--ok); border-color: var(--ok); }
+  .review { display: flex; gap: 8px; margin-top: 14px; padding: 12px 14px; background: #fff7ec; border: 1px solid #f3d8b0; border-radius: 10px; align-items: center; }
+
+  /* Grid mode: one tile per Leader with its route inline */
+  .grid { flex: 1; overflow-y: auto; padding: 16px 18px 40px; display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: 12px; align-content: start; }
+  .tile { background: var(--card); border: 1px solid var(--border); border-top: 3px solid var(--rail); border-radius: 10px; padding: 10px 12px; cursor: pointer;
+    transition: transform var(--dur) var(--ease), box-shadow var(--dur); }
+  .tile:hover { transform: translateY(-2px); box-shadow: 0 6px 18px #0000000f; }
+  .tile .steps { margin-top: 8px; }
+  .tile .step { padding-bottom: 6px; font-size: 12px; }
+  .tile .s-title { font-weight: 500; }
+  .more { color: var(--faint); font-size: 11px; padding-left: 27px; }
+
+  .hidden { display: none !important; }
+  .empty { color: var(--faint); padding: 40px; text-align: center; }
+</style>
+</head>
+<body>
+<div class="app">
+  <aside class="host" aria-label="Paseo 侧栏">
+    <div class="host-top">
+      <div class="nav on">◫ 总览 <kbd>⌘M</kbd></div>
+      <div class="nav">☰ 任务视图</div>
+    </div>
+    <section class="dock" aria-label="秘书">
+      <div class="dock-h">✦ 秘书 <span>· 侧栏常驻，聊天在这里</span></div>
+      <div class="dock-feed">
+        <div class="msg"><b>卡片横滑切换进展图</b> 提交了验收：4 步都已完成，等你看横滑手感。</div>
+        <div class="msg"><b>飞书周报同步</b> 在等你：周报发到哪个群？</div>
+        <div class="msg">你：先看总览，一会儿逐个处理。</div>
+      </div>
+      <div class="composer" id="composer"><span class="target" id="target">秘书</span> 说点什么…</div>
+    </section>
+  </aside>
+
+  <main class="screen">
+    <header class="bar">
+      <h1>Leader 总览</h1>
+      <div class="counts" id="counts"></div>
+      <div class="sp"></div>
+      <span class="hint">↑↓ 切换 · ↵ 去现场</span>
+      <div class="seg" role="tablist" aria-label="布局">
+        <button class="on" data-mode="split">列表 + 进展图</button>
+        <button data-mode="grid">全部铺开</button>
+      </div>
+    </header>
+
+    <div class="body" id="split">
+      <nav class="roster" id="roster" aria-label="Leader 列表"></nav>
+      <section class="detail" id="detail"></section>
+    </div>
+    <div class="grid hidden" id="grid"></div>
+  </main>
+</div>
+
+<script>
+const S = {
+  waiting: { label: "等你", color: "var(--warn)", bg: "#fbefdc" },
+  pending_review: { label: "待验收", color: "var(--review)", bg: "#fdecd5" },
+  advancing: { label: "在推进", color: "var(--accent)", bg: "#e7eefb" },
+  idle: { label: "空闲", color: "var(--muted)", bg: "#ecebe6" },
+};
+const ORDER = ["waiting", "pending_review", "advancing", "idle"];
+
+const leaders = [
+  { id: "flip", name: "秘书卡片横滑", live: false, status: "pending_review", updated: "3 分钟前",
+    things: [{ title: "秘书卡片横滑切换进展图", status: "pending_review",
+      now: "4 步都做完了，已提交验收，等你试横滑手感。",
+      goal: "在秘书 Leader 卡片里点圆点或横滑，就能翻到这件事的进展图",
+      steps: [
+        { t: "手势判定写好并测过", s: "done", ev: "leader-card-gesture 单测 12 条通过" },
+        { t: "卡片能翻面，高度平滑过渡", s: "done", ev: "Web 与原生两套实现" },
+        { t: "翻面后保持阅读位置", s: "done", ev: "翻回后滚动位置不跳" },
+        { t: "原型与真机截图齐全", s: "done", ev: "1440 / 1024 两档截图" },
+      ],
+      crit: [["点圆点能翻到进展图", true], ["横滑翻面不误触纵向滚动", true], ["翻回消息位置不跳", true]] }] },
+  { id: "lark", name: "飞书周报同步", live: false, status: "waiting", updated: "12 分钟前",
+    things: [{ title: "每周五自动发周报到飞书", status: "waiting", wait: "周报发到哪个群？（建议：产品周会群）",
+      now: "周报内容已能生成，卡在目标群没定。",
+      goal: "每周五 18:00 自动汇总本周完成的事，发到飞书群",
+      steps: [
+        { t: "汇总本周已验收的事", s: "done", ev: "样例输出 7 条" },
+        { t: "确定发送目标群", s: "wait" },
+        { t: "定时任务上线并试发一次", s: "todo" },
+      ],
+      crit: [["周五自动发出", false], ["内容只含已验收的事", true]] }] },
+  { id: "overview", name: "全屏总览改造", live: true, status: "advancing", updated: "刚刚", activity: "正在出原型",
+    things: [
+      { title: "秘书全屏页改成 Leader 总览", status: "advancing", now: "高保真原型已出，等你定布局。",
+        goal: "一个全屏页看清所有 Leader 的状态和各自进展图",
+        steps: [
+          { t: "调研现有全屏页与可复用组件", s: "done", ev: "TaskRouteView / 名册数据可直接用" },
+          { t: "高保真原型确认布局", s: "cur" },
+          { t: "总览页接上真实数据", s: "todo" },
+          { t: "截图自验并提审", s: "todo" },
+        ],
+        crit: [["一屏看全所有 Leader", false], ["点一下就看到它的进展图", false], ["能一键去现场", false]] },
+      { title: "清理旧全屏聊天代码", status: "advancing", now: "排在原型确认之后。",
+        goal: "删掉全屏页里不再用的聊天布局代码",
+        steps: [{ t: "横滑任务验收后再动 secretary-screen", s: "todo" }], crit: [] },
+    ] },
+  { id: "memo", name: "备忘双链", live: true, status: "advancing", updated: "5 分钟前", activity: "Worker 跑测试中",
+    things: [{ title: "备忘支持 [[双链]] 跳转", status: "advancing", now: "解析器做完，正在接编辑器。",
+      goal: "在备忘里输入 [[标题]] 能跳到另一篇备忘",
+      steps: [
+        { t: "双链解析器与测试", s: "done", ev: "18 条用例通过" },
+        { t: "编辑器里渲染并可点", s: "cur" },
+        { t: "反向链接列表", s: "todo" },
+        { t: "截图自验并提审", s: "todo" },
+      ],
+      crit: [["点双链能跳转", false], ["改名后链接不断", false]] }] },
+  { id: "release", name: "v2.6 发版", live: false, status: "idle", updated: "2 天前",
+    things: [{ title: "发布 v2.6.0", status: "advancing", now: "等前面几件验收完再发。",
+      goal: "打包发布 v2.6.0 到 npm", steps: [{ t: "汇总变更日志", s: "todo" }, { t: "打 tag 发布", s: "todo" }], crit: [] }] },
+];
+
+let sel = "lark";
+let thingIdx = 0;
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+const chip = (st) => `<span class="chip" style="color:${S[st].color};background:${S[st].bg}">${S[st].label}</span>`;
+const progress = (t) => [t.steps.filter((x) => x.s === "done").length, t.steps.length];
+
+function renderCounts() {
+  $("counts").innerHTML = ORDER.map((st) => {
+    const n = leaders.filter((l) => l.status === st).length;
+    return n ? `<span class="count" style="color:${S[st].color};background:${S[st].bg}">${S[st].label} ${n}</span>` : "";
+  }).join("");
+}
+
+function leaderRow(l) {
+  const t = l.things[0];
+  const [d, n] = progress(t);
+  const sub = t.wait ? `<div class="l-wait">等你：${esc(t.wait)}</div>` : `<div class="l-thing">${esc(t.title)}</div>`;
+  const extra = l.things.length > 1 ? ` · 另 ${l.things.length - 1} 件` : "";
+  return `<div class="leader ${l.id === sel ? "on" : ""}" tabindex="0" data-id="${l.id}">
+    <div class="l-top"><span class="l-name">${esc(l.name)}</span>${chip(l.status)}</div>
+    ${sub}
+    <div class="l-foot">${l.live ? '<span class="live" title="有 Agent 在跑"></span>' : ""}
+      <span>${d}/${n}${extra}</span>
+      <span class="bar-mini"><i style="width:${n ? (d / n) * 100 : 0}%;background:${S[l.status].color}"></i></span>
+      <span>${esc(l.activity || l.updated)}</span></div>
+  </div>`;
+}
+
+function renderRoster() {
+  $("roster").innerHTML = ORDER.map((st) => {
+    const ls = leaders.filter((l) => l.status === st);
+    return ls.length ? `<div class="group">${S[st].label} · ${ls.length}</div>${ls.map(leaderRow).join("")}` : "";
+  }).join("");
+}
+
+function stepHtml(x, compact) {
+  const ev = !compact && x.ev ? `<div class="s-sub ev">✓ ${esc(x.ev)}</div>` : "";
+  const w = x.s === "wait" ? `<div class="s-sub" style="color:var(--warn);font-weight:600">在等你</div>` : "";
+  const n = x.s === "cur" ? `<div class="s-sub" style="color:var(--accent)">进行中</div>` : "";
+  return `<li class="step ${x.s}"><div class="s-title">${esc(x.t)}</div>${compact ? "" : ev + w + n}</li>`;
+}
+
+function renderDetail() {
+  const l = leaders.find((x) => x.id === sel);
+  const t = l.things[Math.min(thingIdx, l.things.length - 1)];
+  const tabs = l.things.length > 1
+    ? `<div class="tabs">${l.things.map((x, i) => `<button class="tab ${i === thingIdx ? "on" : ""}" data-i="${i}"><span class="dot" style="background:${S[x.status].color}"></span>${esc(x.title)}</button>`).join("")}</div>`
+    : "";
+  const review = t.status === "pending_review"
+    ? `<div class="review"><b style="flex:1">这件事在等你验收</b><button class="btn">打回修改</button><button class="btn pri">验收通过</button></div>` : "";
+  const wait = t.wait ? `<div class="waitbox"><b>等你：</b>${esc(t.wait)} <button class="btn" data-at style="margin-left:8px">去回答 →</button></div>` : "";
+  $("detail").innerHTML = `
+    <div class="d-head">
+      <div class="d-row"><h2>${esc(l.name)}</h2>${chip(l.status)}${l.live ? `<span class="live"></span><span class="d-meta" style="margin:0">${esc(l.activity)}</span>` : ""}
+        <span class="sp"></span><button class="btn" data-at>@ 它说话</button><button class="btn pri">去现场 →</button></div>
+      <div class="d-meta">更新于 ${esc(l.updated)} · ${l.things.length} 件事</div>
+      ${tabs}
+    </div>
+    <div class="map">
+      ${wait}
+      <div class="now"><small>现在怎样</small>${esc(t.now)}</div>
+      <div class="label">目标</div><div class="goal">${esc(t.goal)}</div>
+      <div class="label">路线 · ${progress(t).join("/")}</div>
+      <ol class="steps">${t.steps.map((x) => stepHtml(x, false)).join("")}</ol>
+      ${t.crit.length ? `<div class="label">验收标准</div><div class="crit">${t.crit.map(([c, ok]) => `<div><span class="box ${ok ? "ok" : ""}"></span>${esc(c)}</div>`).join("")}</div>` : ""}
+      ${review}
+    </div>`;
+}
+
+function renderGrid() {
+  const sorted = ORDER.flatMap((st) => leaders.filter((l) => l.status === st));
+  $("grid").innerHTML = sorted.map((l) => {
+    const t = l.things[0];
+    const shown = t.steps.slice(0, 4);
+    return `<article class="tile" data-id="${l.id}" style="border-top-color:${S[l.status].color}">
+      <div class="l-top"><span class="l-name">${esc(l.name)}</span>${l.live ? '<span class="live"></span>' : ""}${chip(l.status)}</div>
+      ${t.wait ? `<div class="l-wait">等你：${esc(t.wait)}</div>` : `<div class="l-thing">${esc(t.now)}</div>`}
+      <ol class="steps">${shown.map((x) => stepHtml(x, true)).join("")}</ol>
+      ${t.steps.length > shown.length ? `<div class="more">还有 ${t.steps.length - shown.length} 步</div>` : ""}
+      ${l.things.length > 1 ? `<div class="more" style="padding:4px 0 0">另 ${l.things.length - 1} 件事</div>` : ""}
+    </article>`;
+  }).join("");
+}
+
+function select(id) { sel = id; thingIdx = 0; renderRoster(); renderDetail(); }
+function setMode(m) {
+  document.querySelectorAll(".seg button").forEach((b) => b.classList.toggle("on", b.dataset.mode === m));
+  $("split").classList.toggle("hidden", m !== "split");
+  $("grid").classList.toggle("hidden", m !== "grid");
+}
+
+$("roster").addEventListener("click", (e) => { const el = e.target.closest(".leader"); if (el) select(el.dataset.id); });
+$("grid").addEventListener("click", (e) => { const el = e.target.closest(".tile"); if (el) { setMode("split"); select(el.dataset.id); } });
+$("detail").addEventListener("click", (e) => {
+  const tab = e.target.closest(".tab");
+  if (tab) { thingIdx = Number(tab.dataset.i); renderDetail(); return; }
+  if (e.target.closest("[data-at]")) {
+    $("target").textContent = "@" + leaders.find((x) => x.id === sel).name;
+    $("composer").classList.add("flash");
+    setTimeout(() => $("composer").classList.remove("flash"), 900);
+  }
+});
+document.querySelector(".seg").addEventListener("click", (e) => { const b = e.target.closest("button"); if (b) setMode(b.dataset.mode); });
+document.addEventListener("keydown", (e) => {
+  if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
+  const flat = ORDER.flatMap((st) => leaders.filter((l) => l.status === st));
+  const i = flat.findIndex((l) => l.id === sel) + (e.key === "ArrowDown" ? 1 : -1);
+  if (flat[i]) { e.preventDefault(); select(flat[i].id); }
+});
+
+renderCounts(); renderRoster(); renderDetail(); renderGrid();
+</script>
+</body>
+</html>

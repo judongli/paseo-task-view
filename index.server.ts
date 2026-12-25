@@ -21,6 +21,7 @@ import {
 import { PinnedTargetStore } from "./server/store";
 import { buildReviewFeedbackMessage, reviewRecipient } from "./server/review-attachments";
 import { RouteStore } from "./server/route-store";
+import { digestOpenThings, getLeaderOverviewRpc } from "./shared/overview-contracts";
 import {
   recordTaskMapDigestSent,
   taskMapAttachmentForNextMessage,
@@ -1401,6 +1402,15 @@ export default function contribute(server: PluginServerContext) {
     const { leaderRoster } = await collectSecretaryInbox(paseo, true);
     return { states: leaderRoster.map(({ workspaceId, liveState, runningAgentCount, runningWorkerCount }) =>
       ({ workspaceId, liveState, runningAgentCount, runningWorkerCount })) };
+  });
+
+  server.handle(getLeaderOverviewRpc, async (_input, { paseo }) => {
+    const { leaderRoster } = await collectSecretaryInbox(paseo);
+    const leaders = await Promise.all(leaderRoster.map(async ({ plan: _plan, ...entry }) => {
+      const book = await planStore.getBook(entry.workspaceId).catch(() => null);
+      return { entry, ...(book ? digestOpenThings(book) : { things: [], focusThingId: null }) };
+    }));
+    return { leaders };
   });
 
   server.handle(listSecretaryInboxRpc, async ({ preview, watching }, { paseo }) => {
