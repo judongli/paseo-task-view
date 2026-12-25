@@ -80,6 +80,7 @@ export function InlineAppBlock({ source, theme, fallback }: {
   const [showSource, setShowSource] = useState(false);
   const [ready, setReady] = useState(false);
   const [stalled, setStalled] = useState(false);
+  const [visible, setVisible] = useState(true);
   const { colors } = theme;
   const srcDoc = useMemo(() => buildAppDocument(source, colors, id), [source, colors, id]);
   useLayoutEffect(() => {
@@ -93,13 +94,33 @@ export function InlineAppBlock({ source, theme, fallback }: {
     return () => browser.removeEventListener("message", receive);
   }, [id]);
 
-  // A frame that never reports a height was blocked or is empty: say so.
+  // Chromium skips rendering for off-screen cross-origin frames, so they cannot report a height
+  // until scrolled into view. Only judge a frame while it is on screen.
+  useEffect(() => {
+    const node = frame.current as unknown as Element | null;
+    type Entry = { isIntersecting: boolean };
+    const Observer = (globalThis as unknown as {
+      IntersectionObserver?: new (cb: (entries: Entry[]) => void) => { observe(n: unknown): void; disconnect(): void };
+    }).IntersectionObserver;
+    if (!node || !Observer) return;
+    const observer = new Observer((entries) => {
+      const last = entries[entries.length - 1];
+      if (last) setVisible(last.isIntersecting);
+    });
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [showSource]);
+
+  // A visible frame that never reports a height was blocked or is empty: say so.
   useEffect(() => {
     setReady(false);
     setStalled(false);
+  }, [srcDoc]);
+  useEffect(() => {
+    if (!visible || ready) return;
     const timer = setTimeout(() => setStalled(true), STALL_MS);
     return () => clearTimeout(timer);
-  }, [srcDoc]);
+  }, [srcDoc, visible, ready]);
 
   return (
     <div style={{ border: `1px solid ${colors.border}`, borderRadius: 10, overflow: "hidden", margin: "6px 0" }}>
