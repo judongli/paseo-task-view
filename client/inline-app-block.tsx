@@ -1,15 +1,12 @@
-import React, { useId, useLayoutEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { PluginTheme } from "@getpaseo/plugin";
 
 export const APP_SANDBOX = "allow-scripts";
+const STALL_MS = 4000;
 const HEIGHT_EVENT = "paseo-inline-app-height";
 const POLICY = "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; font-src data:; frame-src 'none'; base-uri 'none'; form-action 'none';";
 const PROLOGUE = `<!doctype html><meta http-equiv="Content-Security-Policy" content="${POLICY}">
 <meta name="referrer" content="no-referrer"><meta http-equiv="x-dns-prefetch-control" content="off">`;
-
-function escapeAttribute(value: string) {
-  return value.replaceAll("&", "&amp;").replaceAll('"', "&quot;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
-}
 
 // Always put the policy before any untrusted byte. HTML parsing ignores a second
 // doctype and merges attributes from the document's html/body tags.
@@ -55,20 +52,9 @@ button,input,select,textarea{font:inherit;color:inherit}
 })();
 </script>${fragment ? "<body>" : ""}${html}`;
 
-  // CSP on the app alone cannot stop location changes. The outer frame owns
-  // frame-src 'none', so even a self-navigation of the inner srcdoc is blocked.
-  return `${PROLOGUE}
-<style>html,body,iframe{margin:0;border:0;width:100%;height:100%;display:block;background:transparent}</style>
-<body><script>
-addEventListener("message", event => {
-  const data = event.data;
-  if (event.source === document.querySelector("iframe")?.contentWindow &&
-      data?.type === "${HEIGHT_EVENT}" && data.id === ${token} &&
-      Number.isFinite(data.height) && data.height > 0) {
-    parent.postMessage({type:data.type,id:data.id,height:data.height}, "*");
-  }
-});
-</script><iframe title="交互内容" sandbox="${APP_SANDBOX}" referrerpolicy="no-referrer" srcdoc="${escapeAttribute(content)}"></iframe>`;
+  // Single sandboxed frame. A nested srcdoc frame under `frame-src 'none'` is
+  // blocked by Chromium and renders blank, so the policy lives in the one document.
+  return content;
 }
 
 export function appHeight(data: unknown, id: string) {
@@ -92,6 +78,8 @@ export function InlineAppBlock({ source, theme, fallback }: {
   const frame = useRef<HTMLIFrameElement>(null);
   const [height, setHeight] = useState(160);
   const [showSource, setShowSource] = useState(false);
+  const [ready, setReady] = useState(false);
+  const [stalled, setStalled] = useState(false);
   const { colors } = theme;
   const srcDoc = useMemo(() => buildAppDocument(source, colors, id), [source, colors, id]);
   useLayoutEffect(() => {
@@ -99,11 +87,19 @@ export function InlineAppBlock({ source, theme, fallback }: {
       const node = frame.current as { contentWindow?: unknown } | null;
       if (!node?.contentWindow || event.source !== node.contentWindow || event.origin !== "null") return;
       const next = appHeight(event.data, id);
-      if (next !== null) setHeight(next);
+      if (next !== null) { setHeight(next); setReady(true); }
     };
     browser.addEventListener("message", receive);
     return () => browser.removeEventListener("message", receive);
   }, [id]);
+
+  // A frame that never reports a height was blocked or is empty: say so.
+  useEffect(() => {
+    setReady(false);
+    setStalled(false);
+    const timer = setTimeout(() => setStalled(true), STALL_MS);
+    return () => clearTimeout(timer);
+  }, [srcDoc]);
 
   return (
     <div style={{ border: `1px solid ${colors.border}`, borderRadius: 10, overflow: "hidden", margin: "6px 0" }}>
@@ -118,6 +114,11 @@ export function InlineAppBlock({ source, theme, fallback }: {
           style={{ display: "block", width: "100%", height, border: 0, background: "transparent" }}
         />
       )}
+      {!showSource && stalled && !ready ? (
+        <div style={{ padding: "4px 10px", fontSize: 12, color: colors.foregroundMuted }}>
+          交互内容未能显示（可能被浏览器拦截或内容为空），可点「源码」查看原文。
+        </div>
+      ) : null}
       <div style={{ textAlign: "right", padding: "0 8px 5px" }}>
         <button type="button" onClick={() => setShowSource(!showSource)}
           style={{ cursor: "pointer", border: 0, background: "transparent", color: colors.foregroundMuted, fontSize: 12 }}>

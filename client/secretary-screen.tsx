@@ -113,7 +113,7 @@ import { FaceDots, LeaderCardFlip, type LeaderFeedHandle } from "./leader-card-f
 import { MemoLibraryView, type MemoLibraryHandle } from "./memo-library-view";
 import { TodoDocView, type TodoDocHandle } from "./todo-doc-view";
 import { MemoryDrawer } from "./memory-drawer";
-import { splitMarkdownAndUiBlocks } from "./genui-parser";
+import { neutralizeUnfinishedBlocks, splitMarkdownAndUiBlocks } from "./genui-parser";
 import { InlineGenUiBlock } from "./genui-standard";
 import { propsKey } from "paseo-plugin-genui/client/runtime";
 import {
@@ -159,14 +159,14 @@ function ChatRichText({ text, agentId, theme, onSend }: {
   ).Markdown;
 
   const segments = useMemo(
-    () => splitMarkdownAndUiBlocks(text),
+    () => splitMarkdownAndUiBlocks(neutralizeUnfinishedBlocks(text)),
     [text],
   );
   const renderMarkdown = (value: string, key?: number) => MarkdownComp
     ? <MarkdownComp key={key}>{value}</MarkdownComp>
     : <Text key={key} style={[styles.fallbackText, { color: theme.colors.foreground }]}>{value}</Text>;
   const content = RichMessageComp && !segments.length ? (
-    <RichMessageComp agentId={agentId ?? undefined}>{text}</RichMessageComp>
+    <RichMessageComp agentId={agentId ?? undefined}>{neutralizeUnfinishedBlocks(text)}</RichMessageComp>
   ) : segments.map((segment, index) => {
     if (segment.kind === "app") {
       if (Platform.OS !== "web") return renderMarkdown(segment.raw, index);

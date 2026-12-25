@@ -10,11 +10,10 @@ const dark = {
   foreground: "#eee", foregroundMuted: "#aaa", border: "#222", accent: "#5a8", surface1: "#111",
 };
 
-function unwrap(outer) {
-  const frame = outer.match(/<iframe\b[^>]*\bsrcdoc="([^"]*)"/);
-  assert.ok(frame);
-  assert.match(frame[0], / sandbox="allow-scripts"/);
-  return frame[1].replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&quot;", '"').replaceAll("&amp;", "&");
+// One sandboxed frame renders the document directly; no nested srcdoc frame (blocked by frame-src).
+function unwrap(doc) {
+  assert.doesNotMatch(doc, /srcdoc=/i);
+  return doc;
 }
 
 test("recognizes mixed app and UI fences without losing the original Markdown", () => {
@@ -37,7 +36,7 @@ test("empty, unfinished, unrelated and example app fences stay literal", () => {
   }
 });
 
-test("full HTML and fragments run behind two script-only frames with restrictive CSP first", () => {
+test("full HTML and fragments run behind one script-only frame with restrictive CSP first", () => {
   assert.equal(APP_SANDBOX, "allow-scripts");
   const fragment = '<div id="detail"></div><script>detail.textContent = "Ready"</script>';
   for (const source of [fragment, '<!doctype html><html lang="en"><head><title>Demo</title></head><body>' + fragment + "</body></html>"]) {
@@ -45,7 +44,7 @@ test("full HTML and fragments run behind two script-only frames with restrictive
     const inner = unwrap(outer);
     assert.ok(inner.includes(source));
     assert.doesNotMatch(outer, /allow-same-origin|unsafe-eval/);
-    for (const doc of [outer, inner]) {
+    for (const doc of [inner]) {
       const policy = doc.match(/^<!doctype html>\s*<meta http-equiv="Content-Security-Policy" content="([^"]+)"/i);
       assert.ok(policy);
       const rules = policy[1].split(";").map((rule) => rule.trim());
@@ -57,12 +56,13 @@ test("full HTML and fragments run behind two script-only frames with restrictive
   }
 });
 
-test("app HTML cannot end the outer srcdoc attribute or inject a sibling script", () => {
-  const source = '"></iframe><script>untrusted("&quot;")</script><iframe srcdoc="';
-  const outer = buildAppDocument(source, dark, "card");
-  assert.equal(outer.match(/<iframe\b/g).length, 1);
-  assert.doesNotMatch(outer, /<script>untrusted/);
-  assert.ok(unwrap(outer).includes(source));
+test("app HTML stays behind the policy and no longer needs a nested srcdoc frame", () => {
+  const source = '"></iframe><script>untrusted("&quot;")</script>';
+  const doc = buildAppDocument(source, dark, "card");
+  assert.doesNotMatch(doc, /srcdoc=/i);
+  assert.match(doc, /^<!doctype html>\s*<meta http-equiv="Content-Security-Policy"/i);
+  assert.ok(doc.indexOf("Content-Security-Policy") < doc.indexOf("untrusted"));
+  assert.ok(doc.includes(source));
 });
 
 test("app documents inherit the current palette, transparent background and resize observers", () => {
@@ -96,4 +96,14 @@ test("only matching positive finite height messages resize a card, within bounds
 test("script-first fragments have a body before the first user script runs", () => {
   const source = '<script>document.body.textContent = "Ready"</script>';
   assert.ok(unwrap(buildAppDocument(source, light, "card")).includes("<body>" + source));
+});
+
+test("an unfinished ui/app fence is relabelled as plain text, finished ones are untouched", async () => {
+  const { neutralizeUnfinishedBlocks: fix } = await import("../client/genui-parser.ts");
+  assert.equal(fix("hi\n```ui\nText(\"x\")"), "hi\n```text\nText(\"x\")");
+  assert.equal(fix("```app\n<div/>"), "```text\n<div/>");
+  assert.equal(fix("~~~genui\nx"), "~~~text\nx");
+  const done = "```ui\nText(\"x\")\n```\nafter";
+  assert.equal(fix(done), done);
+  assert.equal(fix("```js\nopen"), "```js\nopen");
 });
