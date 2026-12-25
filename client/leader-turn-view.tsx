@@ -1,11 +1,9 @@
-import React, { useState, type ReactNode } from "react";
+import React, { type ReactNode } from "react";
 import { ActivityIndicator, Image, Platform, Pressable, StyleSheet, Text, View } from "react-native";
 import type { PluginTheme } from "@getpaseo/plugin";
 import type { SecretaryInboxItem } from "../shared/secretary-contracts";
 import { useReportImage } from "./acceptance-report";
-import { isLongText, turnParts, type TurnPart } from "./leader-turn-parts";
-
-const COLLAPSED_HEIGHT = 220;
+import { turnParts, type TurnPart } from "./leader-turn-parts";
 
 type ViewProps = {
   item: Pick<SecretaryInboxItem, "leaderTurn" | "lastLeaderMessage">;
@@ -39,19 +37,6 @@ function LocalImage({ part, theme, onPreview }: {
   );
 }
 
-function CollapsibleText({ text, theme, renderText }: { text: string; theme: PluginTheme; renderText: ViewProps["renderText"] }) {
-  const [open, setOpen] = useState(false);
-  if (!isLongText(text)) return <>{renderText(text)}</>;
-  return (
-    <View>
-      <View style={open ? undefined : styles.collapsed}>{renderText(text)}</View>
-      <Pressable onPress={() => setOpen(!open)} accessibilityRole="button" testID="leader-expand">
-        <Text style={[styles.expand, { color: theme.colors.accent }]}>{open ? "收起" : "展开全文"}</Text>
-      </Pressable>
-    </View>
-  );
-}
-
 export function LeaderTurnView({ item, theme, renderText, onPreviewImage, onLinkPress }: ViewProps) {
   const interceptLink = (event: ClickEvent) => {
     const href = event.target?.closest?.("a[href]")?.getAttribute("href");
@@ -64,7 +49,7 @@ export function LeaderTurnView({ item, theme, renderText, onPreviewImage, onLink
     <View style={styles.stack}>
       {turnParts(item).map((part, index) => {
         if (part.kind === "image") return <LocalImage key={index} part={part} theme={theme} onPreview={onPreviewImage} />;
-        return <CollapsibleText key={index} text={part.text} theme={theme} renderText={renderText} />;
+        return <React.Fragment key={index}>{renderText(part.text)}</React.Fragment>;
       })}
     </View>
   );
@@ -77,8 +62,6 @@ export function LeaderTurnView({ item, theme, renderText, onPreviewImage, onLink
 const styles = StyleSheet.create({
   stack: { gap: 6 },
   imageError: { fontSize: 12, lineHeight: 18 },
-  collapsed: { maxHeight: COLLAPSED_HEIGHT, overflow: "hidden" },
-  expand: { fontSize: 13, fontWeight: "600", paddingVertical: 4 },
   imageBox: { height: 180, borderWidth: 1, borderRadius: 8, overflow: "hidden", alignSelf: "flex-start", minWidth: 120 },
   image: { height: 180, width: 280 },
 });

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { isLongText, liftLocalImages, turnParts } from "../client/leader-turn-parts.ts";
+import { liftLocalImages, turnParts } from "../client/leader-turn-parts.ts";
 
 test("lifts only local image references out of the markdown", () => {
   const { text, images } = liftLocalImages("a ![shot](/tmp/x%20y/a.png) b ![w](https://h/i.png) ![d](data:image/png;base64,AA)");
@@ -14,10 +14,4 @@ test("builds ordered parts from the turn, falling back to the last message", () 
   assert.deepEqual(parts.map((p) => p.kind), ["text", "image"]);
   const turn = turnParts({ lastLeaderMessage: "x", leaderTurn: [{ type: "text", text: "one ![s](/a/b.png)" }] });
   assert.deepEqual(turn.map((p) => p.kind), ["text", "image"]);
-});
-
-test("long messages are collapsed by length or line count", () => {
-  assert.equal(isLongText("short"), false);
-  assert.equal(isLongText("x".repeat(800)), true);
-  assert.equal(isLongText(Array(20).fill("l").join("\n")), true);
 });

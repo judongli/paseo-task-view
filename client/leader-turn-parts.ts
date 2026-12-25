@@ -30,9 +30,3 @@ export function turnParts(item: Pick<SecretaryInboxItem, "leaderTurn" | "lastLea
   }
   return parts;
 }
-
-export const COLLAPSE_CHARS = 700;
-export const COLLAPSE_LINES = 14;
-export function isLongText(text: string): boolean {
-  return text.length > COLLAPSE_CHARS || text.split("\n").length > COLLAPSE_LINES;
-}
