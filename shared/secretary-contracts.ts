@@ -141,6 +141,8 @@ export const secretaryInboxItemSchema = z.object({
   workspaceTitle: z.string(),
   projectDisplayName: z.string(),
   branch: z.string().nullable().default(null),
+  /** Leader workspace root; lets the client resolve file links in messages. */
+  workspaceDirectory: z.string().nullable().default(null),
   kind: secretaryInboxKindSchema,
   agentId: z.string().nullable().default(null),
   goalNodeId: z.string().nullable().default(null),
@@ -149,6 +151,14 @@ export const secretaryInboxItemSchema = z.object({
   plan: taskPlanSchema.nullable().default(null),
   lastUserMessage: z.string().nullable().default(null),
   lastLeaderMessage: z.string().nullable().default(null),
+  /** Newest Leader turn in order: prose plus one-line tool-call rows. Empty when unknown. */
+  leaderTurn: z.array(z.discriminatedUnion("type", [
+    z.object({ type: z.literal("text"), text: z.string() }),
+    z.object({
+      type: z.literal("tool"), name: z.string(), summary: z.string(),
+      status: z.enum(["running", "completed", "failed", "canceled"]),
+    }),
+  ])).default([]),
   reportSummary: z.string().nullable().default(null),
   reportScreenshots: z.array(reportScreenshotSchema).default([]),
   updatedAt: z.string().nullable().default(null),

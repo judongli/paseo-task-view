@@ -52,6 +52,36 @@ export function splitMarkdownAndUiBlocks(content: string): GenUiSegment[] {
 
 export const splitGenUi = splitMarkdownAndUiBlocks;
 
+/**
+ * A finished message whose last ui/app fence never closes would make the host
+ * RichMessage show "Building" forever. Relabel that one fence as plain text so
+ * it renders as a source code block.
+ */
+export function neutralizeUnfinishedBlocks(content: string): string {
+  let lineStart = 0;
+  let open: { marker: string; start: number; end: number; kind: boolean } | undefined;
+  for (const line of content.match(/[^\n]*\n|[^\n]+$/g) ?? []) {
+    const match = /^ {0,3}(`{3,}|~{3,})([^\r\n]*)/.exec(line);
+    if (match) {
+      const [whole, marker, tail] = match;
+      if (open) {
+        if (marker[0] === open.marker[0] && marker.length >= open.marker.length && !tail.trim()) open = undefined;
+      } else if (marker[0] !== "`" || !tail.includes("`")) {
+        const language = tail.trim().toLowerCase();
+        open = {
+          marker,
+          start: lineStart + whole.length - tail.length,
+          end: lineStart + whole.length,
+          kind: language === "app" || language === "ui" || language === "genui",
+        };
+      }
+    }
+    lineStart += line.length;
+  }
+  if (!open?.kind) return content;
+  return content.slice(0, open.start) + "text" + content.slice(open.end);
+}
+
 type Scalar = string | number | boolean | null;
 export type GenUiRecord = { [key: string]: GenUiValue };
 export type GenUiValue = Scalar | GenUiValue[] | GenUiRecord | GenUiNode | GenUiBinding;

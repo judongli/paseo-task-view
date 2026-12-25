@@ -92,6 +92,7 @@ import {
   getSecretaryAgendaFocusSeq,
   getSecretaryFocusSeq,
   getSecretaryScreenActive,
+  resolveWorkspaceLayout,
   setSecretaryScreenActive,
   subscribeSecretaryNav,
 } from "./secretary-nav-bridge";
@@ -113,7 +114,7 @@ import { FaceDots, LeaderCardFlip, type LeaderFeedHandle } from "./leader-card-f
 import { MemoLibraryView, type MemoLibraryHandle } from "./memo-library-view";
 import { TodoDocView, type TodoDocHandle } from "./todo-doc-view";
 import { MemoryDrawer } from "./memory-drawer";
-import { splitMarkdownAndUiBlocks } from "./genui-parser";
+import { neutralizeUnfinishedBlocks, splitMarkdownAndUiBlocks } from "./genui-parser";
 import { InlineGenUiBlock } from "./genui-standard";
 import { propsKey } from "paseo-plugin-genui/client/runtime";
 import {
@@ -122,6 +123,10 @@ import {
 } from "./secretary-layout-widths";
 import { SecretaryQuestionCard } from "./secretary-question-card";
 import { InlineAppBlock } from "./inline-app-block";
+import { LeaderTurnView } from "./leader-turn-view";
+import { openFilePreview } from "./open-file-preview";
+import { ImageLightbox } from "./image-lightbox";
+import { galleryFromSources, singleImage, type LightboxState } from "./image-lightbox-logic";
 
 const appFence = /^ {0,3}(?:`{3,}|~{3,})[^\S\r\n]*app\b/im;
 
@@ -159,14 +164,14 @@ function ChatRichText({ text, agentId, theme, onSend }: {
   ).Markdown;
 
   const segments = useMemo(
-    () => splitMarkdownAndUiBlocks(text),
+    () => splitMarkdownAndUiBlocks(neutralizeUnfinishedBlocks(text)),
     [text],
   );
   const renderMarkdown = (value: string, key?: number) => MarkdownComp
     ? <MarkdownComp key={key}>{value}</MarkdownComp>
     : <Text key={key} style={[styles.fallbackText, { color: theme.colors.foreground }]}>{value}</Text>;
   const content = RichMessageComp && !segments.length ? (
-    <RichMessageComp agentId={agentId ?? undefined}>{text}</RichMessageComp>
+    <RichMessageComp agentId={agentId ?? undefined}>{neutralizeUnfinishedBlocks(text)}</RichMessageComp>
   ) : segments.map((segment, index) => {
     if (segment.kind === "app") {
       if (Platform.OS !== "web") return renderMarkdown(segment.raw, index);
@@ -1612,7 +1617,8 @@ export function SecretaryScreen({ theme, navigation, variant = "screen", dockVis
   const [dispatchingItemId, setDispatchingItemId] = useState<string | null>(null);
   const [dispatchBusy, setDispatchBusy] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
-  const [lightbox, setLightbox] = useState<{ dataUrl: string; caption: string } | null>(null);
+  const [lightbox, setLightbox] = useState<LightboxState | null>(null);
+  const openLightbox = useCallback((dataUrl: string, caption: string) => setLightbox(singleImage(dataUrl, caption)), []);
 
   const focusComposer = useCallback(() => {
     const attempt = () => {
@@ -1776,7 +1782,11 @@ export function SecretaryScreen({ theme, navigation, variant = "screen", dockVis
       const src = target.src || target.getAttribute?.("src");
       if (!src) return;
       (e as { stopPropagation?: () => void }).stopPropagation?.();
-      setLightbox({ dataUrl: src, caption: target.alt || "" });
+      const all = Array.from(
+        (el as unknown as { querySelectorAll(selector: string): ArrayLike<{ src?: string; alt?: string }> })
+          .querySelectorAll("img"),
+      ).map((img) => ({ src: img.src ?? "", alt: img.alt ?? "" }));
+      setLightbox(galleryFromSources(all, src));
     };
     el.addEventListener("click", onClick);
     return () => {
@@ -2884,7 +2894,7 @@ export function SecretaryScreen({ theme, navigation, variant = "screen", dockVis
             setLeftTab("notes");
             memoLibrary.current?.open(copy.id);
           }}
-          onPreviewImage={(dataUrl, caption) => setLightbox({ dataUrl, caption })}
+          onPreviewImage={openLightbox}
         />
       </View>
       <View style={[styles.memoLibrarySlot, leftTab !== "notes" && styles.hiddenPane]}>
@@ -2893,7 +2903,7 @@ export function SecretaryScreen({ theme, navigation, variant = "screen", dockVis
           theme={theme}
           onDocumentsChange={setMemoDocs}
           onEditingChange={setMemoEditing}
-          onPreviewImage={(dataUrl, caption) => setLightbox({ dataUrl, caption })}
+          onPreviewImage={openLightbox}
         />
       </View>
     </View>
@@ -3709,11 +3719,23 @@ export function SecretaryScreen({ theme, navigation, variant = "screen", dockVis
                               ) : null}
 
                               {leaderReply ? (
-                                <ChatRichText
-                                  text={leaderReply}
-                                  agentId={item.agentId}
+                                <LeaderTurnView
+                                  item={item}
                                   theme={theme}
-                                  onSend={item.agentId && !sending ? (text) => handleInlineSend(text, item) : undefined}
+                                  onPreviewImage={openLightbox}
+                                  onLinkPress={(href) => openFilePreview(
+                                    href,
+                                    { id: item.workspaceId, directory: item.workspaceDirectory },
+                                    { layoutFor: resolveWorkspaceLayout, openWorkspace: openWorkspaceById },
+                                  )}
+                                  renderText={(text) => (
+                                    <ChatRichText
+                                      text={text}
+                                      agentId={item.agentId}
+                                      theme={theme}
+                                      onSend={item.agentId && !sending ? (reply) => handleInlineSend(reply, item) : undefined}
+                                    />
+                                  )}
                                 />
                               ) : null}
                             </View>
@@ -4518,7 +4540,7 @@ export function SecretaryScreen({ theme, navigation, variant = "screen", dockVis
                             >
                               <Pressable
                                 onPress={() =>
-                                  setLightbox({ dataUrl: img.dataUrl, caption: "粘贴图片预览" })
+                                  openLightbox(img.dataUrl, "粘贴图片预览")
                                 }
                               >
                                 <Image
@@ -4806,34 +4828,8 @@ export function SecretaryScreen({ theme, navigation, variant = "screen", dockVis
         </View>
       )}
 
-      {/* Clean Full-Screen Image Lightbox (zero nested Modal!) */}
       {lightbox ? (
-        <Pressable
-          onPress={() => setLightbox(null)}
-          style={[
-            styles.lightboxBackdrop,
-            {
-              position: "fixed",
-              top: 0,
-              left: 0,
-              right: 0,
-              bottom: 0,
-              zIndex: 200,
-            } as never,
-          ]}
-        >
-          <View style={styles.lightboxInner}>
-            <Image
-              source={{ uri: lightbox.dataUrl }}
-              resizeMode="contain"
-              style={styles.lightboxImg}
-            />
-            {lightbox.caption ? (
-              <Text style={styles.lightboxCaption}>{lightbox.caption}</Text>
-            ) : null}
-            <Text style={styles.lightboxHint}>点击任意处关闭</Text>
-          </View>
-        </Pressable>
+        <ImageLightbox state={lightbox} onChange={setLightbox} onClose={() => setLightbox(null)} />
       ) : null}
       <MemoryDrawer open={memoryOpen} theme={theme} onClose={() => setMemoryOpen(false)} />
     </View>

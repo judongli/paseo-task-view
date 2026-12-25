@@ -36,7 +36,7 @@ import { MEMORY_DREAM_LABEL, MemoryDream } from "./server/memory-dream";
 import { connectLocalDreamPaseo } from "./server/local-dream-paseo";
 import { questionsByWorkspace, respondToQuestion } from "./server/secretary-questions";
 import { runReflow, TaskReflow } from "./server/task-reflow";
-import { readTimelineMessage, readTimelineType } from "./server/timeline-utils";
+import { readLeaderTurn, readTimelineMessage, readTimelineType, type LeaderTurnBlock } from "./server/timeline-utils";
 import {
   isActiveSecretaryWorkspace,
   isSecretaryRootWorkspace,
@@ -947,13 +947,13 @@ export default function contribute(server: PluginServerContext) {
   // Idle workspaces can number in the hundreds. A directory change invalidates
   // the quiet probe, but is never itself evidence of a reply.
   type Tail = { lastLeaderMessage: string | null; lastAssistantTimestamp: string | null;
-    lastUserMessage: string | null; timelineUserAt: string | null };
+    lastUserMessage: string | null; timelineUserAt: string | null; leaderTurn: LeaderTurnBlock[] };
   const quietProbes = new Map<string, { revision: string; expires: number; tail: Tail }>();
   const timelineReads = new Map<string, Promise<readonly unknown[]>>();
   async function leaderTail(paseo: PaseoApi, agentId: string) {
     const pending = timelineReads.get(agentId);
     if (pending) return pending;
-    const read = paseo.agents.ref(agentId).timeline.refetch({ direction: "tail", limit: 6, wholeTurns: true })
+    const read = paseo.agents.ref(agentId).timeline.refetch({ direction: "tail", limit: 40, wholeTurns: true })
       .then(page => page.entries ?? []);
     timelineReads.set(agentId, read);
     try {
@@ -1214,17 +1214,19 @@ export default function contribute(server: PluginServerContext) {
         let lastAssistantTimestamp: string | null = null;
         let lastUserMessage: string | null = null;
         let timelineUserAt: string | null = null;
+        let leaderTurn: LeaderTurnBlock[] = [];
         if (cached) {
-          ({ lastLeaderMessage, lastAssistantTimestamp, lastUserMessage, timelineUserAt } = cached);
+          ({ lastLeaderMessage, lastAssistantTimestamp, lastUserMessage, timelineUserAt, leaderTurn } = cached);
         } else if (leader) {
           try {
             const entries = await leaderTail(paseo, leader.id);
+            leaderTurn = readLeaderTurn(entries);
             for (let i = entries.length - 1; i >= 0; i--) {
               const message = readTimelineMessage(entries[i]);
               if (!message) continue;
               const { text, role, timestamp } = message;
               if (!lastLeaderMessage && role === "assistant") {
-                lastLeaderMessage = text.length > 16000 ? `${text.slice(0, 16000)}…` : text;
+                lastLeaderMessage = text.length > 60000 ? `${text.slice(0, 60000)}…` : text;
                 lastAssistantTimestamp = timestamp;
               } else if (!lastUserMessage && role === "user") {
                 timelineUserAt = timestamp;
@@ -1235,7 +1237,7 @@ export default function contribute(server: PluginServerContext) {
             if (quiet && leader.updatedAt) {
               quietProbes.set(leader.id, {
                 revision: leader.updatedAt, expires: Date.now() + 30_000,
-                tail: { lastLeaderMessage, lastAssistantTimestamp, lastUserMessage, timelineUserAt },
+                tail: { lastLeaderMessage, lastAssistantTimestamp, lastUserMessage, timelineUserAt, leaderTurn },
               });
             }
           } catch {
@@ -1280,6 +1282,7 @@ export default function contribute(server: PluginServerContext) {
           workspaceTitle: ws.title?.trim() || ws.name || ws.projectDisplayName,
           projectDisplayName: ws.projectDisplayName,
           branch: (ws as { branch?: string | null }).branch ?? null,
+          workspaceDirectory: ws.workspaceDirectory ?? null,
           kind,
           agentId: leader?.id ?? null,
           goalNodeId,
@@ -1289,6 +1292,7 @@ export default function contribute(server: PluginServerContext) {
           plan: fullPlan,
           lastUserMessage,
           lastLeaderMessage,
+          leaderTurn: lastLeaderMessage && leaderTurn.some((block) => block.type === "text") ? leaderTurn : [],
           lastLeaderMessageAt: lastAssistantTimestamp,
           reportSummary,
           reportScreenshots,
