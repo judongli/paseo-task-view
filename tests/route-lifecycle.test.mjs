@@ -772,7 +772,9 @@ test("task_map_plan requires steps with replanFrom and create reports superseded
   const { invoke } = await fixture(t);
   const first = await invoke("task_map_create", thingInput);
   const { thingId } = first.structuredContent;
-  assert.throws(() => createPlanAgentTools(new RouteStore(os.tmpdir())).find((x) => x.name === "task_map_plan").input.parse({ thingId, replanFrom: "s1" }));
+  const missingSteps = await invoke("task_map_plan", { thingId, replanFrom: "s1" });
+  assert.equal(missingSteps.isError, true);
+  assert.match(missingSteps.text, /replanFrom 需要同时给出新的路线 steps/);
   const second = await invoke("task_map_create", { ...thingInput, title: "Replacement", supersedes: [thingId] });
   assert.equal(second.structuredContent.supersededCount, 1);
   assert.match(second.text, /已同步收起 1 件被取代的旧事/);

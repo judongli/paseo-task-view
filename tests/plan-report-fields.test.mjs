@@ -429,71 +429,32 @@ test("wide focus warning checks both ratio (w > 0.6) and estimated pixel width (
   assert.deepEqual(thing.report.screenshots[4].focus, { x: 0.1, y: 0.1, w: 0.6, h: 0.2 });
 });
 
-test("MCP tool JSON schemas expose all report fields and descriptions", async (t) => {
-  const { tools } = await fixture(t);
-  const focusChecks = (focusProps) => {
-    assert.match(focusProps.description, /locator\.boundingBox\(\)/);
-    assert.match(focusProps.description, /window\.scrollX/);
-    assert.match(focusProps.description, /window\.scrollY/);
-    assert.match(focusProps.description, /同一时刻量取/);
-    assert.match(focusProps.description, /600 CSS px/);
-    assert.match(focusProps.description, /45%/);
-    assert.match(focusProps.description, /DPR/);
-  };
-
+test("task_map tools advertise lean schemas and the Leader prompt carries the field rules", async (t) => {
+  const { tools, invoke } = await fixture(t);
+  // The wire schema keeps nested shapes out of the host's tool list; they live in the prompt.
   const createSchema = z.toJSONSchema(tools.get("task_map_create").input, { io: "input" });
-  const createCriterionProps = createSchema.properties.acceptanceCriteria.items.properties;
-  assert.match(createCriterionProps.text.description, /大白话短句（20 字以内）/);
-  assert.ok(createCriterionProps.description);
-  assert.ok(createCriterionProps.howToVerify);
-  const previewShotProps = createSchema.properties.preview.properties.screenshots.items.properties;
-  assert.ok(previewShotProps.criterionIds);
-  assert.ok(previewShotProps.focus);
-  focusChecks(previewShotProps.focus);
-  assert.match(createSchema.properties.method.description, /明确不做：/);
-  // Each route step carries its own acceptance points with the same field docs.
-  const stepProps = createSchema.properties.steps.items.properties;
-  assert.ok(stepProps.handoff);
-  assert.ok(stepProps.assignments);
-  assert.ok(stepProps.waitingOnUser);
-  assert.ok(stepProps.acceptanceCriteria.items.properties.howToVerify);
-  assert.match(stepProps.acceptanceCriteria.items.properties.text.description, /大白话短句（20 字以内）/);
-
-  const planSchema = z.toJSONSchema(tools.get("task_map_plan").input, { io: "input" });
-  assert.match(planSchema.properties.method.description, /明确不做：/);
-  assert.match(planSchema.properties.acceptanceCriteria.items.properties.text.description, /大白话短句（20 字以内）/);
-  assert.ok(planSchema.properties.acceptanceCriteria.items.properties.howToVerify);
-  assert.ok(planSchema.properties.replanFrom);
-
-  const stepSchema = z.toJSONSchema(tools.get("task_map_step").input, { io: "input" });
-  const stepShotProps = stepSchema.properties.screenshots.items.properties;
-  assert.ok(stepShotProps.criterionIds);
-  assert.ok(stepShotProps.focus);
-  focusChecks(stepShotProps.focus);
-  assert.match(stepSchema.properties.screenshots.description, /按验收点分组关联（criterionIds）.*caption 写 15 字内/);
-  assert.match(stepShotProps.caption.description, /15 字以内/);
-  assert.ok(stepSchema.properties.leftovers);
-  assert.match(stepSchema.properties.leftovers.description, /空数组 \[\]/);
-
-  const submitSchema = z.toJSONSchema(tools.get("task_map_submit_review").input, { io: "input" });
-  const submitReportProps = submitSchema.properties.report.properties;
-  assert.ok(submitReportProps.leftovers);
-  assert.ok(submitReportProps.screenshots.items.properties.criterionIds);
-  assert.ok(submitReportProps.screenshots.items.properties.focus);
-  assert.match(submitReportProps.summary.description, /第一句就是一句话结论/);
-  assert.match(submitReportProps.screenshots.description, /按验收点分组关联（criterionIds）.*caption 写 15 字内/);
-  assert.match(submitReportProps.screenshots.items.properties.caption.description, /15 字以内/);
-  assert.match(submitReportProps.screenshots.items.properties.focus.description, /locator\.boundingBox\(\)/);
-  assert.match(submitReportProps.leftovers.description, /必须提供 leftovers/);
-  assert.match(submitReportProps.leftovers.description, /空数组 \[\]/);
-  const submitDesc = tools.get("task_map_submit_review").description;
-  assert.match(submitDesc, /必须提供 report\.leftovers/);
-  assert.match(submitDesc, /600 CSS px/);
-  assert.match(submitDesc, /按验收点分组关联（criterionIds.*caption 写 15 字内/);
-  assert.doesNotMatch(submitDesc, /自动播放|演示/);
+  assert.deepEqual(Object.keys(createSchema.properties).sort(), [
+    "acceptanceCriteria", "goal", "method", "parentThingId", "preview", "steps", "summary", "supersedes", "title",
+  ]);
+  assert.equal(createSchema.properties.steps.items.type, "object");
+  assert.equal(createSchema.properties.steps.items.properties?.title, undefined);
 
   const leaderPrompt = buildLeaderSystemPrompt();
   assert.match(leaderPrompt, /大白话短句，20 字以内/);
   assert.match(leaderPrompt, /按验收点分组关联 criterionIds.*caption 写 15 字内/);
   assert.doesNotMatch(leaderPrompt, /自动播放|演示/);
+  assert.match(leaderPrompt, /### 进展图工具字段速查/);
+  for (const pattern of [
+    /locator\.boundingBox\(\)/, /window\.scrollX/, /window\.scrollY/, /同一时刻量取/, /600 CSS px/, /45%/, /DPR/,
+    /howToVerify/, /handoff/, /assignments/, /waitingOnUser/, /replanFrom/, /明确不做：/,
+    /leftovers 必须提供/, /空数组 \[\]/,
+  ]) assert.match(leaderPrompt, pattern);
+
+  // Nested fields are still validated, with errors a model can act on.
+  const bad = await invoke("task_map_create", {
+    title: "t", goal: "g", acceptanceCriteria: [{ text: "" }], steps: [{ title: "s" }],
+  });
+  assert.equal(bad.isError, true);
+  assert.match(bad.text, /参数不合法/);
+  assert.match(bad.text, /acceptanceCriteria\.0\.text/);
 });

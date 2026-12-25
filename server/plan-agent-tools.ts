@@ -16,6 +16,17 @@ import {
   type RouteBook,
   type Thing,
 } from "../shared/route-contracts";
+import {
+  closeWireSchema,
+  createWireSchema,
+  decideWireSchema,
+  getWireSchema,
+  parseToolInput,
+  planWireSchema,
+  stepWireSchema,
+  submitReviewWireSchema,
+} from "../shared/task-map-wire";
+import { SCREENSHOT_FOCUS_DESCRIPTION } from "../shared/plan-contracts";
 import { SECRETARY_ROLE_LABEL, SECRETARY_ROLE_VALUE } from "../shared/secretary-contracts";
 import { runReflow, type TaskReflow } from "./task-reflow";
 import { buildTaskMapDigest } from "./task-map-digest";
@@ -86,8 +97,22 @@ export function buildLeaderSystemPrompt(_profiles: readonly OfficialAgentProfile
     "可逆的小取舍按你的推荐直接做，回复里一句话告知「按 X 做了，不对就说」；只有方向性取舍、不可逆或对外的操作、验收才问用户，问的时候一次问完、附选项和推荐，别把推测当事实、别添新门槛，并把要等的事写在对应步骤的 waitingOnUser 上，用户答复后清掉。",
     "用户漏答或只答了一部分，只追问剩下的未决项，别把建议或沉默当成同意；已解决、已收掉或用户明确暂缓的事别再催；不在进展图上的小事不追不催，用户想知道卡在哪会直接问或看进展图。",
     "",
-    "方案模板：目标 goal → 效果预览 preview（截图、示意图、样例输出或可渲染的 app/ui 块，图和块的渲染截图存 screenshots 并标注 criterionIds/focus；Playwright 量取 focus 时须与截图同一时刻、截图前不再滚动或改布局，整窗用 box/viewport，fullPage 须加滚动偏移 (box.x+window.scrollX)/scrollWidth、(box.y+window.scrollY)/scrollHeight；focus 要框证明点本身，比如那段文字、按钮或卡片，不要框整行的布局容器，宽度尽量不超过约 600 CSS px 或截图宽度的 45%，证据本身就很宽时改用 element 截图或拆成多张，样例存 summary）→ 做法 method（使用真实换行和 Markdown 列表，不要写字面 `\\n`）→ 验收标准 acceptanceCriteria（验收点标题 text 写成大白话短句，20 字以内，让用户一看就懂，比如「点重命名后能直接改名」，技术细节、数字、文件名放进 description 或 evidence；每条写 1–2 句大白话 description，人工项写 2–4 步 howToVerify）→ 明确不做什么（写入 method，单独一段以「明确不做：」开头）。",
-    "验收报告模板：一句话结论（report.summary 第一句即结论，要短）→ 真实效果证据（report.screenshots 按验收点分组关联 criterionIds，caption 写 15 字内，长解释放验收标准 evidence；focus 须与截图同一时刻量取，fullPage 须加 window.scrollX/window.scrollY 偏移，只框证明点本身且宽度尽量不超过约 600 CSS px 或截图宽度的 45%，过宽时改用 element 截图或拆分多张；辅以真实发出的消息或命令输出），逐条对照方案预览 → 遗留问题（必须提供 report.leftovers，逐条列出，没有遗留就给空数组 []，不要写进 summary）。",
+    "方案模板：目标 goal → 效果预览 preview（截图、示意图、样例输出或可渲染的 app/ui 块，图和块的渲染截图存 screenshots 并标注 criterionIds/focus，样例存 summary）→ 做法 method（使用真实换行和 Markdown 列表，不要写字面 `\\n`）→ 验收标准 acceptanceCriteria（验收点标题 text 写成大白话短句，20 字以内，让用户一看就懂，比如「点重命名后能直接改名」，技术细节、数字、文件名放进 description 或 evidence；每条写 1–2 句大白话 description，人工项写 2–4 步 howToVerify）→ 明确不做什么（写入 method，单独一段以「明确不做：」开头）。",
+    "验收报告模板：一句话结论（report.summary 第一句即结论，要短）→ 真实效果证据（report.screenshots 按验收点分组关联 criterionIds，caption 写 15 字内，长解释放验收标准 evidence；辅以真实发出的消息或命令输出），逐条对照方案预览 → 遗留问题（必须提供 report.leftovers，逐条列出，没有遗留就给空数组 []，不要写进 summary）。",
+    "",
+    "### 进展图工具字段速查",
+    "task_map_* 工具的嵌套参数在工具 schema 里不展开，按下面写；写错会收到逐字段的报错，照提示改了重试。",
+    "- 验收点 criterion：{ id?, text, kind?: \"auto\"|\"manual\", description?, howToVerify?: string[] }。",
+    "- 步骤 step：{ id?（已有 ID 表示修改该步）, title（结果句）, handoff?, acceptanceCriteria?: criterion[]（至少一条）, assignments?: assignment[], waitingOnUser? }。",
+    "- 分工 assignment：{ title, workerAgentId?（空字符串或 null 表示不绑定）, status?: \"todo\"|\"doing\"|\"done\"|\"failed\" }；assignments 整体替换。",
+    "- 截图 screenshot：{ path（本地真实截图的绝对路径）, caption?, criterionIds?: string[], focus?: { x, y, w, h } 或省略/null }。",
+    `- focus：${SCREENSHOT_FOCUS_DESCRIPTION}`,
+    "- 预览 preview：{ summary?, screenshots?: screenshot[] }，两者至少给一个；task_map_plan 传 preview=null 清除预览。",
+    "- task_map_create：必填 title、goal、acceptanceCriteria（至少一条）、steps（至少一步）；可选 method、preview、summary、supersedes: string[]、parentThingId（null 表示无）。",
+    "- task_map_plan：thingId 外全可选；steps 不带 replanFrom 时按 ID 增改（新 ID 追加到末尾），带 replanFrom 时必须同时给出新路线 steps，reason 写换做法的原因；已验收的事不能修改。",
+    "- task_map_step：stepId 必填；action=start/complete/fail，只改分工或 waitingOnUser 时可省略。complete 必填 summary（一句话结论），criteriaResults: [{ id, passed, evidence? }] 逐条给结果和证据，可附 evidence、screenshots、leftovers；全部验收点通过且有证据才算完成。fail 带 reason。waitingOnUser、evidence、reason 传 null 或空字符串清除。",
+    "- task_map_submit_review：criteriaResults: [{ id, passed, evidence? }] 逐条对照这件事的验收标准，自动项须通过并附证据，人工项 passed=false 并附真实自验证据；report: { summary, screenshots?: screenshot[], leftovers: string[] }，leftovers 必须提供。",
+    "- task_map_close：thingId 必填；收起带 reason（superseded 被新事取代 / dropped 确定不做 / paused 用户说先放着），恢复传 reopen=true。",
     "",
     "### Worker 选型与调度规则",
     "**每次派发 Worker 前必须先调用 `list_profiles`**，实时获取用户当前配置的可用 Worker 列表、各自职责说明（`notes`）与实时额度（`usage`），不得凭记忆或猜测选用模型：",
@@ -155,7 +180,7 @@ export const leaderMessageSecretaryTool = defineAgentTool({
     }
   },
 });
-const thingId = z.string().trim().min(1).optional().describe("目标事的 ID，默认当前焦点。同时推进多件事时请始终指定。");
+const thingId = z.string().trim().min(1).optional();
 
 function formatWarningsSuffix(warnings: readonly string[]): string {
   return warnings.length ? `\n警告：\n${warnings.map((w) => `- ${w}`).join("\n")}` : "";
@@ -197,10 +222,13 @@ export function createPlanAgentTools(store: RouteStore, reflow?: TaskReflow): Ag
   const getTool = defineAgentTool({
     name: "task_map_get",
     title: "读取任务进展图",
-    description: "读取台账（每件事一行：状态、第几步、等你）和选中那件事的完整路线。指定 thingId 可查看其他事，不改变焦点。",
-    input: z.object({ thingId }),
-    async execute(input, { agent, paseo }) {
+    description: "读取台账和选中那件事的完整路线。",
+    input: getWireSchema,
+    async execute(rawInput, { agent, paseo }) {
       if (!agent.workspaceId) return noWorkspace;
+      const parsed = parseToolInput(z.object({ thingId }), rawInput);
+      if (!parsed.ok) return { text: parsed.text, isError: true as const };
+      const input = parsed.value;
       try {
         const rootId = await resolveTaskRootWorkspaceId(paseo, agent.workspaceId);
         const book = await store.getBook(rootId);
@@ -229,11 +257,13 @@ export function createPlanAgentTools(store: RouteStore, reflow?: TaskReflow): Ag
   const createTool = defineAgentTool({
     name: "task_map_create",
     title: "创建一件事",
-    description:
-      "方案定了，每个独立需求新建一件事：目标 goal、方案 method（真实换行和 Markdown 列表，不要写字面 \\n；「明确不做」单独一段以「明确不做：」开头）、预览 preview（screenshots 标注 criterionIds 及可选 0–1 归一化 focus）、验收标准 acceptanceCriteria（每条写 1–2 句大白话 description，人工项写 2–4 步 howToVerify），以及有序步骤 steps（默认一条链，每步写成结果句、写清 handoff 交出什么、至少一条验收点；并行的活放进该步 assignments）。同一件事验收前用 task_map_plan 在原事上改；验收通过后接着做才新开并传 parentThingId（仅关联历史）。新方案取代旧方案时传 supersedes，旧的会立即收起。",
-    input: createThingInputSchema,
-    async execute(input, { agent, paseo }) {
+    description: "新建一件事：目标、方案、预览、验收标准和有序步骤。",
+    input: createWireSchema,
+    async execute(rawInput, { agent, paseo }) {
       if (!agent.workspaceId) return noWorkspace;
+      const parsed = parseToolInput(createThingInputSchema, rawInput);
+      if (!parsed.ok) return { text: parsed.text, isError: true as const };
+      const input = parsed.value;
       try {
         const rootId = await resolveTaskRootWorkspaceId(paseo, agent.workspaceId);
         const warnings: string[] = [];
@@ -261,11 +291,13 @@ export function createPlanAgentTools(store: RouteStore, reflow?: TaskReflow): Ag
   const planTool = defineAgentTool({
     name: "task_map_plan",
     title: "规划或调整路线",
-    description:
-      "同一件事验收前都在原事上改：目标、方案、验收标准、summary（现在怎样）、预览，以及步骤。steps 按 ID 增改（新 ID 追加到路线末尾）；换做法用 `replanFrom: stepId`——保留此前的脚印，从该步起整段换成 steps 里的新路线，系统自动记一条决定（可用 reason 写原因）。method 使用真实换行和 Markdown 列表，「明确不做」单独一段以「明确不做：」开头。已验收的事不能修改。",
-    input: planThingInputSchema,
-    async execute(input, { agent, paseo }) {
+    description: "在原事上改目标、方案、预览、验收标准、现状和路线；换做法用 replanFrom。",
+    input: planWireSchema,
+    async execute(rawInput, { agent, paseo }) {
       if (!agent.workspaceId) return noWorkspace;
+      const parsed = parseToolInput(planThingInputSchema, rawInput);
+      if (!parsed.ok) return { text: parsed.text, isError: true as const };
+      const input = parsed.value;
       try {
         const rootId = await resolveTaskRootWorkspaceId(paseo, agent.workspaceId);
         const warnings: string[] = [];
@@ -294,11 +326,13 @@ export function createPlanAgentTools(store: RouteStore, reflow?: TaskReflow): Ag
   const stepTool = defineAgentTool({
     name: "task_map_step",
     title: "推进一个步骤",
-    description:
-      "action=start 开始这一步；action=complete 完成：summary 必填（一句话结论，要短），criteriaResults 逐条给结果和 evidence，可附 evidence、screenshots、leftovers；全部验收点通过且有证据才算完成，否则保持进行中并列出缺项；action=fail 标记失败（reason）。也可只改分工 assignments（整体替换，同一步里并行的几份活，每份可绑定 workerAgentId）或 waitingOnUser（一句话写在等用户什么，传 null 清除）。",
-    input: stepActionInputSchema,
-    async execute(input, { agent, paseo }) {
+    description: "推进一个步骤：start / complete（带结论和证据）/ fail；也可只改分工或 waitingOnUser。",
+    input: stepWireSchema,
+    async execute(rawInput, { agent, paseo }) {
       if (!agent.workspaceId) return noWorkspace;
+      const parsed = parseToolInput(stepActionInputSchema, rawInput);
+      if (!parsed.ok) return { text: parsed.text, isError: true as const };
+      const input = parsed.value;
       try {
         const rootId = await resolveTaskRootWorkspaceId(paseo, agent.workspaceId);
         const outcome = await store.stepAction(rootId, input);
@@ -331,10 +365,13 @@ export function createPlanAgentTools(store: RouteStore, reflow?: TaskReflow): Ag
   const decideTool = defineAgentTool({
     name: "task_map_decide",
     title: "记一条决定",
-    description: "把聊天里定下的方向或取舍按时间记在这件事上，可挂到当时所处的步骤。图上没有的不算定。",
-    input: decideInputSchema,
-    async execute(input, { agent, paseo }) {
+    description: "把聊天里定下的方向或取舍记在这件事上，可挂到某一步。",
+    input: decideWireSchema,
+    async execute(rawInput, { agent, paseo }) {
       if (!agent.workspaceId) return noWorkspace;
+      const parsed = parseToolInput(decideInputSchema, rawInput);
+      if (!parsed.ok) return { text: parsed.text, isError: true as const };
+      const input = parsed.value;
       try {
         const rootId = await resolveTaskRootWorkspaceId(paseo, agent.workspaceId);
         const { book, thing } = await store.decide(rootId, input);
@@ -351,11 +388,13 @@ export function createPlanAgentTools(store: RouteStore, reflow?: TaskReflow): Ag
   const submitReviewTool = defineAgentTool({
     name: "task_map_submit_review",
     title: "提交验收报告",
-    description:
-      "所有步骤完成后，按这件事的每条验收标准提交 criteriaResults。自动项须通过并附 evidence，人工项填 passed: false 并附真实自验 evidence 供用户把关。report.summary 第一句就是一句话结论（要短），必须提供 report.leftovers（遗留问题逐条列出，没有遗留就给 []，不要再写进 summary）。report.screenshots 按验收点分组关联（criterionIds，使用不同文件路径），caption 写 15 字内（不要写成长解释，解释放在验收标准的 evidence 里）；每张可附可选 focus（0–1 归一化关键区域；Playwright 的 locator.boundingBox() 返回相对当前视口坐标，整窗截图用 box 除 viewport 宽高，fullPage 截图必须先加滚动偏移 x = (box.x + window.scrollX) / scrollWidth、y = (box.y + window.scrollY) / scrollHeight，element 截图不需要 focus，不要用图片像素除；截图前不要再滚动或改变布局，focus 要和截图同一时刻量取；focus 要框证明点本身，比如那段文字、按钮或卡片，不要框整行的布局容器，宽度尽量不超过约 600 CSS px，或截图宽度的 45%，证据本身就很宽时，改用 element 截图，或者拆成几张截图分别标注）。",
-    input: submitThingReviewInputSchema,
-    async execute(input, { agent, paseo }) {
+    description: "所有步骤完成后提交验收报告：逐条验收结果 criteriaResults 和 report。",
+    input: submitReviewWireSchema,
+    async execute(rawInput, { agent, paseo }) {
       if (!agent.workspaceId) return noWorkspace;
+      const parsed = parseToolInput(submitThingReviewInputSchema, rawInput);
+      if (!parsed.ok) return { text: parsed.text, isError: true as const };
+      const input = parsed.value;
       try {
         const rootId = await resolveTaskRootWorkspaceId(paseo, agent.workspaceId);
         const { book, thing, gaps, warnings } = await store.submitReview(rootId, input, agent.id);
@@ -389,11 +428,13 @@ export function createPlanAgentTools(store: RouteStore, reflow?: TaskReflow): Ag
   const closeTool = defineAgentTool({
     name: "task_map_close",
     title: "收起或恢复一件事",
-    description:
-      "把一件事收起（带 reason）或恢复（reopen: true）。收起保留全部步骤、决定与报告、不再计入待办，但事情要有明确的结局：superseded＝旧方案被新事取代（开新事时直接用 task_map_create 的 supersedes 一步到位）；dropped＝确认不做了；paused＝用户明确说先放着（待办里以「暂缓」显示）。收起后在回复里一句话告知用户，可随时恢复；恢复会自动清除 reason 和取代关系。",
-    input: closeThingInputSchema,
-    async execute(input, { agent, paseo }) {
+    description: "收起一件事（reason：superseded / dropped / paused）或恢复（reopen: true）。",
+    input: closeWireSchema,
+    async execute(rawInput, { agent, paseo }) {
       if (!agent.workspaceId) return noWorkspace;
+      const parsed = parseToolInput(closeThingInputSchema, rawInput);
+      if (!parsed.ok) return { text: parsed.text, isError: true as const };
+      const input = parsed.value;
       try {
         const rootId = await resolveTaskRootWorkspaceId(paseo, agent.workspaceId);
         const { book, thing } = await store.closeThing(rootId, input);
