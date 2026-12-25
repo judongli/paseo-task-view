@@ -261,6 +261,6 @@ const styles = StyleSheet.create({
   btn: { borderWidth: 1, borderRadius: 6, paddingHorizontal: 10, paddingVertical: 4 },
   btnText: { fontSize: 12, fontWeight: "500" },
   grid: { flexDirection: "row", flexWrap: "wrap", padding: 12, alignContent: "flex-start" },
-  tileCell: { width: "33.333%", minWidth: 320, flexGrow: 1, padding: 6 },
+  tileCell: { width: "33.333%", minWidth: 320, padding: 6 },
   center: { flex: 1, alignItems: "center", justifyContent: "center", padding: 40 },
 });
