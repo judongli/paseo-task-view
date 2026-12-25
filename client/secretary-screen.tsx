@@ -122,6 +122,7 @@ import {
 } from "./secretary-layout-widths";
 import { SecretaryQuestionCard } from "./secretary-question-card";
 import { InlineAppBlock } from "./inline-app-block";
+import { LeaderTurnView } from "./leader-turn-view";
 
 const appFence = /^ {0,3}(?:`{3,}|~{3,})[^\S\r\n]*app\b/im;
 
@@ -3709,11 +3710,18 @@ export function SecretaryScreen({ theme, navigation, variant = "screen", dockVis
                               ) : null}
 
                               {leaderReply ? (
-                                <ChatRichText
-                                  text={leaderReply}
-                                  agentId={item.agentId}
+                                <LeaderTurnView
+                                  item={item}
                                   theme={theme}
-                                  onSend={item.agentId && !sending ? (text) => handleInlineSend(text, item) : undefined}
+                                  onPreviewImage={(dataUrl, caption) => setLightbox({ dataUrl, caption })}
+                                  renderText={(text) => (
+                                    <ChatRichText
+                                      text={text}
+                                      agentId={item.agentId}
+                                      theme={theme}
+                                      onSend={item.agentId && !sending ? (reply) => handleInlineSend(reply, item) : undefined}
+                                    />
+                                  )}
                                 />
                               ) : null}
                             </View>

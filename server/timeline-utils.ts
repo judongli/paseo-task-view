@@ -66,3 +66,66 @@ export function truncateTimelineText(text: string, maxLength: number): string {
   const prefix = text.slice(0, maxLength - 1).replace(/[\uD800-\uDBFF]$/, "");
   return `${prefix}…`;
 }
+
+type ToolStatus = "running" | "completed" | "failed" | "canceled";
+export type LeaderTurnBlock =
+  | { type: "text"; text: string }
+  | { type: "tool"; name: string; summary: string; status: ToolStatus };
+
+const TOOL_SUMMARY_MAX = 80;
+const TURN_TEXT_MAX = 60_000;
+
+function oneLine(value: string, max = TOOL_SUMMARY_MAX): string {
+  return truncateTimelineText(value.replace(/\s+/g, " ").trim(), max);
+}
+
+/** Short, human-readable argument hint for a tool call row (tool name stays separate). */
+export function summarizeToolCall(item: unknown): { name: string; summary: string; status: ToolStatus } | null {
+  const record = asRecord(item);
+  if (!record || record.type !== "tool_call") return null;
+  const name = typeof record.name === "string" && record.name ? record.name : "tool";
+  const detail = asRecord(record.detail);
+  const str = (value: unknown) => (typeof value === "string" ? value : "");
+  let summary = "";
+  switch (detail?.type) {
+    case "shell": summary = str(detail.command); break;
+    case "read": case "edit": case "write": summary = str(detail.filePath); break;
+    case "search": summary = str(detail.query); break;
+    case "fetch": summary = str(detail.url); break;
+    case "sub_agent": summary = str(detail.description) || str(detail.subAgentType); break;
+    case "plain_text": summary = str(detail.label) || str(detail.text); break;
+    default: break;
+  }
+  const raw = record.status;
+  const status = raw === "running" || raw === "failed" || raw === "canceled" ? raw : "completed";
+  return { name, summary: oneLine(summary), status };
+}
+
+/**
+ * The newest assistant turn in order: prose and tool calls as one-line rows.
+ * Walks back to the last user message; consecutive text chunks are merged.
+ */
+export function readLeaderTurn(entries: readonly unknown[]): LeaderTurnBlock[] {
+  const blocks: LeaderTurnBlock[] = [];
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const item = asRecord(asRecord(entries[i])?.item);
+    const type = readTimelineType(item);
+    if (type === "user_message" || type === "user") break;
+    if (type === "tool_call") {
+      const tool = summarizeToolCall(item);
+      if (tool) blocks.push({ type: "tool", ...tool });
+    } else if (type === "assistant_message" || type === "assistant") {
+      const text = extractTimelineText(item);
+      if (text) blocks.push({ type: "text", text });
+    }
+  }
+  blocks.reverse();
+  const merged: LeaderTurnBlock[] = [];
+  for (const block of blocks) {
+    const last = merged.at(-1);
+    if (block.type === "text" && last?.type === "text") merged[merged.length - 1] = { type: "text", text: `${last.text}\n\n${block.text}` };
+    else merged.push(block);
+  }
+  return merged.map((block) => block.type === "text"
+    ? { type: "text", text: truncateTimelineText(block.text, TURN_TEXT_MAX) } : block);
+}
