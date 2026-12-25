@@ -141,6 +141,8 @@ export const secretaryInboxItemSchema = z.object({
   workspaceTitle: z.string(),
   projectDisplayName: z.string(),
   branch: z.string().nullable().default(null),
+  /** Leader workspace root; lets the client resolve file links in messages. */
+  workspaceDirectory: z.string().nullable().default(null),
   kind: secretaryInboxKindSchema,
   agentId: z.string().nullable().default(null),
   goalNodeId: z.string().nullable().default(null),

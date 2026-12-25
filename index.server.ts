@@ -1282,6 +1282,7 @@ export default function contribute(server: PluginServerContext) {
           workspaceTitle: ws.title?.trim() || ws.name || ws.projectDisplayName,
           projectDisplayName: ws.projectDisplayName,
           branch: (ws as { branch?: string | null }).branch ?? null,
+          workspaceDirectory: ws.workspaceDirectory ?? null,
           kind,
           agentId: leader?.id ?? null,
           goalNodeId,

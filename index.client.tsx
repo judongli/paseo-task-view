@@ -9,6 +9,7 @@ import { LeaderOverviewScreen } from "./client/leader-overview-screen";
 import {
   OVERVIEW_SCREEN_ID,
   registerSecretaryScreenOpener,
+  registerWorkspaceLayoutResolver,
   toggleOverviewScreen,
 } from "./client/secretary-nav-bridge";
 import { SidebarRoot } from "./client/sidebar-root";
@@ -42,6 +43,7 @@ export default function contribute(client: PluginClientContext) {
   const removeTaskMapComposer = registerTaskMapComposer(client);
   const getWorkspaceLayout = (workspaceId: string) =>
     getWorkspaceLayoutFromClient(client, workspaceId);
+  registerWorkspaceLayoutResolver(getWorkspaceLayout);
 
   const SidebarViewWrapper = (props: PluginSidebarViewProps) => (
     <SidebarRoot {...props} getWorkspaceLayout={getWorkspaceLayout} />
@@ -190,6 +192,7 @@ export default function contribute(client: PluginClientContext) {
     removeProgressMapPanel();
     removeSidebarView();
     removeOverviewScreen();
+    registerWorkspaceLayoutResolver(null);
     removeOverviewShortcut();
     registerSecretaryScreenOpener(null);
   };

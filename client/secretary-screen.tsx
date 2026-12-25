@@ -92,6 +92,7 @@ import {
   getSecretaryAgendaFocusSeq,
   getSecretaryFocusSeq,
   getSecretaryScreenActive,
+  resolveWorkspaceLayout,
   setSecretaryScreenActive,
   subscribeSecretaryNav,
 } from "./secretary-nav-bridge";
@@ -123,6 +124,7 @@ import {
 import { SecretaryQuestionCard } from "./secretary-question-card";
 import { InlineAppBlock } from "./inline-app-block";
 import { LeaderTurnView } from "./leader-turn-view";
+import { openFilePreview } from "./open-file-preview";
 import { ImageLightbox } from "./image-lightbox";
 import { galleryFromSources, singleImage, type LightboxState } from "./image-lightbox-logic";
 
@@ -3721,6 +3723,11 @@ export function SecretaryScreen({ theme, navigation, variant = "screen", dockVis
                                   item={item}
                                   theme={theme}
                                   onPreviewImage={openLightbox}
+                                  onLinkPress={(href) => openFilePreview(
+                                    href,
+                                    { id: item.workspaceId, directory: item.workspaceDirectory },
+                                    { layoutFor: resolveWorkspaceLayout, openWorkspace: openWorkspaceById },
+                                  )}
                                   renderText={(text) => (
                                     <ChatRichText
                                       text={text}

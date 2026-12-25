@@ -127,3 +127,14 @@ export function subscribeSecretaryNav(listener: Listener): () => void {
     listeners.delete(listener);
   };
 }
+
+type WorkspaceLayoutResolver = (workspaceId: string) => import("./layout-bridge").PluginWorkspaceLayoutHandle | null;
+let workspaceLayoutResolver: WorkspaceLayoutResolver | null = null;
+
+export function registerWorkspaceLayoutResolver(fn: WorkspaceLayoutResolver | null) {
+  workspaceLayoutResolver = fn;
+}
+
+export function resolveWorkspaceLayout(workspaceId: string) {
+  return workspaceLayoutResolver?.(workspaceId) ?? null;
+}

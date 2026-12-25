@@ -1,5 +1,5 @@
 import React, { useState, type ReactNode } from "react";
-import { ActivityIndicator, Image, Pressable, StyleSheet, Text, View } from "react-native";
+import { ActivityIndicator, Image, Platform, Pressable, StyleSheet, Text, View } from "react-native";
 import type { PluginTheme } from "@getpaseo/plugin";
 import type { SecretaryInboxItem } from "../shared/secretary-contracts";
 import { useReportImage } from "./acceptance-report";
@@ -12,6 +12,14 @@ type ViewProps = {
   theme: PluginTheme;
   renderText: (text: string) => ReactNode;
   onPreviewImage: (dataUrl: string, caption: string) => void;
+  /** Return true when the link was handled (a file opened); the host default is then suppressed. */
+  onLinkPress?: (href: string) => boolean;
+};
+
+type ClickEvent = {
+  target: { closest?: (selector: string) => { getAttribute(name: string): string | null } | null } | null;
+  preventDefault(): void;
+  stopPropagation(): void;
 };
 
 function ToolRow({ part, theme }: { part: Extract<TurnPart, { kind: "tool" }>; theme: PluginTheme }) {
@@ -55,8 +63,15 @@ function CollapsibleText({ text, theme, renderText }: { text: string; theme: Plu
   );
 }
 
-export function LeaderTurnView({ item, theme, renderText, onPreviewImage }: ViewProps) {
-  return (
+export function LeaderTurnView({ item, theme, renderText, onPreviewImage, onLinkPress }: ViewProps) {
+  const interceptLink = (event: ClickEvent) => {
+    const href = event.target?.closest?.("a[href]")?.getAttribute("href");
+    if (href && onLinkPress?.(href)) {
+      event.preventDefault();
+      event.stopPropagation();
+    }
+  };
+  const body = (
     <View style={styles.stack}>
       {turnParts(item).map((part, index) => {
         if (part.kind === "tool") return <ToolRow key={index} part={part} theme={theme} />;
@@ -65,6 +80,10 @@ export function LeaderTurnView({ item, theme, renderText, onPreviewImage }: View
       })}
     </View>
   );
+  // Capture before the host Markdown sees the click: it has no workspace for file links here.
+  return Platform.OS === "web" && onLinkPress
+    ? <div onClickCapture={interceptLink as never}>{body}</div>
+    : body;
 }
 
 const styles = StyleSheet.create({
