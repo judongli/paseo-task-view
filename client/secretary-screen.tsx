@@ -123,6 +123,8 @@ import {
 import { SecretaryQuestionCard } from "./secretary-question-card";
 import { InlineAppBlock } from "./inline-app-block";
 import { LeaderTurnView } from "./leader-turn-view";
+import { ImageLightbox } from "./image-lightbox";
+import { galleryFromSources, singleImage, type LightboxState } from "./image-lightbox-logic";
 
 const appFence = /^ {0,3}(?:`{3,}|~{3,})[^\S\r\n]*app\b/im;
 
@@ -1613,7 +1615,8 @@ export function SecretaryScreen({ theme, navigation, variant = "screen", dockVis
   const [dispatchingItemId, setDispatchingItemId] = useState<string | null>(null);
   const [dispatchBusy, setDispatchBusy] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
-  const [lightbox, setLightbox] = useState<{ dataUrl: string; caption: string } | null>(null);
+  const [lightbox, setLightbox] = useState<LightboxState | null>(null);
+  const openLightbox = useCallback((dataUrl: string, caption: string) => setLightbox(singleImage(dataUrl, caption)), []);
 
   const focusComposer = useCallback(() => {
     const attempt = () => {
@@ -1777,7 +1780,11 @@ export function SecretaryScreen({ theme, navigation, variant = "screen", dockVis
       const src = target.src || target.getAttribute?.("src");
       if (!src) return;
       (e as { stopPropagation?: () => void }).stopPropagation?.();
-      setLightbox({ dataUrl: src, caption: target.alt || "" });
+      const all = Array.from(
+        (el as unknown as { querySelectorAll(selector: string): ArrayLike<{ src?: string; alt?: string }> })
+          .querySelectorAll("img"),
+      ).map((img) => ({ src: img.src ?? "", alt: img.alt ?? "" }));
+      setLightbox(galleryFromSources(all, src));
     };
     el.addEventListener("click", onClick);
     return () => {
@@ -2885,7 +2892,7 @@ export function SecretaryScreen({ theme, navigation, variant = "screen", dockVis
             setLeftTab("notes");
             memoLibrary.current?.open(copy.id);
           }}
-          onPreviewImage={(dataUrl, caption) => setLightbox({ dataUrl, caption })}
+          onPreviewImage={openLightbox}
         />
       </View>
       <View style={[styles.memoLibrarySlot, leftTab !== "notes" && styles.hiddenPane]}>
@@ -2894,7 +2901,7 @@ export function SecretaryScreen({ theme, navigation, variant = "screen", dockVis
           theme={theme}
           onDocumentsChange={setMemoDocs}
           onEditingChange={setMemoEditing}
-          onPreviewImage={(dataUrl, caption) => setLightbox({ dataUrl, caption })}
+          onPreviewImage={openLightbox}
         />
       </View>
     </View>
@@ -3713,7 +3720,7 @@ export function SecretaryScreen({ theme, navigation, variant = "screen", dockVis
                                 <LeaderTurnView
                                   item={item}
                                   theme={theme}
-                                  onPreviewImage={(dataUrl, caption) => setLightbox({ dataUrl, caption })}
+                                  onPreviewImage={openLightbox}
                                   renderText={(text) => (
                                     <ChatRichText
                                       text={text}
@@ -4526,7 +4533,7 @@ export function SecretaryScreen({ theme, navigation, variant = "screen", dockVis
                             >
                               <Pressable
                                 onPress={() =>
-                                  setLightbox({ dataUrl: img.dataUrl, caption: "粘贴图片预览" })
+                                  openLightbox(img.dataUrl, "粘贴图片预览")
                                 }
                               >
                                 <Image
@@ -4814,34 +4821,8 @@ export function SecretaryScreen({ theme, navigation, variant = "screen", dockVis
         </View>
       )}
 
-      {/* Clean Full-Screen Image Lightbox (zero nested Modal!) */}
       {lightbox ? (
-        <Pressable
-          onPress={() => setLightbox(null)}
-          style={[
-            styles.lightboxBackdrop,
-            {
-              position: "fixed",
-              top: 0,
-              left: 0,
-              right: 0,
-              bottom: 0,
-              zIndex: 200,
-            } as never,
-          ]}
-        >
-          <View style={styles.lightboxInner}>
-            <Image
-              source={{ uri: lightbox.dataUrl }}
-              resizeMode="contain"
-              style={styles.lightboxImg}
-            />
-            {lightbox.caption ? (
-              <Text style={styles.lightboxCaption}>{lightbox.caption}</Text>
-            ) : null}
-            <Text style={styles.lightboxHint}>点击任意处关闭</Text>
-          </View>
-        </Pressable>
+        <ImageLightbox state={lightbox} onChange={setLightbox} onClose={() => setLightbox(null)} />
       ) : null}
       <MemoryDrawer open={memoryOpen} theme={theme} onClose={() => setMemoryOpen(false)} />
     </View>

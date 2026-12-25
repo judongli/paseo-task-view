@@ -1,4 +1,6 @@
 import { forwardRef, useCallback, useEffect, useImperativeHandle, useRef, useState } from "react";
+import { ImageLightbox } from "./image-lightbox";
+import { singleImage } from "./image-lightbox-logic";
 import { ActivityIndicator, Image, Modal, Pressable, StyleSheet, Text, View } from "react-native";
 import type { PluginTheme } from "@getpaseo/plugin";
 import { useRpc, useSubscription } from "@getpaseo/plugin/client";
@@ -168,25 +170,11 @@ export const TodoDocView = forwardRef<TodoDocHandle, Props>(function TodoDocView
         </View>
       )}
       {preview && (
-        <Modal visible transparent animationType="fade" onRequestClose={() => setPreview(null)}>
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel="关闭图片预览"
-            onPress={() => setPreview(null)}
-            style={[styles.preview, { backgroundColor: colors.surface0 }]}
-          >
-            <Image
-              accessibilityLabel={preview.alt || "待办图片"}
-              source={{ uri: preview.dataUrl }}
-              resizeMode="contain"
-              style={styles.previewImage}
-            />
-            {!!preview.alt && (
-              <Text style={[styles.emptyHint, { color: colors.foreground }]}>{preview.alt}</Text>
-            )}
-            <Text style={[styles.emptyHint, { color: colors.foregroundMuted }]}>点击关闭</Text>
-          </Pressable>
-        </Modal>
+        <ImageLightbox
+          state={singleImage(preview.dataUrl, preview.alt)}
+          onChange={() => {}}
+          onClose={() => setPreview(null)}
+        />
       )}
     </View>
   );
