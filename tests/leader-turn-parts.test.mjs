@@ -12,10 +12,8 @@ test("lifts only local image references out of the markdown", () => {
 test("builds ordered parts from the turn, falling back to the last message", () => {
   const parts = turnParts({ lastLeaderMessage: "hi ![s](/a/b.jpg)", leaderTurn: [] });
   assert.deepEqual(parts.map((p) => p.kind), ["text", "image"]);
-  const turn = turnParts({ lastLeaderMessage: "x", leaderTurn: [
-    { type: "text", text: "one" }, { type: "tool", name: "Read", summary: "/f", status: "completed" }, { type: "text", text: "two" },
-  ] });
-  assert.deepEqual(turn.map((p) => p.kind), ["text", "tool", "text"]);
+  const turn = turnParts({ lastLeaderMessage: "x", leaderTurn: [{ type: "text", text: "one ![s](/a/b.png)" }] });
+  assert.deepEqual(turn.map((p) => p.kind), ["text", "image"]);
 });
 
 test("long messages are collapsed by length or line count", () => {

@@ -1,19 +1,10 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { readLeaderTurn, summarizeToolCall } from "../server/timeline-utils.ts";
+import { readLeaderTurn } from "../server/timeline-utils.ts";
 
 const entry = (item) => ({ item });
 
-test("summarizes tool calls into a name plus one short argument", () => {
-  const read = summarizeToolCall({ type: "tool_call", name: "Read", status: "completed", detail: { type: "read", filePath: "/a/b.ts" } });
-  assert.deepEqual(read, { name: "Read", summary: "/a/b.ts", status: "completed" });
-  const shell = summarizeToolCall({ type: "tool_call", name: "Bash", status: "running", detail: { type: "shell", command: `echo ${"x".repeat(200)}\nsecond` } });
-  assert.equal(shell.status, "running");
-  assert.ok(shell.summary.length <= 80 && !shell.summary.includes("\n"));
-  assert.equal(summarizeToolCall({ type: "assistant_message" }), null);
-});
-
-test("reads the newest turn in order and merges adjacent prose", () => {
+test("reads the newest turn, drops tool calls, and merges prose into one block", () => {
   const turn = readLeaderTurn([
     entry({ type: "user_message", text: "old" }),
     entry({ type: "assistant_message", text: "stale" }),
@@ -24,11 +15,11 @@ test("reads the newest turn in order and merges adjacent prose", () => {
     entry({ type: "reasoning", text: "hidden" }),
     entry({ type: "assistant_message", text: "Done" }),
   ]);
-  assert.deepEqual(turn, [
-    { type: "text", text: "Looking\n\ncloser" },
-    { type: "tool", name: "Grep", summary: "foo", status: "completed" },
-    { type: "text", text: "Done" },
-  ]);
+  assert.deepEqual(turn, [{ type: "text", text: "Looking\n\ncloser\n\nDone" }]);
+});
+
+test("returns nothing when the turn has only tool calls", () => {
+  assert.deepEqual(readLeaderTurn([entry({ type: "tool_call", name: "Read", status: "completed" })]), []);
 });
 
 test("keeps long prose whole for the UI", () => {
