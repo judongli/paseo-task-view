@@ -107,7 +107,7 @@ export function VideoBlock({ block, c, cue, frameRef, report }: {
             muted={muted}
             playsInline
             preload="metadata"
-            style={{ display: "block", width: "100%", maxHeight: 520, background: "#000" }}
+            style={{ display: "block", width: "100%", maxHeight: 340, objectFit: "contain", background: "#000" }}
             onLoadedMetadata={(e) => setDuration((e.target as unknown as VideoEl).duration || 0)}
             onTimeUpdate={(e) => {
               const el = e.target as unknown as VideoEl;
@@ -151,9 +151,11 @@ export function VideoBlock({ block, c, cue, frameRef, report }: {
                   transform: [{ scale: pulse.interpolate({ inputRange: [0, 1], outputRange: [0.5, 1.4] }) }] }} />
                 <View style={{ width: 4, height: 18, borderRadius: 2, backgroundColor: "#ffd166" }} />
                 {label ? (
-                  <View style={{ position: "absolute", bottom: 22, minWidth: 40, maxWidth: 280, paddingHorizontal: 9, paddingVertical: 3, borderRadius: 8, backgroundColor: "#ffd166",
-                    transform: [{ translateX: cue.from / duration > 0.7 ? -60 : cue.from / duration < 0.12 ? 60 : 0 }] }}>
-                    <Text numberOfLines={2} style={{ color: "#2a2100", fontSize: 12, fontWeight: "700" }}>{clockText(cue.from)}{cue.to !== undefined ? `–${clockText(cue.to)}` : ""} · {label}</Text>
+                  <View style={{ position: "absolute", bottom: 22, left: -120, width: 240, alignItems: "center",
+                    transform: [{ translateX: cue.from / duration > 0.9 ? -90 : cue.from / duration < 0.1 ? 90 : 0 }] }}>
+                    <View style={{ paddingHorizontal: 9, paddingVertical: 3, borderRadius: 8, backgroundColor: "#ffd166" }}>
+                      <Text numberOfLines={2} style={{ color: "#2a2100", fontSize: 12, fontWeight: "700", textAlign: "center" }}>{clockText(cue.from)}{cue.to !== undefined ? `–${clockText(cue.to)}` : ""} · {label}</Text>
+                    </View>
                   </View>
                 ) : null}
               </View>

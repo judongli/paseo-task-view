@@ -8,3 +8,5 @@ PREVIEW_MODULES=<已装好依赖的仓库根> bun prototype/office-unified-doc/r
 ```
 
 需要 Chrome 和 python3（Pillow，用来把 assets/screenshot.png 做成灰度的「后」图）。宿主只替换了 RPC 桥（`host.jsx`），媒体读取走真实的 `officeMedia`。
+
+P2/P3：还会用 ffmpeg 造 30 秒测试录屏、用本地 demo.html（含本地图片）渲染 HTML 演示块与视频块。`ONLY=video-point SCHEME=light DEBUG=1` 可只跑单个用例。

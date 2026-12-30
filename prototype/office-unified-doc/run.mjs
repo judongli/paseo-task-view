@@ -2,7 +2,7 @@
 // registered through server/office-media.ts, then screenshots light/dark cases.
 import { createServer } from "node:http";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync } from "node:fs";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -22,6 +22,16 @@ const before = path.join(root, "assets/screenshot.png");
 const after = path.join(tmp, "after.png");
 execFileSync("python3", ["-c", `from PIL import Image,ImageEnhance;ImageEnhance.Color(Image.open("${before}").convert("RGB")).enhance(0).save("${after}")`]);
 const media = officeMedia(path.join(tmp, "store"));
+const clip = path.join(tmp, "rec.mp4");
+execFileSync("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "testsrc=duration=30:size=960x540:rate=24", "-pix_fmt", "yuv420p", "-movflags", "+faststart", clip]);
+const demo = path.join(tmp, "demo.html");
+writeFileSync(demo, `<div style="font-family:system-ui;padding:6px;display:grid;gap:12px">
+  <header style="display:flex;align-items:center;gap:12px"><img src="${before}" style="width:64px;height:40px;object-fit:cover;border-radius:6px">
+    <b style="font-size:18px">登录</b><span style="margin-left:auto;color:var(--muted-foreground)">v2.0</span></header>
+  <label>邮箱<br><input class="email" placeholder="you@example.com" style="width:100%;padding:8px;border:1px solid var(--border);border-radius:8px"></label>
+  <label>密码<br><input class="pw" type="password" style="width:100%;padding:8px;border:1px solid var(--border);border-radius:8px"></label>
+  <button class="cta" onclick="this.textContent='已点击 ✓'" style="padding:10px 14px;border:0;border-radius:10px;background:var(--primary);color:#fff;font-weight:700;width:180px">登录</button>
+</div>`);
 
 const bundle = await build({
   entryPoints: [path.join(here, "index.jsx")], bundle: true, write: false,
@@ -43,7 +53,10 @@ const server = createServer(async (req, res) => {
   if (req.url === "/app.js") { res.setHeader("Content-Type", "text/javascript"); return res.end(bundle.outputFiles[0].contents); }
   if (req.url.startsWith("/rpc/office.media")) {
     let body = ""; for await (const c of req) body += c;
-    try { res.end(JSON.stringify(await media.read(JSON.parse(body).id))); } catch { res.statusCode = 404; res.end("{}"); }
+    try {
+      const input = JSON.parse(body);
+      res.end(JSON.stringify(req.url.includes("media-chunk") ? await media.chunk(input.id, input.offset, input.length) : await media.read(input.id)));
+    } catch { res.statusCode = 404; res.end("{}"); }
     return;
   }
   res.setHeader("Content-Type", "text/html;charset=utf-8");
@@ -64,7 +77,34 @@ const DOC = (extra) => `# 登录页改版
 ![前](${before}) ![后](${after})
 
 收尾说明：对比块是文档里的一个块，不是新的 Tab。${extra ?? ""}`;
+const PAGE = `# 登录页 Demo 与录屏
+
+下面是真实可点的页面：
+
+\`\`\`html id=login src=${demo}
+\`\`\`
+
+再看复现过程的录屏：
+
+![录屏](${clip})
+
+结尾文字。`;
 const cases = [
+  ["html-point", { kind: "show", title: "演示", markdown: PAGE, anchor: "login#.cta", label: "主按钮用主色", mark: "circle" }, async (page) => {
+    await page.getByTestId("office-html-spot").waitFor();
+  }],
+  ["html-miss", { kind: "show", title: "演示", markdown: PAGE, anchor: "login#.nope" }, async (page) => {
+    await page.getByTestId("office-html-frame").waitFor();
+    if (await page.getByTestId("office-html-spot").count()) throw new Error("miss must not spotlight");
+  }],
+  ["video-point", { kind: "show", title: "演示", markdown: PAGE, anchor: "录屏@0:12", label: "这里出现了报错" }, async (page) => {
+    await page.getByTestId("office-video-mark").waitFor({ state: "attached", timeout: 15000 });
+    await page.waitForFunction(() => { const v = document.querySelector("video"); return v && Math.abs(v.currentTime - 12) < 0.3 && v.paused; });
+  }],
+  ["video-range", { kind: "show", title: "演示", markdown: PAGE, anchor: "录屏@0:05-0:08", label: "复现这一段" }, async (page) => {
+    await page.getByTestId("office-video-range").waitFor({ timeout: 15000 });
+    await page.waitForFunction(() => { const v = document.querySelector("video"); return v && v.paused && Math.abs(v.currentTime - 8) < 0.3; }, null, { timeout: 15000 });
+  }],
   ["large-image-point", { kind: "show", title: "改版", markdown: DOC(), anchor: "改版前", x: 0.82, y: 0.12, label: "导航栏换成了胶囊", mark: "circle" }],
   ["compare-point", { kind: "show", title: "改版", markdown: DOC(), anchor: "后", x: 0.3, y: 0.4, label: "这里的间距收紧了", mark: "point" }],
   ["compare-free", { kind: "show", title: "改版", markdown: DOC(), anchor: "下面把前后两张" }],
@@ -73,13 +113,15 @@ const cases = [
 
 const browser = await chromium.launch({ channel: process.env.BROWSER_CHANNEL || "chrome" });
 try {
-  for (const scheme of ["light", "dark"]) {
-    for (const [name, a] of cases) {
+  for (const scheme of (process.env.SCHEME ? [process.env.SCHEME] : ["light", "dark"])) {
+    for (const [name, a, check] of cases) {
+      if (process.env.ONLY && !process.env.ONLY.split(",").includes(name)) continue;
       const action = { ...a, markdown: await media.rewrite(a.markdown) };
       const page = await browser.newPage({ viewport: { width: 1100, height: 900 }, colorScheme: scheme });
-      const errors = []; page.on("pageerror", (e) => errors.push(e.message));
+      const errors = []; page.on("pageerror", (e) => errors.push(e.message)); page.on("console", (m) => process.env.DEBUG && console.log("console:", m.text().slice(0, 200)));
       await page.goto(url + "?action=" + encodeURIComponent(JSON.stringify(action)));
-      if (name === "missing") await page.getByTestId("office-media-failed").waitFor();
+      if (check) await check(page).catch(async (e) => { await page.screenshot({ path: path.join(tmp, name + "-fail.png") }); console.log("FAIL shot", tmp, e.message.slice(0, 200)); throw e; });
+      else if (name === "missing") await page.getByTestId("office-media-failed").waitFor();
       else await page.waitForFunction(() => document.querySelectorAll("img").length >= 1 || document.querySelector('[style*="background-image"]'));
       await page.waitForTimeout(1500);
       if (name === "compare-point") {
