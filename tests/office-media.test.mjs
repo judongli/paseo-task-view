@@ -36,3 +36,44 @@ test("non-image, oversized, fake-signature and missing files never leak; id look
   await assert.rejects(media.read("../../etc/passwd"));
   await assert.rejects(media.read("missing"));
 });
+
+const MP4 = Buffer.concat([Buffer.from([0, 0, 0, 24]), Buffer.from("ftypisom"), Buffer.alloc(40, 1)]);
+
+test("local video paths register as id.ext and stream back in offset chunks", async () => {
+  const { file, media } = setup();
+  const v = file("rec.mp4", Buffer.concat([MP4, Buffer.alloc(100, 9)]));
+  const out = await media.rewrite(`![录屏](${v})`);
+  const ref = /\(media:([a-f0-9]{16}\.mp4)\)/.exec(out)?.[1];
+  assert.ok(ref, out);
+  const total = MP4.length + 100;
+  const a = await media.chunk(ref, 0, 64);
+  assert.equal(a.size, total);
+  assert.equal(a.mime, "video/mp4");
+  assert.equal(Buffer.from(a.data, "base64").length, 64);
+  const parts = [Buffer.from(a.data, "base64")];
+  while (parts.reduce((n, p) => n + p.length, 0) < total) {
+    const at = parts.reduce((n, p) => n + p.length, 0);
+    parts.push(Buffer.from((await media.chunk(ref, at, 64)).data, "base64"));
+  }
+  assert.equal(Buffer.concat(parts).length, total);
+  assert.equal((await media.chunk(ref, total, 64)).data, "");
+  await assert.rejects(media.read(ref));
+  const bogus = file("fake.mp4", Buffer.from("definitely not a movie, just text"));
+  assert.match(await media.rewrite(`![x](${bogus})`), /media:missing/);
+});
+
+test("html fence with src= is registered; local images inside are inlined as data URLs", async () => {
+  const { file, media } = setup();
+  const img = file("logo.png", PNG);
+  const page = file("demo.html", `<h1 id="t">Hi</h1><img src="${img}"><img src="/no/where.png">`);
+  const out = await media.rewrite(`正文\n\n\`\`\`html id=demo src=${page}\n\`\`\`\n`);
+  const ref = /```html id=demo src=media:([a-f0-9]{16}\.html)\n/.exec(out)?.[1];
+  assert.ok(ref, out);
+  const { dataUrl } = await media.read(ref);
+  assert.ok(dataUrl.startsWith("data:text/html;base64,"));
+  const html = Buffer.from(dataUrl.split(",")[1], "base64").toString();
+  assert.ok(html.includes(`src="data:image/png;base64,${PNG.toString("base64")}"`));
+  assert.ok(html.includes('src="/no/where.png"'));
+  assert.match(await media.rewrite("```html src=/no/such.html\n```"), /src=media:missing/);
+  assert.equal(await media.rewrite("```html\n<b>inline</b>\n```"), "```html\n<b>inline</b>\n```");
+});
