@@ -112,9 +112,16 @@ test("isolated server review RPC survives hook failure and archive hook captures
       const paseo = {
         workspaces: { list: async () => ({ entries: [workspace] }), ref: () => ({ refresh: async () => workspace }) },
         config: { get: async () => null },
-        agents: { ref: () => ({ timeline: { refetch: async () => ({
-          entries: [{ item: { type: "assistant", text: "下次补测试" } }]
-        }) } }) },
+        agents: {
+          list: async () => ({ entries: [{ agent }] }),
+          ref: () => ({
+            refresh: async () => ({ agent }),
+            send: async () => {},
+            timeline: { refetch: async () => ({
+              entries: [{ item: { type: "assistant", text: "下次补测试" } }]
+            }) },
+          }),
+        },
       };
       const { tools } = await hooks.get("agent.open.before")({ request: {
         labels: {}, tools: [], purpose: "interactive", workspaceId: "w",
@@ -131,10 +138,19 @@ test("isolated server review RPC survives hook failure and archive hook captures
         const { reviewId } = (await invoke("task_map_submit_review", {
           thingId, criteriaResults: [{ id: "a", passed: true, evidence: "ok" }], report: { summary: "已完成" },
         })).structuredContent;
-        const result = await handlers.get("route.review_thing")({
+        const rpc = async (name, input) => handlers.get(name)(input, { paseo });
+        await assert.rejects(rpc("route.review_thing", {
           workspaceId: "w", thingId, reviewId, approved, comment: "补充测试",
-        }, { paseo });
-        assert.equal(result.book.things.find(t => t.id === thingId).reviewStatus, approved ? "accepted" : "rejected");
+        }), /办公室/);
+        const { items } = await rpc("office.acceptance.list", {});
+        const { ref } = items.find(i => i.ref.workspaceId === "w" && i.ref.thingId === thingId);
+        assert.equal(ref.reviewId, reviewId);
+        const action = approved ? { ref, action: "approve" } : { ref, action: "reject", comment: "补充测试" };
+        const { previewId } = await rpc("office.acceptance.preview", { actions: [action] });
+        const { receipts: [receipt] } = await rpc("office.acceptance.commit", { previewId, confirmed: true });
+        assert.equal(receipt.status, "applied", receipt.message);
+        assert.equal(receipt.thing.reviewStatus, approved ? "accepted" : "rejected");
+        if (!approved) assert.match(receipt.warning, /同步失败/);
       };
       const original = TaskReflow.prototype.review;
       TaskReflow.prototype.review = () => { throw Error("disk failure"); };
@@ -150,7 +166,7 @@ test("isolated server review RPC survives hook failure and archive hook captures
       await cleanup();
     }
     assert.ok(!hooks.has("workspace.archive.after"));
-  `], { env: { ...process.env, HOME: dir, USERPROFILE: dir }, encoding: "utf8", timeout: 15000 });
+  `], { env: { ...process.env, HOME: dir, USERPROFILE: dir, PASEO_HOME: path.join(dir, ".paseo") }, encoding: "utf8", timeout: 15000 });
   assert.ifError(child.error);
   assert.equal(child.status, 0, child.stderr);
 });

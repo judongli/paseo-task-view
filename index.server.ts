@@ -1,7 +1,18 @@
+import { officeTeamRpc, officeTeamsRpc } from "./shared/office-teams";
+import { officeTeam, officeTeams } from "./server/office-teams";
+import { officeVoice } from "./server/office-voice";
+import { officeVoiceRpc } from "./shared/office-voice";
+import { officeVoiceSettings } from "./shared/office-voice-settings";
+import { Office } from "./server/office";
+import { createOfficeStreamHandler } from "./server/office-stream";
+import { officeGetRpc, officeSendRpc, officeSendNowRpc, officeStopRpc, officeRecoverRpc, officeDismissFailedRpc } from "./shared/office";
+import { officeStreamSubscription } from "./shared/office-stream";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import type { PaseoApi } from "@getpaseo/client";
 import { readFile, stat } from "node:fs/promises";
 import path from "node:path";
+import os from "node:os";
+import { KnowledgeSchedule } from "./server/memory-knowledge-schedule";
 import {
   attachTargetRpc,
   detachTargetRpc,
@@ -19,7 +30,8 @@ import {
   readGitDiff,
 } from "./server/git-fs";
 import { PinnedTargetStore } from "./server/store";
-import { buildReviewFeedbackMessage, reviewRecipient } from "./server/review-attachments";
+import { OfficeAcceptance } from "./server/office-acceptance";
+import { officeAcceptanceListRpc, officeAcceptancePreviewRpc, officeAcceptanceCommitRpc } from "./shared/office-acceptance";
 import { RouteStore } from "./server/route-store";
 import { digestOpenThings, getLeaderOverviewRpc } from "./shared/overview-contracts";
 import {
@@ -31,8 +43,14 @@ import { backfillTaskMapLeaders, isLeaderWorkspace, syncTaskMapMetadata } from "
 import { taskMapDigestRpc, taskMapDigestSentRpc, taskMapSearchRpc } from "./shared/task-map-contracts";
 import { AgendaStore } from "./server/agenda-store";
 import { MemoDocStore, promoteMemoTask, syncMemoChecklist, upsertAgendaItem } from "./server/memo-store";
+import { browseMemoryRpc } from "./shared/project-memory";
+import { createMemoryBrowser } from "./server/browse-memory";
 import { isDreamScheduleDue, MemoryStore } from "./server/memory-store";
-import { MEMORY_DREAM_LABEL, MemoryDream } from "./server/memory-dream";
+import { MEMORY_DREAM_LABEL, MemoryDream, protectKnowledgeTool } from "./server/memory-dream";
+import { watchdogInterval } from "./server/secretary-watchdog";
+import { leaderAlarmWorkspace, leaderFollowupService } from "./server/leader-followup-paseo";
+import { secretaryPlansRpc } from "./shared/secretary-plans";
+import { secretaryFollowupService } from "./server/secretary-followup-paseo";
 import { connectLocalDreamPaseo } from "./server/local-dream-paseo";
 import { questionsByWorkspace, respondToQuestion } from "./server/secretary-questions";
 import { runReflow, TaskReflow } from "./server/task-reflow";
@@ -49,17 +67,20 @@ import {
 import {
   buildSecretarySystemPrompt,
   createSecretaryAgentTools,
+  createSecretaryMemoryTools,
   ensureSecretaryAgent,
   findSecretaryAgent,
   getSavedSecretaryModeId,
   getSecretaryModelCatalog,
   handoffSecretarySession,
   SECRETARY_DISPATCH_GUIDANCE,
+  SECRETARY_FOLLOWUP_GUIDANCE,
   SECRETARY_LEADER_MESSAGE_GUIDANCE,
   SECRETARY_MEMORY_READ_GUIDANCE,
   SECRETARY_SAVED_PROMPT_LABEL,
   SECRETARY_SAVED_PROMPT_VERSION,
   SECRETARY_TASK_CONTEXT_GUIDANCE,
+  SECRETARY_TASK_SCOPE_GUIDANCE,
   SECRETARY_TODO_DOC_GUIDANCE,
   updateSecretaryModel,
 } from "./server/secretary-agent";
@@ -68,7 +89,6 @@ import {
   createPlanAgentTools,
   leaderMessageSecretaryTool,
   resolveTaskRootWorkspaceId,
-  type OfficialAgentProfile,
 } from "./server/plan-agent-tools";
 import {
   getPlanRpc,
@@ -144,7 +164,8 @@ const store = new PinnedTargetStore();
 const planStore = new RouteStore();
 const agendaStore = new AgendaStore();
 const memoStore = new MemoDocStore();
-const memoryStore = new MemoryStore();
+const memoryDir = path.join(os.homedir(), ".paseo", "plugin-data", "paseo-task-view", "memory");
+const memoryStore = new MemoryStore({ dir: memoryDir });
 const memoMigration = memoStore.migrateLegacyMemos(agendaStore).catch(() => {});
 // Jev auto-routing is retired; the feed keeps a fixed "off" status for contract compatibility.
 const JEV_DISABLED_STATUS = {
@@ -156,9 +177,9 @@ const JEV_DISABLED_STATUS = {
   lastError: null,
 };
 const taskReflow = new TaskReflow();
-const planTools = createPlanAgentTools(planStore, taskReflow);
-const secretaryTools = createSecretaryAgentTools(agendaStore, planStore, memoStore, memoryStore);
-const memoryLookupTools = secretaryTools.filter(({ name }) =>
+const secretaryTools = createSecretaryAgentTools(agendaStore, planStore, memoStore, memoryStore, taskReflow)
+  .map(protectKnowledgeTool);
+const memoryLookupTools = createSecretaryMemoryTools(memoryStore).filter(({ name }) =>
   name === "secretary_memory_list" || name === "secretary_memory_read"
 );
 
@@ -215,16 +236,66 @@ const GROUP_PRIORITY: Record<TargetGroup, number> = {
 };
 
 export default function contribute(server: PluginServerContext) {
-  const memoryDream = new MemoryDream(memoryStore, { planStore, memoStore, reflow: taskReflow });
+  server.registerSettings?.(officeVoiceSettings);
   let scheduledPaseo: PaseoApi | undefined;
+  const leaderAlarms = leaderFollowupService(() => scheduledPaseo, planStore);
+  const followups = secretaryFollowupService(() => scheduledPaseo, planStore, Date.now, undefined, leaderAlarms.coverage,
+    report => { void office.syncReports(report); });
+  const watchdog = setInterval(followups.checkWatchdog, watchdogInterval);
+  watchdog.unref();
+  function restoreLeaderAlarms() {
+    void leaderAlarms.tick().catch(() => {
+      if (stopped) return;
+      console.warn("Leader 闹钟恢复失败，稍后重试");
+      followupStartup = setTimeout(restoreLeaderAlarms, 60_000);
+      followupStartup.unref();
+    });
+  }
+  let followupStartup = setTimeout(() => {
+    void followups.tick();
+    restoreLeaderAlarms();
+  }, 5_000);
+  followupStartup.unref();
+  server.handle(secretaryPlansRpc, followups.listPlans);
+  server.handle(officeVoiceRpc, officeVoice);
+  server.handle(officeTeamsRpc, (_, { paseo }) => officeTeams(paseo));
+  server.handle(officeTeamRpc, (input, { paseo }) => officeTeam(paseo, input, id => planStore.getBook(id)));
+  const officeWork = <T>(work: () => Promise<T>) =>
+    leaderAlarms.foregroundWork(() => followups.foregroundWork(work));
+  const office = new Office(undefined, { foregroundWork: officeWork, pendingReports: followups.pendingReports });
+  function restoreOffice() {
+    void office.restore(connectLocalDreamPaseo).catch(() => {
+      if (stopped) return;
+      console.warn("办公室队列恢复失败，将自动重试。");
+      officeStartup = setTimeout(restoreOffice, 15000);
+      officeStartup.unref();
+    });
+  }
+  let officeStartup = setTimeout(restoreOffice, 1000);
+  officeStartup.unref();
+  server.handle(officeSendNowRpc, (input, { paseo }) => office.sendNow(paseo, input));
+  server.handle(officeStopRpc, (input, { paseo }) => office.stop(paseo, input));
+  server.handle(officeDismissFailedRpc, input => office.dismissFailed(input.clientId));
+  server.handle(officeRecoverRpc, input => office.recover(input.clientId));
+  server.handle(officeGetRpc, (_, { paseo }) => officeWork(() => office.get(paseo)));
+  server.handle(officeSendRpc, (input, { paseo }) =>
+    input.clientId ? office.send(paseo, input) : officeWork(() => office.send(paseo, input)));
+  server.handle(officeStreamSubscription, createOfficeStreamHandler(office));
+  const knowledge = new KnowledgeSchedule(memoryDir, async workspaces => {
+    const { syncProjectKnowledge } = await import("./server/memory-knowledge");
+    return syncProjectKnowledge({ store: memoryStore, routes: planStore, log: taskReflow, workspaces });
+  });
+  const memoryDream = new MemoryDream(memoryStore, { planStore, memoStore, reflow: taskReflow, knowledge });
   let stopped = false;
-  const ticks = new Map<"dream" | "tasks", Promise<void>>();
-  const tick = (kind: "dream" | "tasks") => {
+  type Tick = "dream" | "tasks" | "knowledge";
+  const ticks = new Map<Tick, Promise<void>>();
+  const tick = (kind: Tick) => {
     if (stopped || ticks.has(kind)) return;
     const now = new Date();
     const run = async (paseo: PaseoApi) => {
       if (stopped) return;
-      if (kind === "dream") await memoryDream.tickScheduled(paseo, now);
+      if (kind === "knowledge") await memoryDream.tickKnowledge(paseo, now);
+      else if (kind === "dream") await memoryDream.tickScheduled(paseo, now);
       else {
         const result = await memoryDream.tickTaskSync(paseo, now);
         if (result?.status === "error" && !stopped) {
@@ -233,7 +304,10 @@ export default function contribute(server: PluginServerContext) {
       }
     };
     const pending = (async () => {
-      if (kind === "dream" && !isDreamScheduleDue(await memoryStore.getDreamSchedule(), now)) return;
+      if (kind !== "tasks") {
+        const schedule = await memoryStore.getDreamSchedule();
+        if ((kind === "knowledge" || !isDreamScheduleDue(schedule, now)) && !await knowledge.due(schedule, now)) return;
+      }
       if (stopped) return;
       if (scheduledPaseo) return run(scheduledPaseo);
       // No RPC or hook has run yet. Connect to this plugin's own daemon only.
@@ -264,6 +338,29 @@ export default function contribute(server: PluginServerContext) {
     });
   }, 5_000);
   taskMapBackfill.unref();
+  let knowledgeTimer: ReturnType<typeof setTimeout> | undefined;
+  function requestKnowledge() {
+    if (stopped) return;
+    void knowledge.mark().catch(() => console.warn("秘书专题待更新标记保存失败。"));
+    if (knowledgeTimer) return;
+    knowledgeTimer = setTimeout(() => {
+      knowledgeTimer = undefined;
+      tick("knowledge");
+    }, 30_000);
+    knowledgeTimer.unref();
+  }
+  // Leader tools write directly to RouteStore, bypassing closeThingRpc.
+  const planTools = createPlanAgentTools(planStore, taskReflow).map((tool): typeof tool => {
+    if (tool.name !== "task_map_close" && tool.name !== "task_map_create") return tool;
+    return { ...tool, async execute(input, context) {
+      const result = await tool.execute(input, context);
+      const saved = result.structuredContent as { supersededCount?: number } | undefined;
+      if (!result.isError && (tool.name === "task_map_close" || (saved?.supersededCount ?? 0) > 0)) {
+        requestKnowledge();
+      }
+      return result;
+    } };
+  });
   const tickDream = () => tick("dream");
   const dreamStartup = setTimeout(tickDream, 30_000);
   const dreamInterval = setInterval(tickDream, 15 * 60_000);
@@ -272,6 +369,7 @@ export default function contribute(server: PluginServerContext) {
   dreamInterval.unref();
   taskSyncInterval.unref();
 
+  server.handle(browseMemoryRpc, createMemoryBrowser(memoryStore, planStore, taskReflow));
   server.handle(secretaryMemoryListRpc, async () => ({ files: await memoryStore.listFiles() }));
   server.handle(secretaryMemoryReadRpc, async ({ name }) => {
     const file = await memoryStore.readFile(name);
@@ -678,51 +776,59 @@ export default function contribute(server: PluginServerContext) {
     return { book: await planStore.focusThing(rootId, thingId) };
   });
 
+  const removeAlarmCloseHook = server.addHook("agent.close.after", async ({ agent }) =>
+    leaderAlarms.sessionClosed(agent.workspaceId, agent.id));
+  const removeAlarmArchiveHook = server.addHook("agent.archive.after", ({ agent }) =>
+    leaderAlarms.invalidate(agent.workspaceId, agent.id));
   const removeArchiveHook = server.addHook("workspace.archive.after", ({ workspace }, { paseo }) =>
     runReflow(async () => {
       if (readTaskParentWorkspaceId(workspace.metadata)) return;
-      await taskReflow.archive(await planStore.getBook(workspace.id), paseo);
+      await leaderAlarms.invalidate(workspace.id).catch(() => console.warn("归档时未能清理 Leader 闹钟"));
+      const book = await planStore.getBook(workspace.id);
+      if (book.taskRootWorkspaceId !== workspace.id) throw new Error("归档工作区不匹配");
+      try { await taskReflow.archive(book, paseo, workspace.projectId); }
+      finally { requestKnowledge(); }
     }));
 
   server.handle(closeThingRpc, async ({ workspaceId, ...input }, { paseo }) => {
     const rootId = await resolveTaskRootWorkspaceId(paseo, workspaceId);
     const { book } = await planStore.closeThing(rootId, input);
+    requestKnowledge();
     return { book };
   });
 
-  server.handle(toggleStepCriterionRpc, async ({ workspaceId, thingId, ...input }, { paseo }) => {
-    const rootId = await resolveTaskRootWorkspaceId(paseo, workspaceId);
-    return { book: await planStore.toggleCriterion(rootId, { ...input, deliveryId: thingId }) };
+  // Paseo dispatches plugin RPCs with { paseo } only. No agent tool,
+  // chat action or legacy route handler may forward a verdict.
+  const officeOnly = (): never => { throw new Error("请在办公室查看本版验收清单并明确确认。"); };
+  server.handle(toggleStepCriterionRpc, officeOnly);
+  server.handle(reviewThingRpc, officeOnly);
+  const acceptance = new OfficeAcceptance(planStore, async (book, action, paseo) => {
+    if (action.action === "manual") return;
+    const { workspaceId, thingId } = action.ref;
+    const saved = requireThing(book, thingId);
+    const results = await Promise.allSettled([
+      followups.settleAcceptance(workspaceId, thingId, action.action !== "reject", async () => {
+        const latest = requireThing(await planStore.getBook(workspaceId), thingId);
+        return latest.reviewId === saved.reviewId && latest.reviewStatus === saved.reviewStatus &&
+          latest.closedAt === saved.closedAt;
+      }),
+      action.action === "supersede" ? taskReflow.decided(book, thingId, paseo) :
+        taskReflow.review(book, { thingId, approved: action.action === "approve",
+          comment: action.action === "reject" ? action.comment : undefined }, paseo),
+    ]);
+    requestKnowledge();
+    for (const result of results) if (result.status === "rejected") throw result.reason;
   });
-
-  server.handle(
-    reviewThingRpc,
-    async ({ workspaceId, thingId: deliveryId, ...input }, { paseo }) => {
-      const rootId = await resolveTaskRootWorkspaceId(paseo, workspaceId);
-      const images = !input.approved && input.images?.length ? input.images : undefined;
-      let recipient: string | undefined;
-      if (images) {
-        const target = requireThing(await planStore.getBook(rootId), deliveryId);
-        if (target.reviewId !== input.reviewId) throw new Error("提审版本已过期，请查看最新报告。");
-        recipient = reviewRecipient(await listSecretaryAgents(paseo), rootId, target.reviewAgentId);
-        if (!recipient) throw new Error("无法唯一确定提审的 Leader，暂未打回。请让对应对话重新提审。");
-      }
-      const book = await planStore.reviewThing(rootId, { thingId: deliveryId, ...input });
-      void runReflow(() => taskReflow.review(book, { thingId: deliveryId, ...input }, paseo));
-      let deliveryWarning: string | undefined;
-      if (images && recipient) {
-        try {
-          await paseo.agents.ref(recipient).send(buildReviewFeedbackMessage(requireThing(book, deliveryId)), { images });
-        } catch {
-          // The rejection is already committed. Retrying this RPC would replay a stale review.
-          deliveryWarning = "已打回并保存图片，但未能确认 Leader 收到反馈。请检查对话，必要时复制节点中的意见和图片路径补发。";
-        }
-      }
-      // Task sync merges review and plan evidence in one section write.
-      await agendaStore.setReadMarker(rootId, new Date().toISOString()).catch(() => {});
-      return { book, deliveryWarning };
-    },
-  );
+  function clientPaseo(context: { paseo: PaseoApi }) {
+    if (!context.paseo || Object.keys(context).some(k => k !== "paseo")) officeOnly();
+    return context.paseo;
+  }
+  server.handle(officeAcceptanceListRpc, (_, ctx) => acceptance.list(clientPaseo(ctx)));
+  server.handle(officeAcceptancePreviewRpc, (input, ctx) => {
+    clientPaseo(ctx);
+    return acceptance.preview(input);
+  });
+  server.handle(officeAcceptanceCommitRpc, (input, ctx) => acceptance.commit(input, clientPaseo(ctx)));
 
   server.handle(readReportImageRpc, async ({ path: rawPath }) => {
     const absPath = path.resolve(rawPath.trim());
@@ -1454,6 +1560,7 @@ export default function contribute(server: PluginServerContext) {
           const message = readTimelineMessage(entry);
           if (!message) continue;
           const { role, text, timestamp } = message;
+          if (role === "user" && /^\[secretary-followup:[0-9a-f-]{36}\](?:\s|$)/i.test(text)) continue;
           secretaryMessages.push({
             id: `sec_${role === "user" ? "u" : "a"}_${entry?.seq ?? i}`,
             role,
@@ -1525,11 +1632,14 @@ export default function contribute(server: PluginServerContext) {
       };
     }
 
-    const secId = await ensureSecretaryAgent(paseo);
-    const sessionMode = await getSavedSecretaryModeId();
-    await paseo.agents.ref(secId).send(effectiveText, {
-      ...(sessionMode ? { sessionMode } : {}),
-      ...(cleanImages ? { images: cleanImages } : {}),
+    const secId = await followups.foregroundWork(async () => {
+      const id = await ensureSecretaryAgent(paseo);
+      const sessionMode = await getSavedSecretaryModeId();
+      await paseo.agents.ref(id).send(effectiveText, {
+        ...(sessionMode ? { sessionMode } : {}),
+        ...(cleanImages ? { images: cleanImages } : {}),
+      });
+      return id;
     });
     return {
       routedTo: "secretary" as const,
@@ -1548,11 +1658,11 @@ export default function contribute(server: PluginServerContext) {
   });
 
   server.handle(updateSecretaryModelRpc, async (input, { paseo }) => {
-    return updateSecretaryModel(paseo, input);
+    return followups.foregroundWork(() => updateSecretaryModel(paseo, input));
   });
 
   server.handle(handoffSecretarySessionRpc, async (_input, { paseo }) => {
-    return handoffSecretarySession(paseo);
+    return followups.foregroundWork(() => handoffSecretarySession(paseo));
   });
 
   // ─── Inject Tools & Protocol: Secretary vs Leader Sessions ───────────────
@@ -1561,100 +1671,134 @@ export default function contribute(server: PluginServerContext) {
     scheduledPaseo = paseo;
     await syncTaskMapMetadata(paseo, agent).catch(() => {});
   });
-  const removeOpenHook = server.addHook("agent.open.before", async ({ request }, { paseo }) => {
-    const dreamToken = request.labels[MEMORY_DREAM_LABEL];
+  const dedicatedTools = [...secretaryTools, followups.tool];
+  const reservedNames = new Set([
+    ...dedicatedTools, ...planTools, leaderMessageSecretaryTool, leaderAlarms.tool,
+  ].map(tool => tool.name));
+  const leaderGuidance = buildLeaderSystemPrompt();
+  const upgradeNotice = "以下新版职责取代旧版秘书提示，包括仅派活、默认不互发消息、办公室一律禁用工具和派活模式三选一等限制。v15 取代 v11–14 的跟进规则。旧版要求调用 action=work、维护手册或共享自主预约的指令一律失效，不再执行。每件未交差事项独立 schedule，到期聚焦本批，需要老板时立即 report，明确决定或暂停后 resolve。进展图按现行协议处理，遵守当前回合的场景协议，保留老板的设置和授权边界。";
+  const secretaryGuidance = new Set([
+    buildSecretarySystemPrompt(), SECRETARY_DISPATCH_GUIDANCE, SECRETARY_TASK_CONTEXT_GUIDANCE,
+    SECRETARY_MEMORY_READ_GUIDANCE, SECRETARY_TODO_DOC_GUIDANCE, SECRETARY_LEADER_MESSAGE_GUIDANCE,
+    SECRETARY_FOLLOWUP_GUIDANCE, SECRETARY_TASK_SCOPE_GUIDANCE, upgradeNotice,
+  ]);
+  const removeOpenHook = server.addHook("agent.open.before", async ({ request: incoming }, { paseo }) => {
+    // Rebind tools on replay. Never trust inherited implementations, even by name.
+    const dreamToken = incoming.labels[MEMORY_DREAM_LABEL];
+    const secretary = incoming.labels[SECRETARY_ROLE_LABEL] === SECRETARY_ROLE_VALUE;
+    const hasParent = incoming.labels["paseo.parent-agent-id"] ||
+      ("parentAgentId" in incoming && incoming.parentAgentId);
+    const interactiveRoot = incoming.background && incoming.purpose === "interactive" && !hasParent;
+    // During creation the handoff successor is not yet in the directory.
+    const candidate = secretary && !dreamToken && interactiveRoot && !!incoming.agentId;
+    const incumbent = candidate && incoming.reason !== "create"
+      ? await findSecretaryAgent(paseo, { strict: true }).catch(() => null)
+      : null;
+    const dedicated = candidate && (incoming.reason === "create" ||
+      (incumbent?.background && incumbent.id === incoming.agentId));
+    // Remove the exact injected block even when a host joined it to other instructions.
+    const stripGuidance = (text: string) => {
+      const rest = text.replaceAll(leaderGuidance, "");
+      if (dedicated) return rest;
+      return secretaryGuidance.has(rest) ? "" : rest.replaceAll(SECRETARY_FOLLOWUP_GUIDANCE, "");
+    };
+    const prompts = incoming.appendSystemPrompt?.map(stripGuidance);
+    const changed = prompts?.some((text, i) => text !== incoming.appendSystemPrompt?.[i]);
+    const cleaned = changed || incoming.tools.some(t => reservedNames.has(t.name))
+      ? {
+          ...incoming,
+          tools: incoming.tools.filter(t => !reservedNames.has(t.name)),
+          ...(changed ? { appendSystemPrompt: prompts?.filter(Boolean) } : {}),
+        }
+      : undefined;
+    const request = cleaned ?? incoming;
     if (dreamToken) {
-      if (!request.background || request.purpose !== "interactive") return;
+      if (!interactiveRoot) return cleaned;
       const tools = memoryDream.toolsFor(dreamToken, request.agentId);
-      if (!tools.length) return;
+      if (!tools.length) return cleaned;
       const existingNames = new Set(request.tools.map((tool) => tool.name));
-      const additions = [...memoryLookupTools, ...tools].filter((tool) => !existingNames.has(tool.name));
-      return {
-        ...request,
-        tools: [...request.tools, ...additions],
-      };
+      const lookups = memoryLookupTools.map((tool): typeof tool => ({
+        ...tool,
+        async execute(input, context) {
+          const { agent } = context;
+          if (!agent?.background || agent.parentAgentId || agent.id !== request.agentId ||
+              !memoryDream.toolsFor(dreamToken, agent.id).length) {
+            return { isError: true, text: "记忆整理会话已失效。" };
+          }
+          return tool.execute(input, context);
+        },
+      }));
+      const additions = [...lookups, ...tools].filter((tool) => !existingNames.has(tool.name));
+      return { ...request, tools: [...request.tools, ...additions] };
     }
     scheduledPaseo = paseo;
 
     // 0) Dedicated Secretary Agent (background, labeled paseo.role=secretary)
-    if (request.labels?.[SECRETARY_ROLE_LABEL] === SECRETARY_ROLE_VALUE) {
-      const existingNames = new Set(request.tools.map((t) => t.name));
-      const additions = secretaryTools.filter((t) => !existingNames.has(t.name));
+    if (secretary) {
+      if (!dedicated) return request;
       const promptVersion = request.labels[SECRETARY_SAVED_PROMPT_LABEL];
-      const needsTaskContextGuidance = promptVersion === "true" || promptVersion === "2";
-      const hasLegacyPrompt = needsTaskContextGuidance || promptVersion === "3";
-      const needsLeaderMessageGuidance = hasLegacyPrompt || promptVersion === "4";
-      const needsTodoDocGuidance = needsLeaderMessageGuidance || promptVersion === "5";
-      const needsDispatchGuidance = needsTodoDocGuidance || promptVersion === "6" || promptVersion === "7";
-      const savedPrompt = needsDispatchGuidance || promptVersion === SECRETARY_SAVED_PROMPT_VERSION;
+      const guidance = promptVersion === SECRETARY_SAVED_PROMPT_VERSION ? [] : [
+        upgradeNotice,
+        ...(["true", "2", "3", "4", "5"].includes(promptVersion) ? [SECRETARY_TODO_DOC_GUIDANCE] : []),
+        buildSecretarySystemPrompt(),
+      ];
+      // A reload may replay "create" with earlier additions.
+      const existing = request.appendSystemPrompt ?? [];
       return {
         ...request,
-        tools: [...request.tools, ...additions],
-        appendSystemPrompt: [
-          ...(request.appendSystemPrompt ?? []),
-          // A reload may replay the original "create" request for a live session.
-          ...(needsDispatchGuidance ? [SECRETARY_DISPATCH_GUIDANCE] : []),
-          ...(needsTaskContextGuidance ? [SECRETARY_TASK_CONTEXT_GUIDANCE] : []),
-          ...(hasLegacyPrompt ? [SECRETARY_MEMORY_READ_GUIDANCE] : []),
-          ...(needsLeaderMessageGuidance ? [SECRETARY_LEADER_MESSAGE_GUIDANCE] : []),
-          ...(needsTodoDocGuidance ? [SECRETARY_TODO_DOC_GUIDANCE] : []),
-          ...(!savedPrompt ? [buildSecretarySystemPrompt()] : []),
-        ],
+        tools: [...request.tools, ...dedicatedTools],
+        appendSystemPrompt: [...existing, ...guidance.filter((part) => !existing.includes(part))],
       };
     }
 
     // 1) Must be a foreground interactive session bound to a workspace
     if (request.purpose !== "interactive" || request.background || !request.workspaceId) {
-      return;
+      return cleaned;
     }
     // 2) Exclude any child agent / Worker spawned by a parent agent
-    if (request.labels["paseo.parent-agent-id"]) {
-      return;
+    if (hasParent) {
+      return cleaned;
     }
     // 3) Exclude any agent running inside a child worktree / sub-workspace of a task
     const workspacesRes = await paseo.workspaces.list().catch(() => ({ entries: [] }));
     const currentWs = workspacesRes.entries.find((ws) => ws.id === request.workspaceId)
       ?? await paseo.workspaces.ref(request.workspaceId).refresh().catch(() => null);
     if (!isLeaderWorkspace(currentWs)) {
-      return;
+      return cleaned;
     }
 
-    const cfgRes = await paseo.config.get().catch(() => null);
-    const officialProfiles: readonly OfficialAgentProfile[] = Array.isArray(
-      (cfgRes?.config as { agentProfiles?: unknown } | undefined)?.agentProfiles,
-    )
-      ? ((cfgRes!.config as { agentProfiles: OfficialAgentProfile[] }).agentProfiles)
-      : [];
-    const dynamicPrompt = buildLeaderSystemPrompt(officialProfiles);
-
-    const existingNames = new Set(request.tools.map((t) => t.name));
     const leaderTools = currentWs && isSecretaryRootWorkspace(currentWs)
-      ? [...planTools, leaderMessageSecretaryTool]
+      ? [...planTools, leaderMessageSecretaryTool, ...(leaderAlarmWorkspace(currentWs) ? [leaderAlarms.tool] : [])]
       : planTools;
-    const additions = leaderTools.filter((t) => !existingNames.has(t.name));
     return {
       ...request,
-      tools: [...request.tools, ...additions],
-      appendSystemPrompt: [
-        ...(request.appendSystemPrompt ?? []),
-        dynamicPrompt,
-      ],
+      tools: [...request.tools, ...leaderTools],
+      appendSystemPrompt: [...(request.appendSystemPrompt ?? []), leaderGuidance],
     };
   });
 
   return async () => {
     stopped = true;
+    clearTimeout(officeStartup);
+    await office.close();
     clearTimeout(dreamStartup);
+    clearTimeout(knowledgeTimer);
     clearTimeout(taskMapBackfill);
     clearInterval(dreamInterval);
     clearInterval(taskSyncInterval);
+    clearTimeout(followupStartup);
+    clearInterval(watchdog);
+    await Promise.all([followups.close(), leaderAlarms.close()]);
     await memoryDream.close();
     await Promise.all(ticks.values());
+    await knowledge.idle();
     removeQuestionHook();
     removeResolutionHook();
     unsubscribePlans();
     unsubscribeReads();
     stateListeners.clear();
+    removeAlarmCloseHook();
+    removeAlarmArchiveHook();
     removeArchiveHook();
     removeOpenHook();
     removeTaskMapCreateHook();

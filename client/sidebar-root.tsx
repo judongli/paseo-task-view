@@ -1,64 +1,37 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
-import type { PluginSidebarViewProps } from "@getpaseo/plugin/client";
-import { SecretaryDock } from "./secretary-dock";
-import { getDockTargetRequest, subscribeSecretaryNav } from "./secretary-nav-bridge";
-import { loadSidebarMode, saveSidebarMode, type SidebarMode } from "./secretary-dock-logic";
+import { openSecretaryScreen, rememberLastWorkspaceId } from "./secretary-nav-bridge";
 import { TaskSidebarView, type TaskSidebarViewProps } from "./sidebar-view";
 
-const SEGMENTS: ReadonlyArray<{ mode: SidebarMode; label: string }> = [
-  { mode: "secretary", label: "✦ 秘书" },
-  { mode: "tasks", label: "任务" },
-];
-
-/** Sidebar view: [✦ 秘书 | 任务] switch. Both children stay mounted; the inactive one is hidden. */
-export function SidebarRoot(props: TaskSidebarViewProps) {
+export function SidebarRoot({ openOffice, ...props }: TaskSidebarViewProps & { openOffice: () => void }) {
   const { theme } = props;
-  const [mode, setMode] = useState<SidebarMode>(loadSidebarMode);
-  const select = useCallback((next: SidebarMode) => {
-    setMode(next);
-    saveSidebarMode(next);
-  }, []);
-  // "@ 它说话" from the overview must reveal the Secretary even while the task list is showing.
-  useEffect(() => {
-    let handledSeq = getDockTargetRequest().seq;
-    return subscribeSecretaryNav(() => {
-      const { seq } = getDockTargetRequest();
-      if (seq === handledSeq) return;
-      handledSeq = seq;
-      setMode("secretary");
-    });
-  }, []);
+  const openSecretary = () => {
+    rememberLastWorkspaceId(props.active.workspace?.id ?? null);
+    if (openSecretaryScreen()) props.dismiss();
+  };
   return (
     <View style={[styles.root, { backgroundColor: theme.colors.surface0 }]}>
-      <View style={[styles.switchRow, { borderBottomColor: theme.colors.border }]}>
-        <View accessibilityRole="tablist" style={[styles.switch, { backgroundColor: theme.colors.surface1 }]}>
-          {SEGMENTS.map(({ mode: segment, label }) => {
-            const selected = mode === segment;
-            return (
-              <Pressable
-                key={segment}
-                testID={`sidebar-mode-${segment}`}
-                accessibilityRole="tab"
-                accessibilityState={{ selected }}
-                onPress={() => select(segment)}
-                style={[styles.segment, selected && { backgroundColor: theme.colors.surface2 }]}
-              >
-                <Text style={[styles.segmentText, {
-                  color: selected ? theme.colors.foreground : theme.colors.foregroundMuted,
-                  fontWeight: selected ? "600" : "400",
-                }]}>
-                  {label}
-                </Text>
-              </Pressable>
-            );
-          })}
-        </View>
+      <View style={[styles.actions, { borderBottomColor: theme.colors.border }]}>
+        <Pressable
+          testID="open-secretary"
+          accessibilityRole="button"
+          accessibilityLabel="打开秘书"
+          onPress={openSecretary}
+          style={({ pressed }) => [styles.secretary, { backgroundColor: pressed ? theme.colors.surface2 : theme.colors.surface1 }]}
+        >
+          <Text style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "600" }}>✦ 秘书</Text>
+        </Pressable>
+        <Pressable
+          testID="open-office"
+          accessibilityRole="button"
+          accessibilityLabel="打开办公室"
+          onPress={openOffice}
+          style={({ pressed }) => [styles.office, { backgroundColor: theme.colors.accent, opacity: pressed ? 0.75 : 1 }]}
+        >
+          <Text style={{ color: theme.colors.accentForeground, fontSize: 12, fontWeight: "600" }}>办公室 ↗</Text>
+        </Pressable>
       </View>
-      <View style={[styles.body, mode !== "secretary" && styles.hidden]}>
-        <SecretaryDock theme={theme} navigation={props.navigation} visible={mode === "secretary"} />
-      </View>
-      <View style={[styles.body, mode !== "tasks" && styles.hidden]}>
+      <View style={styles.body}>
         <TaskSidebarView {...props} />
       </View>
     </View>
@@ -67,10 +40,8 @@ export function SidebarRoot(props: TaskSidebarViewProps) {
 
 const styles = StyleSheet.create({
   root: { flex: 1, minHeight: 0 },
-  switchRow: { padding: 8, borderBottomWidth: 1 },
-  switch: { flexDirection: "row", borderRadius: 8, padding: 2, gap: 2 },
-  segment: { flex: 1, height: 26, borderRadius: 6, alignItems: "center", justifyContent: "center" },
-  segmentText: { fontSize: 12 },
+  actions: { flexDirection: "row", gap: 6, padding: 8, borderBottomWidth: 1 },
+  office: { borderRadius: 8, paddingHorizontal: 10, justifyContent: "center" },
+  secretary: { flex: 1, height: 30, borderRadius: 8, alignItems: "center", justifyContent: "center" },
   body: { flex: 1, minHeight: 0 },
-  hidden: { display: "none" },
 });

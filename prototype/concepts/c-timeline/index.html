@@ -1,0 +1,704 @@
+<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>总控台 · 时间泳道（塔台）</title>
+<style>
+  :root {
+    --paper: #f1ede2; --paper-2: #e8e2d2; --strip: #faf7ee; --ink: #1c1a15; --ink-2: #5b564a; --ink-3: #8f8979;
+    --line: #d8d1bd; --ask: #e58a00; --ask-bg: #fff0d2; --rev: #3b4bd1; --rev-bg: #e6e9fc;
+    --run: #17895a; --run-bg: #d8efe3; --idle: #8f8b80; --done: #17895a;
+    --sans: "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", system-ui, sans-serif;
+    --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+    --ease: cubic-bezier(.2, .8, .2, 1);
+    --now: 557px;
+    --labelw: 216px;
+    --W: 104px; --H: 38px;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: var(--paper); color: var(--ink); font: 13px/1.45 var(--sans); overflow: hidden; }
+  button { font: inherit; color: inherit; cursor: pointer; background: none; border: 0; padding: 0; }
+  input { font: inherit; color: inherit; }
+  :focus-visible { outline: 2px solid var(--ask); outline-offset: 2px; border-radius: 4px; }
+  .app { height: 100vh; display: flex; flex-direction: column; }
+
+  /* ── 顶部读数 ── */
+  .top { flex: none; background: var(--ink); color: var(--paper); display: flex; align-items: center; gap: 36px; padding: 6px 28px 6px 24px; height: 66px; }
+  .brand { width: calc(var(--labelw) - 24px); flex: none; }
+  .brand .k { font: 600 10.5px var(--mono); letter-spacing: .16em; color: #b8b19b; }
+  .brand h1 { margin: 0 0 1px; font-size: 18px; font-weight: 700; letter-spacing: .02em; }
+  .brand p { margin: 0; font-size: 10.5px; color: #b8b19b; line-height: 1.35; }
+  .reads { display: flex; gap: 8px; }
+  .read { display: flex; align-items: baseline; gap: 8px; padding: 4px 14px 4px 12px; border-radius: 10px; border: 1.5px solid transparent;
+    transition: background .2s, border-color .2s, transform .1s; text-align: left; }
+  .read b { font: 700 38px/1 var(--mono); letter-spacing: -.04em; font-variant-numeric: tabular-nums; }
+  .read span { font-size: 14px; font-weight: 600; letter-spacing: .04em; }
+  .read.wait b { color: #ffb23d; } .read.run b { color: #4fd194; } .read.idle b { color: #a8a392; }
+  .read:hover { background: rgba(255,255,255,.08); }
+  .read:active { transform: scale(.97); }
+  .read[aria-pressed="true"] { border-color: #f1ede2; background: rgba(255,255,255,.12); }
+  .read.bump b { animation: bump .5s var(--ease); }
+  @keyframes bump { 0% { transform: translateY(-8px) scale(1.15); } 100% { transform: none; } }
+  .done-chip { align-self: center; font: 600 11.5px var(--mono); color: #4fd194; border: 1px solid #2c6a50; padding: 2px 8px; border-radius: 99px; margin-left: 4px; }
+  .spacer { flex: 1; }
+  .longest { text-align: right; font-size: 12px; color: #b8b19b; max-width: 330px; }
+  .longest b { display: block; font: 600 12px var(--mono); letter-spacing: .06em; color: #ffb23d; margin-bottom: 1px; }
+  .longest button { color: var(--paper); font-weight: 600; font-size: 14px; border-bottom: 1px dashed #8f8979; }
+  .longest button:hover { color: #ffb23d; border-color: #ffb23d; }
+
+  /* ── 时间轴刻度 ── */
+  .axis { flex: none; display: grid; grid-template-columns: var(--labelw) 1fr; height: 26px; border-bottom: 1px solid var(--line); background: var(--paper); position: relative; z-index: 6; }
+  .axis .ax-l { padding-left: 24px; align-self: center; font: 600 10.5px var(--mono); letter-spacing: .12em; color: var(--ink-3); }
+  .axis .ax-t { position: relative; font-size: 11.5px; color: var(--ink-3); }
+  .ax-t .past { position: absolute; left: 6px; top: 5px; letter-spacing: .04em; }
+  .ax-t .nowchip { position: absolute; left: var(--now); top: 2px; transform: translateX(-50%); background: var(--ink); color: var(--paper);
+    font: 700 11.5px var(--mono); letter-spacing: .08em; padding: 3px 12px; border-radius: 99px; display: flex; gap: 8px; align-items: center; }
+  .nowchip i { width: 7px; height: 7px; border-radius: 50%; background: #ff5a3c; animation: ping 1.8s infinite; }
+  .ax-t .future { position: absolute; left: calc(var(--now) + 72px); top: 5px; }
+  .legend { position: absolute; right: 24px; top: 4px; display: flex; gap: 14px; font-size: 11px; }
+  .legend span { display: flex; align-items: center; gap: 5px; }
+  .legend em { width: 14px; height: 10px; display: inline-block; border-radius: 2px; }
+  .lg-gate { background: repeating-linear-gradient(45deg, var(--ask) 0 3px, var(--ink) 3px 6px); }
+  .lg-stall { background: repeating-linear-gradient(135deg, var(--idle) 0 1.5px, transparent 1.5px 4px); border: 1px solid var(--idle); }
+  .lg-run { background: var(--run-bg); border: 1px solid var(--run); }
+  .lg-todo { border: 1.5px dashed var(--ink-3); }
+
+  /* ── 泳道区 ── */
+  .board { flex: 1; min-height: 0; overflow-y: auto; overflow-x: hidden; scrollbar-width: thin; scrollbar-color: var(--line) transparent; }
+  .lanes { position: relative; min-height: 100%; padding-bottom: 20px; }
+  .nowline { position: absolute; top: 0; bottom: 0; left: calc(var(--labelw) + var(--now) - 1px); width: 2px; background: var(--ink); z-index: 2; pointer-events: none; opacity: .88; }
+  svg.deps { position: absolute; left: 0; top: 0; width: 100%; height: 100%; z-index: 1; pointer-events: none; overflow: visible; }
+  svg.deps path { fill: none; stroke-width: 1.8; transition: stroke .4s; }
+  svg.deps path.open { stroke: var(--ink-2); stroke-dasharray: 5 4; animation: dash 1.2s linear infinite; }
+  svg.deps path.ok { stroke: var(--done); }
+  svg.deps circle.open { fill: var(--ink-2); } svg.deps circle.ok { fill: var(--done); }
+  @keyframes dash { to { stroke-dashoffset: -18; } }
+
+  .lane { position: relative; background: var(--strip); border-bottom: 1px solid var(--line); overflow: hidden; transition: opacity .3s, height .42s var(--ease), background .4s; }
+  .lane::before { content: ""; position: absolute; left: 0; top: 0; bottom: 0; width: 5px; background: var(--c, var(--idle)); z-index: 4; }
+  .lane.s-ask { --c: var(--ask); } .lane.s-review { --c: var(--rev); } .lane.s-run { --c: var(--run); } .lane.s-idle { --c: var(--idle); } .lane.s-done { --c: var(--done); }
+  .lane.s-ask { background: linear-gradient(90deg, var(--strip) 0, #fff6e0 calc(var(--labelw) + var(--now) - 120px), #fff3d6 calc(var(--labelw) + var(--now)), var(--strip) calc(var(--labelw) + var(--now) + 260px)); }
+  .lane.s-review { background: linear-gradient(90deg, var(--strip) 0, #eef0fd calc(var(--labelw) + var(--now) - 120px), #e9ecfc calc(var(--labelw) + var(--now)), var(--strip) calc(var(--labelw) + var(--now) + 260px)); }
+  .lane.s-idle { background: #ebe8de; }
+  .lane.s-done { background: #eef3ea; }
+  .lane.dim { opacity: .26; }
+  .lane.fresh { animation: drop .6s var(--ease), glow 1.8s ease-out; }
+  @keyframes drop { from { opacity: 0; margin-top: -40px; } }
+  @keyframes glow { 0%, 30% { box-shadow: inset 0 0 0 2px var(--run); } 100% { box-shadow: inset 0 0 0 2px transparent; } }
+  .lane-row { display: grid; grid-template-columns: var(--labelw) 1fr; }
+  .lane:hover > .lane-row .name { text-decoration: underline; text-decoration-color: var(--ink-3); text-underline-offset: 3px; }
+
+  /* 左侧标签 */
+  .who { padding: 4px 12px 4px 24px; display: flex; flex-direction: column; justify-content: center; gap: 2px; min-width: 0; position: relative; }
+  .name { font-size: 15px; font-weight: 700; text-align: left; letter-spacing: .01em; line-height: 1.25; border-radius: 4px; }
+  .name:hover { color: #000; }
+  .sub { font-size: 11.5px; color: var(--ink-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .stat { font-size: 11.5px; color: var(--ink-2); display: flex; flex-wrap: wrap; gap: 2px 7px; align-items: center; }
+  .pill { font: 700 10.5px var(--mono); letter-spacing: .06em; padding: 1px 7px; border-radius: 3px; color: #fff; background: var(--c); }
+  .s-idle .pill { background: var(--idle); }
+  .mono { font-family: var(--mono); font-variant-numeric: tabular-nums; }
+  .livedot { width: 7px; height: 7px; border-radius: 50%; background: var(--run); display: inline-block; animation: ping 1.6s infinite; }
+  .dep-tag { font: 600 10.5px var(--mono); color: var(--ink-2); }
+  .unread {  font: 700 10.5px var(--mono); background: #e5482d; color: #fff; padding: 1px 6px; border-radius: 99px; animation: bump .5s var(--ease); }
+  .chat { position: absolute; right: 10px; bottom: 8px; width: 26px; height: 26px; border-radius: 7px; border: 1.5px solid var(--line); display: grid; place-items: center; opacity: 0; transition: opacity .15s, background .15s, border-color .15s; color: var(--ink-2); }
+  .lane:hover .chat, .chat:focus-visible { opacity: 1; }
+  .chat:hover { background: var(--ink); color: var(--paper); border-color: var(--ink); }
+  .chat svg { width: 14px; height: 14px; }
+
+  /* 轨道 */
+  .track { position: relative; padding: 6px 24px 6px 0; }
+  .gz { position: relative; z-index: 5; padding-bottom: 10px; padding-top: 1px; }
+  .row { position: relative; height: var(--H); z-index: 3; }
+  .lw { position: absolute; left: 0; top: 0; width: var(--now); height: 100%; -webkit-mask-image: linear-gradient(90deg, transparent 0, #000 90px); mask-image: linear-gradient(90deg, transparent 0, #000 90px); }
+
+  .blk { position: absolute; top: 0; width: var(--W); height: var(--H); padding: 4px 8px; border-radius: 6px; font-size: 11.5px; line-height: 1.3; display: flex; align-items: center;
+    transition: left .55s var(--ease), opacity .3s; }
+  .blk span { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; word-break: break-all; }
+  .blk.d { background: color-mix(in oklab, var(--ink) 12%, var(--paper)); border: 1px solid color-mix(in oklab, var(--ink) 16%, var(--paper)); border-left: 4px solid var(--done); opacity: var(--age, 1); color: var(--ink); }
+  .blk.c { background-color: var(--run-bg); border: 1.5px solid var(--run); color: #0c4a2f; font-weight: 600;
+    background-image: repeating-linear-gradient(115deg, rgba(23,137,90,.2) 0 7px, transparent 7px 14px); background-size: 200% 100%; animation: flow 1.6s linear infinite; }
+  .blk.c.queued { opacity: .5; animation: none; background-image: none; border-style: dashed; }
+  .blk.t, .blk.g { background: var(--paper); border: 1.5px dashed var(--ink-3); color: var(--ink-2); }
+  .blk.g { border-color: var(--rev); color: var(--rev); font-weight: 600; }
+  .s-idle .blk.t { color: var(--ink-3); border-color: #b8b3a5; background: #ebe8de; }
+  @keyframes flow { to { background-position: 28px 0; } }
+  @keyframes ping { 0% { box-shadow: 0 0 0 0 rgba(255,90,60,.55); } 70%, 100% { box-shadow: 0 0 0 8px rgba(255,90,60,0); } }
+  .s-run .head { position: absolute; left: calc(var(--now) - 6px); top: calc(var(--H) / 2 - 6px); width: 12px; height: 12px; border-radius: 50%; background: var(--run); border: 2px solid var(--paper); z-index: 4; animation: ping2 1.6s infinite; }
+  @keyframes ping2 { 0% { box-shadow: 0 0 0 0 rgba(23,137,90,.6); } 70%, 100% { box-shadow: 0 0 0 9px rgba(23,137,90,0); } }
+
+  .stall { position: absolute; top: 4px; height: calc(var(--H) - 8px); border-radius: 4px; display: grid; place-items: center; font: 600 10.5px var(--mono); letter-spacing: .04em; color: var(--ink-2);
+    background: repeating-linear-gradient(135deg, color-mix(in oklab, var(--c) 55%, transparent) 0 1.5px, transparent 1.5px 6px); border: 1px solid color-mix(in oklab, var(--c) 50%, transparent); border-right: 0; border-radius: 4px 0 0 4px; transition: width .5s var(--ease), left .5s var(--ease); }
+  .stall span { background: var(--strip); padding: 0 5px; border-radius: 3px; white-space: nowrap; }
+  .s-ask .stall span { background: #fff3d6; } .s-review .stall span { background: #e9ecfc; } .s-idle .stall span { background: #ebe8de; }
+  .s-ask .stall { --c: var(--ask); } .s-review .stall { --c: var(--rev); }
+
+  .barrier { position: absolute; left: calc(var(--now) - 7px); top: -5px; width: 14px; height: calc(var(--H) + 10px); border-radius: 3px; z-index: 4; border: 2px solid var(--ink);
+    background: repeating-linear-gradient(45deg, var(--gc) 0 6px, var(--ink) 6px 12px); box-shadow: 0 0 0 3px var(--strip), 3px 4px 0 3px rgba(28,26,21,.25); transition: transform .45s var(--ease), opacity .4s; transform-origin: 50% 0; }
+  .s-ask .barrier { --gc: var(--ask); animation: gatepulse 2s ease-in-out infinite; } .s-review .barrier { --gc: var(--rev); }
+  @keyframes gatepulse { 50% { box-shadow: 0 0 0 3px var(--strip), 0 0 0 9px rgba(229,138,0,.25), 3px 4px 0 3px rgba(28,26,21,.25); } }
+  .opening .barrier { transform: translateY(-140%) rotate(-12deg); opacity: 0; animation: none; }
+  .opening .bubble { opacity: 0; transform: translateY(-10px) scale(.97); }
+
+  /* 气泡（闸门） */
+  .bubble { position: relative; width: 700px; margin-left: calc(var(--now) - 350px); background: #fffdf6; border: 2px solid var(--gc); border-radius: 10px; padding: 6px 12px 7px;
+    box-shadow: 4px 4px 0 color-mix(in oklab, var(--gc) 35%, transparent); transition: opacity .3s, transform .35s var(--ease); }
+  .bubble::after { content: ""; position: absolute; left: calc(50% - 8px); bottom: -9px; width: 14px; height: 14px; background: #fffdf6; border: 2px solid var(--gc); border-top: 0; border-left: 0; transform: rotate(45deg); border-radius: 0 0 3px 0; }
+  .bubble.ask { --gc: var(--ask); } .bubble.rev { --gc: var(--rev); }
+  .bh { display: flex; align-items: baseline; gap: 10px; }
+  .q { font-size: 15px; font-weight: 700; flex: 1; line-height: 1.35; }
+  .wait { font: 700 11px var(--mono); color: var(--gc); letter-spacing: .03em; white-space: nowrap; }
+  .why { font-size: 11.5px; color: var(--ink-2); font-weight: 400; margin-left: 8px; }
+  .opts { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+  .opt { border: 1.5px solid var(--ink); background: #fff; border-radius: 6px; padding: 4px 10px; font-size: 12.5px; font-weight: 600; display: flex; gap: 6px; align-items: baseline;
+    box-shadow: 2px 2px 0 var(--ink); transition: transform .08s, box-shadow .08s, background .15s, color .15s; }
+  .opt small { font-weight: 400; font-size: 11px; color: var(--ink-3); }
+  .opt i { font: 700 10px var(--mono); font-style: normal; background: var(--ask); color: #fff; padding: 0 5px; border-radius: 3px; }
+  .opt.rec { background: var(--ask-bg); }
+  .opt:hover { background: var(--ink); color: var(--paper); transform: translate(-1px, -1px); box-shadow: 3px 3px 0 var(--ask); }
+  .opt:hover small { color: #cfc8b3; }
+  .opt:active { transform: translate(2px, 2px); box-shadow: none; }
+  .rv-row { display: flex; align-items: center; gap: 8px; margin-top: 7px; flex-wrap: wrap; }
+  .crit { display: flex; gap: 2px; } .crit i { width: 12px; height: 8px; border-radius: 2px; background: var(--done); } .crit i.x { background: #e5482d; }
+  .crit-t { font: 600 11px var(--mono); color: var(--ink-2); }
+  .crit-t.warn { color: #c4311a; }
+  .shot { font-size: 11px; color: var(--ink-2); border: 1px solid var(--line); background: var(--strip); border-radius: 4px; padding: 1px 7px 1px 5px; }
+  .shot::before { content: "▣ "; color: var(--ink-3); }
+  .btn { border: 1.5px solid var(--ink); border-radius: 6px; padding: 4px 12px; font-size: 12.5px; font-weight: 700; box-shadow: 2px 2px 0 var(--ink); background: #fff; transition: transform .08s, box-shadow .08s, background .15s, color .15s; }
+  .btn:hover { transform: translate(-1px, -1px); box-shadow: 3px 3px 0 var(--ink); }
+  .btn:active { transform: translate(2px, 2px); box-shadow: none; }
+  .btn.pass { background: var(--done); color: #fff; } .btn.pass:hover { background: #0f7348; }
+  .btn.ghost { background: transparent; box-shadow: none; border-color: transparent; font-weight: 500; color: var(--ink-2); }
+  .btn.ghost:hover { background: var(--paper-2); box-shadow: none; transform: none; }
+  .btn.danger { background: #fff; color: #b9301b; border-color: #b9301b; box-shadow: 2px 2px 0 #b9301b; } .btn.danger:hover { background: #b9301b; color: #fff; box-shadow: 3px 3px 0 var(--ink); }
+  .btn:disabled { opacity: .4; pointer-events: none; }
+  .sp { flex: 1; }
+  .why-in { flex: 1; min-width: 200px; border: 1.5px solid var(--ink); border-radius: 6px; padding: 4px 9px; background: #fff; font-size: 12.5px; }
+  .why-in:focus { outline: 2px solid var(--rev); outline-offset: 1px; }
+
+  .poke { position: absolute; left: calc(var(--now) + 14px); top: 3px; height: 32px; width: 84px; border: 1.5px solid var(--ink-2); border-radius: 6px; font-weight: 700; font-size: 12.5px; color: var(--ink-2);
+    background: var(--paper); transition: background .15s, color .15s, transform .08s; }
+  .poke:hover { background: var(--ink); color: var(--paper); border-color: var(--ink); }
+  .poke:active { transform: translateY(1px); }
+  .stopcap { position: absolute; left: calc(var(--now) - 5px); top: 2px; width: 10px; height: calc(var(--H) - 4px); background: var(--idle); border-radius: 3px; z-index: 4; }
+
+  /* 流动动画 */
+  .flowing .blk, .flowing .stall, .flowing .poke { animation-name: slide; animation-duration: .7s; animation-timing-function: var(--ease); animation-fill-mode: backwards; }
+  .flowing .blk.c { animation: slide .7s var(--ease) backwards, flow 1.6s linear infinite; }
+  @keyframes slide { from { transform: translateX(110px); opacity: 0; } }
+
+  /* 展开面板 */
+  .panel { display: grid; grid-template-rows: 0fr; transition: grid-template-rows .4s var(--ease); }
+  .lane.open .panel { grid-template-rows: 1fr; }
+  .panel-in { min-height: 0; overflow: hidden; }
+  .pgrid { position: relative; z-index: 8; display: grid; grid-template-columns: 300px 1fr; gap: 0; margin: 4px 24px 16px 24px; background: #fffdf8; border: 1.5px solid var(--ink); border-radius: 10px; box-shadow: 5px 5px 0 rgba(28,26,21,.18); overflow: hidden; }
+  .p-steps { padding: 12px 14px; border-right: 1px solid var(--line); max-height: 290px; overflow-y: auto; }
+  .p-chat { padding: 12px 16px; display: flex; flex-direction: column; min-width: 0; }
+  .pgrid h4 { margin: 0 0 8px; font-size: 11px; font-family: var(--mono); letter-spacing: .12em; color: var(--ink-3); display: flex; justify-content: space-between; align-items: baseline; }
+  .pgrid h4 button { font-size: 11px; color: var(--ink-2); font-family: var(--sans); letter-spacing: 0; padding: 1px 6px; border-radius: 4px; }
+  .pgrid h4 button:hover { background: var(--paper-2); }
+  .p-steps ol { margin: 0; padding: 0; list-style: none; position: relative; }
+  .p-steps li { position: relative; padding: 3px 0 3px 22px; font-size: 12.5px; color: var(--ink-2); }
+  .p-steps li::before { content: ""; position: absolute; left: 4px; top: 8px; width: 10px; height: 10px; border-radius: 50%; border: 2px solid var(--ink-3); background: var(--paper); }
+  .p-steps li::after { content: ""; position: absolute; left: 8px; top: 20px; bottom: -8px; width: 2px; background: var(--line); }
+  .p-steps li:last-child::after { display: none; }
+  .p-steps li.f-d { color: var(--ink); } .p-steps li.f-d::before { background: var(--done); border-color: var(--done); }
+  .p-steps li.f-c { color: var(--run); font-weight: 700; } .p-steps li.f-c::before { border-color: var(--run); background: var(--run-bg); animation: ping2 1.6s infinite; }
+  .p-steps li.f-w { color: #a35c00; font-weight: 700; } .p-steps li.f-w::before { border-color: var(--ask); background: var(--ask); }
+  .p-steps li em { font: 600 10px var(--mono); font-style: normal; margin-left: 6px; color: var(--ask); }
+  .thread { flex: 1; overflow-y: auto; max-height: 180px; display: flex; flex-direction: column; gap: 7px; padding-right: 4px; scrollbar-width: thin; }
+  .msg { max-width: 82%; }
+  .msg .mh { font: 10.5px var(--mono); color: var(--ink-3); margin-bottom: 1px; }
+  .msg .mb { background: var(--paper); border-radius: 10px 10px 10px 3px; padding: 6px 11px; font-size: 13px; line-height: 1.45; }
+  .msg.me { align-self: flex-end; text-align: right; } .msg.me .mb { background: var(--ink); color: var(--paper); border-radius: 10px 10px 3px 10px; text-align: left; }
+  .typing .mb { display: flex; gap: 4px; padding: 10px 12px; } .typing i { width: 6px; height: 6px; border-radius: 50%; background: var(--ink-3); animation: tdot 1s infinite; } .typing i:nth-child(2) { animation-delay: .15s; } .typing i:nth-child(3) { animation-delay: .3s; }
+  @keyframes tdot { 40% { transform: translateY(-4px); opacity: .5; } }
+  .reply { display: flex; gap: 8px; margin-top: 10px; }
+  .reply input { flex: 1; border: 1.5px solid var(--ink); border-radius: 7px; padding: 7px 11px; background: #fff; font-size: 13px; }
+  .reply input:focus { outline: 2px solid var(--ask); outline-offset: 1px; }
+  .quick { display: flex; gap: 6px; margin-top: 7px; }
+  .quick button { font-size: 11.5px; color: var(--ink-2); border: 1px solid var(--line); border-radius: 99px; padding: 1px 10px; background: var(--strip); }
+  .quick button:hover { border-color: var(--ink); color: var(--ink); }
+
+  /* 底部命令条 */
+  .cmd { flex: none; display: flex; align-items: center; gap: 14px; padding: 8px 28px 8px 24px; background: var(--ink); color: var(--paper); height: 54px; position: relative; z-index: 7; }
+  .cmd label { width: calc(var(--labelw) - 24px); font: 600 10.5px var(--mono); letter-spacing: .14em; color: #b8b19b; flex: none; }
+  .cmd label b { display: block; font: 700 15px var(--sans); letter-spacing: .02em; color: var(--paper); margin-top: 1px; }
+  .cmd input { flex: 1; height: 34px; border-radius: 8px; border: 1.5px solid #5b564a; background: #2a2820; color: var(--paper); padding: 0 14px; font-size: 15px; transition: border-color .15s, background .15s; }
+  .cmd input::placeholder { color: #8f8979; }
+  .cmd input:focus { outline: none; border-color: #ffb23d; background: #33302a; }
+  .cmd button { height: 34px; padding: 0 18px; border-radius: 8px; background: #ffb23d; color: var(--ink); font-weight: 800; font-size: 13.5px; box-shadow: 2px 2px 0 #f1ede2; transition: transform .08s, box-shadow .08s; }
+  .cmd button:hover { transform: translate(-1px, -1px); box-shadow: 3px 3px 0 #f1ede2; }
+  .cmd button:active { transform: translate(2px, 2px); box-shadow: none; }
+  .cmd button:disabled { opacity: .4; pointer-events: none; }
+  .cmd kbd { font: 11px var(--mono); border: 1px solid #5b564a; border-radius: 4px; padding: 0 5px; color: #b8b19b; }
+
+  /* 撤销提示 */
+  #toast { position: fixed; left: 50%; bottom: 78px; transform: translate(-50%, 20px); opacity: 0; pointer-events: none; z-index: 20; background: var(--paper); color: var(--ink); border: 2px solid var(--ink);
+    border-radius: 10px; padding: 9px 12px 11px 16px; box-shadow: 5px 5px 0 var(--ask); display: flex; align-items: center; gap: 14px; font-size: 13.5px; font-weight: 600; transition: opacity .25s, transform .35s var(--ease); overflow: hidden; max-width: 760px; }
+  #toast.on { opacity: 1; transform: translate(-50%, 0); pointer-events: auto; }
+  #toast button { font-weight: 800; color: var(--ink); border: 1.5px solid var(--ink); border-radius: 6px; padding: 2px 11px; background: #fff; }
+  #toast button:hover { background: var(--ink); color: var(--paper); }
+  #toast .bar { position: absolute; left: 0; bottom: 0; height: 3px; width: 100%; background: var(--ask); transform-origin: left; }
+  #toast.on .bar { animation: shrink 7s linear forwards; }
+  @keyframes shrink { to { transform: scaleX(0); } }
+
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after { animation: none !important; transition: none !important; }
+  }
+</style>
+</head>
+<body>
+<div class="app">
+  <header class="top">
+    <div class="brand"><div class="k">⌘M · TOWER</div><h1>总控台</h1><p id="meta"></p></div>
+    <div class="reads" id="reads"></div>
+    <div class="spacer"></div>
+    <div class="longest" id="longest"></div>
+  </header>
+  <div class="axis">
+    <div class="ax-l">LEADER</div>
+    <div class="ax-t">
+      <span class="past">◂ 已完成 · 越旧越淡</span>
+      <span class="nowchip"><i></i>现在 <span id="clock">12:00</span></span>
+      <span class="future">待做 ▸</span>
+      <div class="legend"><span><em class="lg-gate"></em>闸门＝等你</span><span><em class="lg-run"></em>进行中</span><span><em class="lg-stall"></em>停滞时长</span><span><em class="lg-todo"></em>待做</span></div>
+    </div>
+  </div>
+  <div class="board" id="board">
+    <div class="lanes" id="lanes">
+      <svg class="deps" id="deps" aria-hidden="true"></svg>
+      <div class="nowline"></div>
+    </div>
+  </div>
+  <form class="cmd" id="newform">
+    <label>NEW LANE<b>新开任务</b></label>
+    <input id="newtext" autocomplete="off" placeholder="一句话说清要做什么，回车开一条新泳道…" aria-label="新开任务" />
+    <kbd>/</kbd>
+    <button type="submit" id="newbtn" disabled>开一条泳道</button>
+  </form>
+</div>
+<div id="toast" role="status" aria-live="polite"><span class="msg"></span><button type="button" id="undo">撤销</button><i class="bar"></i></div>
+
+<script src="../data.js"></script>
+<script>
+(() => {
+  const D = window.BOARD_DATA;
+  const W = 104, G = 6, SLOT = W + G, LABELW = 216;
+  const RM = matchMedia("(prefers-reduced-motion: reduce)").matches;
+  const $ = (s, r = document) => r.querySelector(s);
+  const clone = (o) => JSON.parse(JSON.stringify(o));
+  const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+  const parse = (s) => { const i = s.lastIndexOf(":"); return { t: s.slice(0, i), f: s.slice(i + 1) }; };
+  const pad = (n) => String(n).padStart(2, "0");
+
+  let L = clone(D.leaders).map((l) => ({ ...l, steps: l.steps.map(parse), waitMin: l.updatedMin, unread: 0 }));
+  let clockMin = 12 * 60, seq = 0;
+  const ui = { open: null, filter: null, rejecting: new Set() };
+  const byId = (id) => L.find((l) => l.id === id);
+  const clockStr = () => pad(Math.floor(clockMin / 60)) + ":" + pad(clockMin % 60);
+  const isGate = (l) => l.state === "ask" || l.state === "review";
+  const group = (l) => (isGate(l) ? "wait" : l.state === "run" ? "run" : l.state === "idle" ? "idle" : "done");
+  const ago = (m) => (m < 1 ? "刚刚" : m < 60 ? m + " 分钟" : m < 1440 ? Math.floor(m / 60) + " 小时" : Math.floor(m / 1440) + " 天");
+  const stallPx = (m) => Math.min(150, Math.round(22 * Math.log(1 + m / 4)));
+
+  /* ───── 布局计算 ───── */
+  function layout(l) {
+    const left = [], right = []; let gated = false;
+    l.steps.forEach((s) => {
+      if (s.f === "w") { gated = true; return; }
+      if (s.f === "d" && right.length === 0) left.push(s); else right.push(s);
+    });
+    if (l.state === "review") right.push({ t: "验收通过后收口", f: "g" });
+    return { left, right, gated };
+  }
+  const openDeps = (l) => (l.dependsOn || []).map(byId).filter((d) => d && d.state !== "done");
+  function startOff(l) {
+    let base = 14 + (l.state === "idle" ? 96 : 0);
+    const open = openDeps(l);
+    if (open.length) base = Math.max(base, Math.max(...open.map(endX)) + 44);
+    return base;
+  }
+  function endX(l) {
+    if (l.state === "done") return 0;
+    const n = layout(l).right.length;
+    return n ? startOff(l) + n * SLOT - G : 14;
+  }
+  const stallOf = (l) => (isGate(l) ? stallPx(l.waitMin) : l.state === "idle" ? stallPx(l.updatedMin) : 0);
+
+  /* ───── HTML ───── */
+  const ICON_CHAT = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 3.5h11v7h-6l-3 2.5v-2.5h-2z"/></svg>';
+
+  function whoHTML(l) {
+    let stat = "";
+    if (l.state === "ask") stat = `<span class="pill">等你拍板</span><span class="mono">已卡 ${ago(l.waitMin)}</span>`;
+    else if (l.state === "review") stat = `<span class="pill">等你验收</span><span class="mono">已等 ${ago(l.waitMin)}</span>`;
+    else if (l.state === "run") stat = `<span class="livedot"></span><span>${esc(l.activity || "正在推进")}</span>`;
+    else if (l.state === "idle") stat = `<span class="pill">停着</span><span class="mono">停了 ${ago(l.updatedMin)}</span>`;
+    else stat = `<span class="pill">已验收 ✓</span>`;
+    const dep = openDeps(l);
+    const extra = l.state === "idle" && l.idleReason ? `<span>${esc(l.idleReason)}</span>` : "";
+    const depT = dep.length ? `<span class="dep-tag">⛓ 还差 ${dep.length} 件</span>` : l.dependsOn ? `<span class="dep-tag" style="color:var(--done)">⛓ 前置都好了</span>` : "";
+    return `<div class="who">
+      <button class="name" title="${esc(l.project)} · ${esc(l.thing)}" data-act="toggle" aria-expanded="${ui.open === l.id}">${esc(l.name)}</button>
+      ${isGate(l) ? `<div class="sub">${esc(l.project)} · ${esc(l.thing)}</div>` : ""}
+      <div class="stat">${stat}${extra}${depT}${l.unread ? `<span class="unread">${l.unread} 条新回复</span>` : ""}</div>
+      <button class="chat" data-act="chat" aria-label="追问 ${esc(l.name)}" title="追问或补充指示">${ICON_CHAT}</button>
+    </div>`;
+  }
+
+  function bubbleHTML(l) {
+    if (l.state === "ask") {
+      const a = l.ask;
+      return `<div class="gz"><div class="bubble ask" role="group" aria-label="待拍板：${esc(a.q)}">
+        <div class="bh"><div class="q">${esc(a.q)}<span class="why">${esc(a.why)}</span></div><span class="wait">已卡 ${ago(l.waitMin)}</span></div>
+        <div class="opts">${a.options.map((o, i) => `<button class="opt ${o.recommended ? "rec" : ""}" data-act="opt" data-i="${i}" ${o.hint ? `title="${esc(o.hint)}"` : ""}>${esc(o.label)}${o.recommended ? "<i>建议</i>" : ""}</button>`).join("")}</div>
+      </div></div>`;
+    }
+    if (l.state === "review") {
+      const r = l.review, c = r.criteria, bad = c.passed < c.total;
+      const segs = Array.from({ length: c.total }, (_, i) => `<i class="${i < c.passed ? "" : "x"}"></i>`).join("");
+      const rejecting = ui.rejecting.has(l.id);
+      const body = rejecting
+        ? `<div class="rv-row"><input class="why-in" data-role="why" placeholder="打回原因（会原话发给 Leader）" aria-label="打回原因" />
+            <button class="btn danger" data-act="rejok" disabled>确认打回</button><button class="btn ghost" data-act="rejno">取消</button></div>`
+        : `<div class="rv-row"><span class="crit">${segs}</span><span class="crit-t ${bad ? "warn" : ""}">${c.passed}/${c.total} 标准${bad ? " · 有未过项" : "通过"}</span>
+            <span class="shot" title="${esc(r.shots.join(" / "))}">${r.shots.length} 张截图</span><span class="sp"></span>
+            <button class="btn pass" data-act="pass">通过 ✓</button><button class="btn" data-act="reject">打回…</button></div>`;
+      return `<div class="gz"><div class="bubble rev" role="group" aria-label="待验收：${esc(l.name)}">
+        <div class="bh"><div class="q">${esc(r.conclusion)}</div><span class="wait">已等 ${ago(l.waitMin)}</span></div>${body}</div></div>`;
+    }
+    return "";
+  }
+
+  function rowHTML(l) {
+    const { left, right, gated } = layout(l);
+    const stall = stallOf(l), n = left.length;
+    const leftRev = left.slice().reverse();
+    const stallLabel = stall >= 64 ? `<span>${l.state === "idle" ? "停了" : "卡了"} ${ago(isGate(l) ? l.waitMin : l.updatedMin)}</span>` : "";
+    const stallEl = stall ? `<div class="stall" style="width:${stall}px;left:calc(var(--now) - ${stall}px)">${stallLabel}</div>` : "";
+    const lefts = leftRev.map((s, i) => {
+      const x = stall + 8 + (i + 1) * W + i * G;
+      const age = Math.max(0.32, 1 - i * 0.14);
+      return `<div class="blk d" title="${esc(s.t)}" style="left:calc(var(--now) - ${x}px);--age:${age}"><span>${esc(s.t)}</span></div>`;
+    }).join("");
+    const off = startOff(l);
+    const queued = isGate(l);
+    const rights = right.map((s, j) => {
+      const x = off + j * SLOT, c = s.f === "c" ? " c" + (queued ? " queued" : "") : s.f === "g" ? " g" : " t";
+      return `<div class="blk${c}" title="${esc(s.t)}" style="left:calc(var(--now) + ${x}px)"><span>${esc(s.t)}</span></div>`;
+    }).join("");
+    let mark = "";
+    if (isGate(l)) mark = `<div class="barrier"></div>`;
+    else if (l.state === "run") mark = `<div class="head"></div>`;
+    else if (l.state === "idle") mark = `<div class="stopcap"></div><button class="poke" data-act="poke" title="发一句催促给 ${esc(l.name)}">催一下</button>`;
+    return `${whoHTML(l)}
+      <div class="track">${bubbleHTML(l)}
+        <div class="row"><div class="lw">${stallEl}${lefts}</div>${mark}${rights}</div>
+      </div>`;
+  }
+
+  function stepsHTML(l) {
+    const done = l.steps.filter((s) => s.f === "d").length;
+    return `<h4><span>步骤进展 ${done}/${l.steps.length}</span></h4><ol>${l.steps.map((s) => `<li class="f-${s.f}">${esc(s.t)}${s.f === "w" ? "<em>等你</em>" : s.f === "c" ? "<em style='color:var(--run)'>进行中</em>" : ""}</li>`).join("")}</ol>`;
+  }
+  function threadHTML(l) {
+    return l.thread.map((m) => m.who === "typing"
+      ? `<div class="msg typing"><div class="mh">Leader</div><div class="mb"><i></i><i></i><i></i></div></div>`
+      : `<div class="msg ${m.who === "me" ? "me" : ""}"><div class="mh">${m.who === "me" ? "你" : "Leader"} · ${esc(m.at)}</div><div class="mb">${esc(m.text)}</div></div>`).join("");
+  }
+  function panelHTML(l) {
+    return `<div class="panel"><div class="panel-in"><div class="pgrid">
+      <div class="p-steps">${stepsHTML(l)}</div>
+      <div class="p-chat"><h4><span>与 ${esc(l.name)} 的对话</span><button data-act="toggle">收起 Esc</button></h4>
+        <div class="thread">${threadHTML(l)}</div>
+        <form class="reply" data-role="reply"><input data-role="msg" placeholder="追问，或补充一句指示…" aria-label="发给 ${esc(l.name)}" autocomplete="off" /><button class="btn pass" type="submit">发送</button></form>
+        <div class="quick"><button type="button" data-act="quick" data-q="现在到哪一步了？">现在到哪一步了？</button><button type="button" data-act="quick" data-q="先停一下，我想想再说">先停一下</button><button type="button" data-act="quick" data-q="优先做这件，别的往后放">优先做这件</button></div>
+      </div></div></div></div>`;
+  }
+
+  /* ───── 渲染 ───── */
+  const lanesEl = $("#lanes"), boardEl = $("#board");
+  const laneEl = (id) => $(`.lane[data-id="${id}"]`, lanesEl);
+  const laneClass = (l) => `lane s-${l.state}${ui.open === l.id ? " open" : ""}${ui.filter && group(l) !== ui.filter ? " dim" : ""}`;
+
+  function buildLane(l) {
+    const el = document.createElement("section");
+    el.dataset.id = l.id; el.className = laneClass(l);
+    el.innerHTML = `<div class="lane-row">${rowHTML(l)}</div>${panelHTML(l)}`;
+    return el;
+  }
+  function renderRow(id) {
+    const l = byId(id), el = laneEl(id); if (!l || !el) return;
+    el.className = laneClass(l) + (el.classList.contains("fresh") ? " fresh" : "");
+    $(".lane-row", el).innerHTML = rowHTML(l);
+    $(".p-steps", el).innerHTML = stepsHTML(l);
+    renderThread(id);
+    scheduleDeps();
+  }
+  function renderThread(id) {
+    const l = byId(id), el = laneEl(id); if (!l || !el) return;
+    const t = $(".thread", el); t.innerHTML = threadHTML(l); t.scrollTop = t.scrollHeight;
+  }
+  function renderAll() {
+    $$lanes().forEach((e) => e.remove());
+    L.forEach((l) => lanesEl.appendChild(buildLane(l)));
+    renderHead(); scheduleDeps();
+  }
+  const $$lanes = () => [...lanesEl.querySelectorAll(".lane")];
+  const relayoutAll = () => { L.forEach((l) => renderRow(l.id)); };
+
+  let lastCounts = {};
+  function renderHead() {
+    const c = { wait: 0, run: 0, idle: 0, done: 0 };
+    L.forEach((l) => c[group(l)]++);
+    const defs = [["wait", "等你"], ["run", "在跑"], ["idle", "停着"]];
+    $("#reads").innerHTML = defs.map(([k, t]) => `<button class="read ${k} ${lastCounts[k] !== undefined && lastCounts[k] !== c[k] ? "bump" : ""}" data-filter="${k}" aria-pressed="${ui.filter === k}" title="只看「${t}」的泳道"><b>${c[k]}</b><span>${t}</span></button>`).join("")
+      + (c.done ? `<span class="done-chip">已验收 ${c.done}</span>` : "");
+    lastCounts = c;
+    const s = D.sinceLastVisit;
+    $("#meta").textContent = `上次来 ${D.lastVisit} · 期间 ${s.stepsDone} 步完成 · ${s.newAsks} 个新问题 · ${s.merged} 件合入`;
+    const gates = L.filter(isGate).sort((a, b) => b.waitMin - a.waitMin);
+    $("#longest").innerHTML = gates.length
+      ? `<b>最久被你挡住 · ${ago(gates[0].waitMin)}</b><button data-act="jump" data-id="${gates[0].id}">${esc(gates[0].name)}</button>`
+      : `<b>畅通</b>没有任何事被你挡住`;
+  }
+
+  /* 依赖连线 */
+  let depRaf = 0;
+  function scheduleDeps() {
+    const until = performance.now() + (RM ? 60 : 620);
+    cancelAnimationFrame(depRaf);
+    const tick = () => { drawDeps(); if (performance.now() < until) depRaf = requestAnimationFrame(tick); };
+    depRaf = requestAnimationFrame(tick);
+  }
+  function drawDeps() {
+    const svg = $("#deps"), box = lanesEl.getBoundingClientRect();
+    const nowX = LABELW + parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--now"));
+    const mid = (id) => { const r = $(`.lane[data-id="${id}"] .row`, lanesEl); if (!r) return null; const b = r.getBoundingClientRect(); return b.top - box.top + b.height / 2; };
+    let out = "";
+    L.forEach((l) => (l.dependsOn || []).forEach((id) => {
+      const d = byId(id); if (!d) return;
+      const y1 = mid(d.id), y2 = mid(l.id); if (y1 == null || y2 == null) return;
+      const ok = d.state === "done";
+      const x1 = nowX + (ok ? 0 : endX(d)) + 2, x2 = nowX + startOff(l) - 3;
+      const k = Math.max(40, (x2 - x1) / 2);
+      out += `<path class="${ok ? "ok" : "open"}" d="M${x1} ${y1} C${x1 + k} ${y1} ${x2 - k} ${y2} ${x2} ${y2}"/><circle class="${ok ? "ok" : "open"}" cx="${x1}" cy="${y1}" r="3.5"/><circle class="${ok ? "ok" : "open"}" cx="${x2}" cy="${y2}" r="3.5"/>`;
+    }));
+    svg.innerHTML = out;
+  }
+
+  /* ───── 动作 ───── */
+  const toastEl = $("#toast"); let toastTimer = 0, undoFn = null;
+  function toast(msg, fn) {
+    $(".msg", toastEl).textContent = msg; undoFn = fn;
+    toastEl.classList.remove("on"); void toastEl.offsetWidth; toastEl.classList.add("on");
+    clearTimeout(toastTimer); toastTimer = setTimeout(() => toastEl.classList.remove("on"), 7000);
+  }
+  $("#undo").addEventListener("click", () => { toastEl.classList.remove("on"); const f = undoFn; undoFn = null; f && f(); });
+
+  function restore(snap) {
+    const i = L.findIndex((x) => x.id === snap.id);
+    if (i >= 0) L[i] = snap;
+    ui.rejecting.delete(snap.id);
+    renderRow(snap.id); renderHead(); relayoutAll();
+  }
+
+  /* 闸门打开：闸门抬起 → 状态切换 → 泳道向右流动 */
+  function openGate(id, mutate, msg) {
+    const l = byId(id), el = laneEl(id), snap = clone(l);
+    const go = () => {
+      const h0 = el.offsetHeight;
+      mutate(byId(id));
+      ui.rejecting.delete(id);
+      renderRow(id); renderHead(); relayoutAll();
+      if (!RM) {
+        el.style.height = h0 + "px"; void el.offsetHeight;
+        el.style.height = $(".lane-row", el).offsetHeight + $(".panel", el).offsetHeight + "px";
+        setTimeout(() => (el.style.height = ""), 470);
+        el.classList.add("flowing"); setTimeout(() => el.classList.remove("flowing"), 900);
+      }
+      el.classList.remove("opening");
+    };
+    if (RM) go(); else { el.classList.add("opening"); setTimeout(go, 420); }
+    toast(msg, () => restore(snap));
+  }
+
+  function simReply(id, text, ms = 1200, after) {
+    const l = byId(id); if (!l) return;
+    l.thread.push({ who: "typing" }); renderThread(id);
+    setTimeout(() => {
+      l.thread = l.thread.filter((m) => m.who !== "typing");
+      l.thread.push({ who: "leader", at: clockStr(), text });
+      if (ui.open !== id) l.unread++;
+      after && after(l);
+      renderRow(id); renderHead();
+    }, ms);
+  }
+  const promote = (l) => {
+    if (!l.steps.some((s) => s.f === "c")) { const t = l.steps.find((s) => s.f === "t"); if (t) t.f = "c"; }
+  };
+
+  function chooseOption(id, i) {
+    const l = byId(id), o = l.ask.options[i];
+    openGate(id, (x) => {
+      const w = x.steps.find((s) => s.f === "w"); if (w) w.f = "d";
+      promote(x);
+      x.state = "run"; x.activity = `按「${o.label}」继续推进`; x.updatedMin = 0;
+      x.thread.push({ who: "me", at: clockStr(), text: `选：${o.label}` });
+    }, `已选「${o.label}」，${l.name} 的闸门打开了`);
+    setTimeout(() => simReply(id, `好，按「${o.label}」推进，到下一个节点我再叫你。`, 1200), RM ? 0 : 470);
+  }
+  function passReview(id) {
+    const l = byId(id);
+    openGate(id, (x) => {
+      x.steps.push({ t: "老板验收通过", f: "d" });
+      x.state = "done"; x.updatedMin = 0; x.thread.push({ who: "me", at: clockStr(), text: "验收通过 ✓" });
+    }, `「${l.name}」已验收通过`);
+    setTimeout(() => simReply(id, "收到，已收口。", 1200), RM ? 0 : 470);
+  }
+  function rejectReview(id, reason) {
+    const l = byId(id);
+    openGate(id, (x) => {
+      x.steps.push({ t: "返工：" + reason, f: "c" }, { t: "重新提审", f: "t" });
+      x.state = "run"; x.activity = "按你的意见返工中"; x.updatedMin = 0; delete x.review;
+      x.thread.push({ who: "me", at: clockStr(), text: `打回：${reason}` });
+    }, `已打回「${l.name}」，原因已发给 Leader`);
+    setTimeout(() => simReply(id, `收到，按「${reason}」返工，改完重新提审。`, 1200), RM ? 0 : 470);
+  }
+  function poke(id) {
+    const l = byId(id), snap = clone(l);
+    l.thread.push({ who: "me", at: clockStr(), text: "催一下：现在什么情况？" }); l.updatedMin = 0;
+    const blocked = openDeps(l).length > 0;
+    if (!blocked) {
+      l.state = "run"; l.activity = "被催后重新动起来"; promote(l);
+      renderRow(id); renderHead(); relayoutAll();
+      const el = laneEl(id); el.classList.add("flowing"); setTimeout(() => el.classList.remove("flowing"), 900);
+    } else renderRow(id);
+    simReply(id, blocked ? `前面还有 ${openDeps(l).length} 件没验收完，我先不动；它们过了我立刻开工。` : "抱歉停了一阵，我接着做，做完这一步告诉你。");
+    toast(blocked ? `已催「${l.name}」，它在等前置` : `已催「${l.name}」，泳道重新流动`, () => restore(snap));
+  }
+  function sendMsg(id, text) {
+    const l = byId(id); text = text.trim(); if (!text) return;
+    l.thread.push({ who: "me", at: clockStr(), text }); l.updatedMin = 0;
+    renderThread(id);
+    let reply = "收到，我把这条加进当前步骤，做完告诉你。";
+    if (/到哪|进展|进度/.test(text)) {
+      const done = l.steps.filter((s) => s.f === "d").length, cur = l.steps.find((s) => s.f === "w" || s.f === "c");
+      reply = `${done}/${l.steps.length} 步完成。${cur ? `现在在「${cur.t}」${cur.f === "w" ? "，在等你拍板" : ""}。` : "剩下的都在排队。"}`;
+    } else if (/停/.test(text)) reply = "好，先停下来，等你说继续。";
+    else if (/优先/.test(text)) reply = "明白，这件排到最前，别的我往后放。";
+    simReply(id, reply, 1200);
+  }
+
+  function newTask(text) {
+    const id = "n" + ++seq, name = text.length > 14 ? text.slice(0, 14) + "…" : text;
+    const l = { id, state: "run", name, project: "新任务", thing: text, activity: "Leader 正在拆解任务", updatedMin: 0, waitMin: 0, unread: 0,
+      steps: ["接单并理解需求:c", "拆分步骤:t", "执行:t", "提审:t"].map(parse), thread: [{ who: "me", at: clockStr(), text }] };
+    L.unshift(l);
+    const el = buildLane(l); el.classList.add("fresh");
+    lanesEl.insertBefore(el, $(".nowline").nextSibling);
+    boardEl.scrollTo({ top: 0, behavior: RM ? "auto" : "smooth" });
+    setTimeout(() => el.classList.remove("fresh"), 2000);
+    renderHead(); relayoutAll();
+    simReply(id, "收到。我先拆步骤，拆完就在这条泳道上动起来。", 1200);
+    setTimeout(() => {
+      const x = byId(id); if (!x) return;
+      advance(id); x.thread.push({ who: "leader", at: clockStr(), text: "拆成 4 步：理解 → 拆分 → 执行 → 提审，已开始第二步。" });
+      if (ui.open !== id) x.unread++;
+      renderRow(id); renderHead();
+    }, RM ? 100 : 3400);
+  }
+  function advance(id) {
+    const l = byId(id); if (!l) return;
+    const el = laneEl(id), i = l.steps.findIndex((s) => s.f === "c");
+    if (i < 0) return;
+    l.steps[i].f = "d";
+    const nx = l.steps.findIndex((s, k) => k > i && s.f === "t"); if (nx >= 0) l.steps[nx].f = "c";
+    renderRow(id); relayoutAll();
+    if (el && !RM) { el.classList.add("flowing"); setTimeout(() => el.classList.remove("flowing"), 900); }
+  }
+
+  /* 展开 */
+  function toggle(id, focus) {
+    const prev = ui.open;
+    ui.open = prev === id && !focus ? null : id;
+    if (prev) { const p = laneEl(prev); p && p.classList.remove("open"); }
+    const el = laneEl(id);
+    if (ui.open === id) {
+      const l = byId(id); l.unread = 0; renderRow(id);
+      laneEl(id).classList.add("open");
+      setTimeout(() => {
+        laneEl(id).scrollIntoView({ block: "start", behavior: RM ? "auto" : "smooth" });
+        if (focus) $('[data-role="msg"]', laneEl(id)).focus();
+        const t = $(".thread", laneEl(id)); t.scrollTop = t.scrollHeight;
+      }, RM ? 0 : 60);
+    } else { renderRow(id); }
+    $$lanes().forEach((e) => { const nm = $(".name", e); nm && nm.setAttribute("aria-expanded", String(e.classList.contains("open"))); });
+    scheduleDeps(); setTimeout(scheduleDeps, 0);
+  }
+
+  /* ───── 事件 ───── */
+  lanesEl.addEventListener("click", (e) => {
+    const b = e.target.closest("[data-act]"); if (!b) return;
+    const lane = b.closest(".lane"), id = lane && lane.dataset.id, act = b.dataset.act;
+    if (act === "toggle") toggle(id);
+    else if (act === "chat") toggle(id, true);
+    else if (act === "opt") chooseOption(id, +b.dataset.i);
+    else if (act === "pass") passReview(id);
+    else if (act === "reject") { ui.rejecting.add(id); renderRow(id); scheduleDeps(); const i = $('[data-role="why"]', laneEl(id)); i && i.focus(); }
+    else if (act === "rejno") { ui.rejecting.delete(id); renderRow(id); }
+    else if (act === "rejok") { const v = $('[data-role="why"]', lane).value.trim(); if (v) rejectReview(id, v); }
+    else if (act === "poke") poke(id);
+    else if (act === "quick") { const i = $('[data-role="msg"]', lane); i.value = b.dataset.q; i.focus(); }
+  });
+  lanesEl.addEventListener("input", (e) => {
+    if (e.target.dataset.role === "why") { const ok = $('[data-act="rejok"]', e.target.closest(".lane")); ok.disabled = !e.target.value.trim(); }
+  });
+  lanesEl.addEventListener("keydown", (e) => {
+    if (e.target.dataset.role === "why") {
+      const id = e.target.closest(".lane").dataset.id;
+      if (e.key === "Enter" && e.target.value.trim()) { e.preventDefault(); rejectReview(id, e.target.value.trim()); }
+      else if (e.key === "Escape") { e.stopPropagation(); ui.rejecting.delete(id); renderRow(id); }
+    }
+  });
+  lanesEl.addEventListener("submit", (e) => {
+    e.preventDefault();
+    const f = e.target, id = f.closest(".lane").dataset.id, i = $('[data-role="msg"]', f);
+    sendMsg(id, i.value); i.value = "";
+  });
+  $("#reads").addEventListener("click", (e) => {
+    const b = e.target.closest("[data-filter]"); if (!b) return;
+    ui.filter = ui.filter === b.dataset.filter ? null : b.dataset.filter;
+    $$lanes().forEach((el) => { el.className = laneClass(byId(el.dataset.id)); });
+    renderHead();
+  });
+  $("#longest").addEventListener("click", (e) => { const b = e.target.closest("[data-act=jump]"); if (b) toggle(b.dataset.id, true); });
+
+  const nt = $("#newtext"), nb = $("#newbtn");
+  nt.addEventListener("input", () => (nb.disabled = !nt.value.trim()));
+  $("#newform").addEventListener("submit", (e) => { e.preventDefault(); const v = nt.value.trim(); if (!v) return; nt.value = ""; nb.disabled = true; newTask(v); });
+  document.addEventListener("keydown", (e) => {
+    const typing = /INPUT|TEXTAREA/.test(document.activeElement.tagName);
+    if (e.key === "/" && !typing) { e.preventDefault(); nt.focus(); }
+    else if (e.key === "Escape" && ui.open) { const id = ui.open; toggle(id); document.activeElement.blur && document.activeElement.blur(); }
+  });
+
+  function setNow() {
+    const trackW = lanesEl.clientWidth - LABELW - 24;
+    document.documentElement.style.setProperty("--now", Math.round(trackW * 0.47) + "px");
+    scheduleDeps();
+  }
+  addEventListener("resize", setNow);
+
+  /* ───── 启动 ───── */
+  setNow(); renderAll();
+  setInterval(() => { clockMin++; $("#clock").textContent = clockStr(); }, 60000);
+  $("#clock").textContent = clockStr();
+  // 让「在跑」的泳道真的流动一次：双链编辑器步骤完成
+  setTimeout(() => { const m = byId("memo"); if (m && m.state === "run") advance("memo"); }, 30000);
+  window.__tower = { L: () => L, toggle };
+})();
+</script>
+</body>
+</html>

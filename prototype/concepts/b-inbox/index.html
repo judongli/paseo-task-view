@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>指挥收件箱 · 总控台</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div class="app">
+  <header class="top" id="top"></header>
+  <aside class="queue" aria-label="需要你的事件">
+    <nav class="q-list" id="queue"></nav>
+    <form class="newtask" id="newtask" autocomplete="off">
+      <label for="nt-input" class="nt-label">一句话新开任务</label>
+      <div class="nt-row">
+        <input id="nt-input" type="text" placeholder="例如：给设置页加个深色模式" aria-label="一句话新开任务">
+        <kbd>N</kbd>
+        <button type="submit" class="nt-go">开工</button>
+      </div>
+    </form>
+  </aside>
+  <main class="detail" id="detail" aria-live="polite"></main>
+  <footer class="keys" id="keys"></footer>
+  <div class="toast" id="toast" role="status" hidden></div>
+</div>
+<script src="../data.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

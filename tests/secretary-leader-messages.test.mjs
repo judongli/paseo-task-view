@@ -1,3 +1,4 @@
+import { secretaryContext } from "./secretary-tool-context.mjs";
 import assert from "node:assert/strict";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
@@ -33,29 +34,26 @@ function harness({ workspaces, agents, timelines, savedFeed = {}, readMarkers = 
     getSavedFeedItems: async () => savedFeed,
   };
   const tools = createSecretaryAgentTools(agenda, { listPlanSummaries: async () => plans }, {});
-  const context = {
-    signal: new AbortController().signal,
-    paseo: {
-      workspaces: { list: async () => page(workspaces) },
-      agents: {
-        list: async () => page(agents.map((entry) => ({ agent: entry }))),
-        ref(id) {
-          return {
-            timeline: {
-              async refetch(options) {
-                reads.push({ id, options });
-                const stored = timelines[id];
-                const result = typeof stored === "function" ? await stored(options) : stored;
-                if (result instanceof Error) throw result;
-                if (result && !Array.isArray(result)) return result;
-                return { ...page(result ?? []), hasOlder: false, startCursor: null };
-              },
+  const context = secretaryContext({
+    workspaces: { list: async () => page(workspaces) },
+    agents: {
+      list: async () => page(agents.map((entry) => ({ agent: entry }))),
+      ref(id) {
+        return {
+          timeline: {
+            async refetch(options) {
+              reads.push({ id, options });
+              const stored = timelines[id];
+              const result = typeof stored === "function" ? await stored(options) : stored;
+              if (result instanceof Error) throw result;
+              if (result && !Array.isArray(result)) return result;
+              return { ...page(result ?? []), hasOlder: false, startCursor: null };
             },
-          };
-        },
+          },
+        };
       },
     },
-  };
+  });
   async function call(name, input = {}) {
     const tool = tools.find((candidate) => candidate.name === name);
     assert.ok(tool, `Missing registered tool: ${name}`);

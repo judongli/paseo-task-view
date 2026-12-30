@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from "react";
 import { Image, Modal, Platform, Pressable, StyleSheet, Text, View } from "react-native";
 import * as PluginUi from "@getpaseo/plugin/client/ui";
 import {
-  clampZoom, lightboxKeyAction, stepIndex, zoomFromWheel, ZOOM_STEP,
+  clampZoom, createLightboxGesture, lightboxKeyAction, stepIndex, zoomFromWheel, ZOOM_STEP,
   type LightboxState,
 } from "./image-lightbox-logic";
 
@@ -13,6 +13,12 @@ type Props = {
 };
 
 const OVERLAY_Z = 10_000;
+const IMAGE_CLICK_DELAY_MS = 280;
+type WebTarget = {
+  closest(selector: string): unknown;
+  setPointerCapture(id: number): void;
+};
+
 // Portal ships with newer hosts; older ones fall back to the fixed overlay in place.
 const Portal = (PluginUi as unknown as { Portal?: React.ComponentType<{ children: React.ReactNode }> }).Portal
   ?? (({ children }: { children: React.ReactNode }) => <>{children}</>);
@@ -26,7 +32,13 @@ const doc = globalThis as unknown as {
 function WebLightbox({ state, onChange, onClose }: Props) {
   const [zoom, setZoom] = useState(1);
   const [pan, setPan] = useState({ x: 0, y: 0 });
-  const drag = useRef<{ x: number; y: number; px: number; py: number } | null>(null);
+  const [gesture] = useState(createLightboxGesture);
+  const panOrigin = useRef<typeof pan | null>(null);
+  const pendingClose = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const cancelClose = useCallback(() => {
+    clearTimeout(pendingClose.current);
+    pendingClose.current = undefined;
+  }, []);
   const image = state.images[state.index];
   const count = state.images.length;
 
@@ -36,6 +48,7 @@ function WebLightbox({ state, onChange, onClose }: Props) {
     onChange({ ...state, index: stepIndex(state.index, count, delta) });
   }, [count, onChange, state]);
   useEffect(resetView, [state.index, resetView]);
+  useEffect(() => cancelClose, [image?.dataUrl, state.index, cancelClose]);
 
   useEffect(() => {
     const onKey = (e: { key: string; preventDefault(): void; stopPropagation(): void }) => {
@@ -44,6 +57,8 @@ function WebLightbox({ state, onChange, onClose }: Props) {
       // Capture phase: the Secretary feed has its own arrow-key shortcuts.
       e.preventDefault();
       e.stopPropagation();
+      cancelClose();
+      gesture.interrupt();
       if (action === "close") onClose();
       else if (action === "prev") go(-1);
       else if (action === "next") go(1);
@@ -53,7 +68,7 @@ function WebLightbox({ state, onChange, onClose }: Props) {
     };
     doc.document?.addEventListener("keydown", onKey, true);
     return () => doc.document?.removeEventListener("keydown", onKey as never, true);
-  }, [go, onClose, resetView]);
+  }, [go, onClose, resetView, cancelClose, gesture]);
 
   if (!image) return null;
   const button = {
@@ -72,27 +87,59 @@ function WebLightbox({ state, onChange, onClose }: Props) {
           display: "flex", alignItems: "center", justifyContent: "center", overflow: "hidden",
           touchAction: "none", userSelect: "none",
         }}
-        onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}
-        onWheel={(e) => { setZoom((z) => zoomFromWheel(z, e.deltaY)); }}
+        onPointerDown={(e) => {
+          e.stopPropagation();
+          cancelClose();
+          const target = e.target as unknown as WebTarget;
+          if (e.button !== 0 || !e.isPrimary || target.closest("button")) {
+            gesture.interrupt();
+            return;
+          }
+          target.setPointerCapture(e.pointerId);
+          gesture.down(e);
+          panOrigin.current = target.closest("img") ? pan : null;
+        }}
+        onPointerMove={(e) => {
+          e.stopPropagation();
+          const delta = gesture.move(e);
+          const origin = panOrigin.current;
+          if (origin && delta) setPan({ x: origin.x + delta.x, y: origin.y + delta.y });
+        }}
+        onPointerUp={(e) => {
+          e.stopPropagation();
+          gesture.up(e);
+        }}
+        onPointerCancel={(e) => gesture.cancel(e.pointerId)}
+        onLostPointerCapture={(e) => gesture.cancel(e.pointerId)}
+        onClick={(e) => {
+          e.stopPropagation();
+          cancelClose();
+          const target = e.target as unknown as WebTarget;
+          if (target.closest("button") || !gesture.canClick()) return;
+          // Wait only on the image so a second press can still reset the view.
+          if (target.closest("img")) pendingClose.current = setTimeout(onClose, IMAGE_CLICK_DELAY_MS);
+          else onClose();
+        }}
+        onDoubleClick={(e) => {
+          e.stopPropagation();
+          cancelClose();
+          if (gesture.canClick() && (e.target as unknown as WebTarget).closest("img")) resetView();
+        }}
+        onWheel={(e) => {
+          e.stopPropagation();
+          cancelClose();
+          gesture.interrupt();
+          setZoom((z) => zoomFromWheel(z, e.deltaY));
+        }}
       >
         <img
           src={image.dataUrl}
           alt={image.caption}
           draggable={false}
-          onDoubleClick={resetView}
-          onPointerDown={(e) => {
-            (e.currentTarget as unknown as { setPointerCapture(id: number): void }).setPointerCapture(e.pointerId);
-            drag.current = { x: e.clientX, y: e.clientY, px: pan.x, py: pan.y };
-          }}
-          onPointerMove={(e) => {
-            const start = drag.current;
-            if (start) setPan({ x: start.px + e.clientX - start.x, y: start.py + e.clientY - start.y });
-          }}
-          onPointerUp={() => { drag.current = null; }}
           style={{
             maxWidth: "96vw", maxHeight: "92vh", objectFit: "contain",
             transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`,
-            cursor: zoom > 1 ? "grab" : "zoom-in", willChange: "transform",
+            cursor: zoom > 1 ? "grab" : "zoom-out", willChange: "transform",
           }}
         />
         <div style={{ position: "absolute", top: 14, right: 14, display: "flex", gap: 8, alignItems: "center" }}>
@@ -111,7 +158,7 @@ function WebLightbox({ state, onChange, onClose }: Props) {
         <div style={{ position: "absolute", bottom: 14, left: 0, right: 0, textAlign: "center", color: "#fff", fontSize: 13, pointerEvents: "none" }}>
           {image.caption ? <div style={{ marginBottom: 4 }}>{image.caption}</div> : null}
           <div style={{ opacity: 0.6 }}>
-            {count > 1 ? `${state.index + 1} / ${count} · ` : ""}Esc 关闭 · 滚轮缩放{count > 1 ? " · ←/→ 切换" : ""}
+            {count > 1 ? `${state.index + 1} / ${count} · ` : ""}单击或 Esc 关闭 · 滚轮缩放{count > 1 ? " · ←/→ 切换" : ""}
           </div>
         </div>
       </div>

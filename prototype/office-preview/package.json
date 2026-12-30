@@ -1,0 +1,14 @@
+{
+  "private": true,
+  "scripts": {
+    "start": "node preview.cjs",
+    "test": "node preview.cjs --test"
+  },
+  "devDependencies": {
+    "esbuild": "0.27.3",
+    "playwright": "1.58.2",
+    "react": "19.1.0",
+    "react-dom": "19.1.0",
+    "react-native-web": "0.21.2"
+  }
+}

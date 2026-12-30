@@ -12,12 +12,15 @@ async function listAllEntries<Entry>(
     pageInfo?: { hasMore: boolean; nextCursor: string | null };
   }>,
   getId: (entry: Entry) => string,
+  checkDeadline?: () => void,
 ): Promise<Entry[]> {
   const entries = new Map<string, Entry>();
   const seen = new Set<string>();
   let cursor: string | undefined;
   do {
+    checkDeadline?.();
     const page = await loadPage(cursor);
+    checkDeadline?.();
     for (const entry of page.entries) entries.set(getId(entry), entry);
     if (!page.pageInfo?.hasMore) break;
     const next = page.pageInfo.nextCursor;
@@ -28,7 +31,7 @@ async function listAllEntries<Entry>(
   return [...entries.values()];
 }
 
-export function listSecretaryWorkspaces(paseo: PaseoApi): Promise<PaseoWorkspace[]> {
+export function listSecretaryWorkspaces(paseo: PaseoApi, checkDeadline?: () => void): Promise<PaseoWorkspace[]> {
   return listAllEntries(
     (cursor) => paseo.workspaces.list({
       // Activity or running/idle changes must not move a task across page boundaries.
@@ -36,6 +39,7 @@ export function listSecretaryWorkspaces(paseo: PaseoApi): Promise<PaseoWorkspace
       page: { limit: PAGE_SIZE, cursor },
     }),
     (workspace) => workspace.id,
+    checkDeadline,
   );
 }
 

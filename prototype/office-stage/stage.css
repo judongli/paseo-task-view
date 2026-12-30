@@ -1,0 +1,76 @@
+#home{flex-basis:91vw}
+#team{flex-basis:100vw}
+#library{left:3%;width:min(14vw,21vh);bottom:61%}
+#fern{right:3%;width:min(8vw,13vh);bottom:59%}
+#lounge{width:min(24vw,39vh);left:55vw;bottom:51%}
+#cat{left:65vw;width:min(8vw,14vh);top:73%}
+#scene{position:absolute;left:25vw;top:59%;width:min(46vw,83vh);aspect-ratio:300/175;transform:translate(-50%,-50%)}
+#scene canvas,#scene>*{position:absolute;image-rendering:pixelated;padding:0}
+#scene canvas{inset:0;width:100%;height:100%}
+#scene #carpet{left:-1%;top:21%;width:102%;height:83%}
+#folder{left:33%;top:35%;width:14%;height:17.71%;filter:drop-shadow(0 3px #7d431b66)}
+.person{width:21.333%;height:48%;left:54%;top:20%}
+#guest{left:75%;top:24%;pointer-events:none}
+.person:before{content:"";position:absolute;background:#251c1b66;bottom:-3%;left:19%;width:62%;height:9%;border-radius:50%}
+#scene b,#scene #me,#notice{position:absolute;left:50%;transform:translateX(-50%);white-space:nowrap;color:#fff6da;background:#5a3724;border:2px solid #392317;border-radius:7px;box-shadow:inset 0 0 0 1px #c38b55,0 3px #43281f55;font-size:clamp(12px,1.05vw,17px);font-weight:600;padding:4px 12px;bottom:105%}
+#scene #me{left:19%;bottom:80%}
+#scene button b{background:#fff3cb;color:#58351f;box-shadow:inset 0 -3px #ecc17d,0 3px #44281f55}
+#scene button b:after{content:"";position:absolute;left:calc(50% - 6px);top:100%;border:6px solid transparent;border-top-color:#553221}
+#scene #folder b{bottom:auto;top:240%}
+#scene #folder b:after{top:auto;bottom:100%;transform:rotate(180deg)}
+#scene button:hover b{background:#ffe493;translate:0 -3px}
+nav, #tools{display:flex;gap:12px}
+nav{top:18px}
+nav button[aria-expanded=true],#notice{background:#315744;box-shadow:inset 0 0 0 2px #91a571,0 3px #352818}
+nav:has(#panorama[hidden]) #tools,body.moving nav{display:none}
+#notice{position:fixed;top:5%;bottom:auto;padding:9px 24px}
+#home article{left:2.5vw;top:94px;width:45vw;height:calc(100dvh - 130px);z-index:5}
+#home #chat{left:52.5vw}
+#closeChat{margin-left:auto;font:26px Arial}
+#visit{position:relative;display:flex;align-items:center;justify-content:space-between;padding:12px 0;border-bottom:1px dashed #d4b689}
+#visit>button{background:#deebc9;border:1px solid #a5bc8f;border-radius:7px;color:#30593e;font-weight:bold;padding:5px 11px}
+#people{top:90%;bottom:auto;right:0;left:auto;z-index:2;grid-template-columns:repeat(2,1fr);gap:4px}
+#people button{display:flex;align-items:center;text-align:left;gap:7px;padding:6px 9px;white-space:nowrap}
+#people small{display:block;color:#8b694b}
+#people i{width:38px;height:38px;background-size:500% 100%;image-rendering:pixelated}
+article{overscroll-behavior:contain}
+body.moving #viewport{overflow:hidden}
+@media(max-width:900px){
+ #home article{top:72px;height:calc(100dvh - 104px);padding:0 12px 12px;width:45vw}
+ nav{right:12px;top:12px}
+ nav button{font-size:13px;padding:4px 9px}
+ #people{grid-template-columns:1fr}
+ footer span{display:none}
+ footer{justify-content:space-between}
+ #visit{font-size:12px}
+ #scene b,#scene #me{padding:2px 6px}
+}
+@media(max-width:760px){
+ #home,#team{flex-basis:100vw}
+ #home:before,#team,.decor:before{background-size:110vw 100dvh}
+ .decor:before{background-position:right -15vw top}
+ #scene{left:43vw;width:min(82vw,82vh)}
+ #library{width:19vw}
+ #home article,#home #chat{left:5vw;width:90vw}
+ #home:has(#board:not([hidden])) #chat:not([hidden]),#home:has(#chat:not([hidden])) #board:not([hidden]){height:calc(50dvh - 73px);overflow:auto}
+ #home:has(#board:not([hidden])) #chat:not([hidden]){top:calc(50dvh + 36px)}
+ #log{min-height:100px}
+ #team .station .pair{width:min(42vw,24vh)}
+ #lounge{bottom:60%;left:48vw}
+ #cat{top:80%}
+}
+.person canvas{transform:scaleX(-1)}#guest.returning canvas{transform:none}
+body:has(#panorama[hidden]) #home article{visibility:hidden}
+@media(max-width:760px) and (orientation:portrait){
+ #home:has(#chat:not([hidden])) #scene,body.moving #scene{top:36%;width:min(82vw,51dvh)}
+ #home:has(#chat:not([hidden])) #lounge,body.moving #lounge{visibility:hidden}
+ #home #chat{top:54dvh;height:calc(46dvh - 25px);overflow:auto}
+ #visit{padding:5px 0}
+ #people{grid-template-columns:1fr 1fr;max-height:22dvh}
+ #people button{padding:3px}
+ #log{padding:12px;margin-block:2px}
+ #composer textarea{height:32px}
+ #composer{padding:6px 9px}
+ nav,#tools{gap:5px}
+ nav button{font-size:12px;padding:3px 6px}
+}

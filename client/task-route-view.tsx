@@ -3,11 +3,11 @@ import { ActivityIndicator, StyleSheet, Text, View } from "react-native";
 import { RoutePanel, type RoutePanelProps } from "./route-panel";
 import { useRouteBook } from "./use-route-book";
 
-type Props = Omit<RoutePanelProps, "book" | "onBookChange"> & { workspaceId: string };
+type Props = Omit<RoutePanelProps, "book"> & { workspaceId: string };
 
 /** Self-loading route panel for screens that only know a workspace id. */
 export function TaskRouteView({ workspaceId, ...props }: Props) {
-  const { book, loading, error, accept } = useRouteBook(workspaceId);
+  const { book, loading, error } = useRouteBook(workspaceId);
   if (!book) {
     return (
       <View style={[styles.empty, props.embedded ? styles.emptyEmbedded : null]}>
@@ -17,7 +17,7 @@ export function TaskRouteView({ workspaceId, ...props }: Props) {
       </View>
     );
   }
-  return <RoutePanel key={book.taskRootWorkspaceId} {...props} book={book} onBookChange={accept} />;
+  return <RoutePanel key={book.taskRootWorkspaceId} {...props} book={book} />;
 }
 
 const styles = StyleSheet.create({

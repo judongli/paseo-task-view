@@ -63,6 +63,9 @@ export const stepSchema = z.object({
 export type Step = z.infer<typeof stepSchema>;
 
 export const decisionSchema = z.object({
+  reason: z.string().trim().min(1).optional(),
+  supersedesAt: z.string().optional(),
+  leaderId: z.string().optional(),
   at: z.string(),
   text: z.string().min(1),
   stepId: z.string().min(1).nullish(),
@@ -292,6 +295,8 @@ export const stepActionInputSchema = z.object({
 export type StepActionInput = z.infer<typeof stepActionInputSchema>;
 
 export const decideInputSchema = z.object({
+  reason: z.string().trim().min(1).optional(),
+  supersedesAt: z.string().optional(),
   thingId: thingIdInput,
   text: z.string().trim().min(1).describe("聊天里定下的方向或取舍，一句话"),
   stepId: z.string().trim().min(1).optional().describe("可选：挂到当时所处的步骤"),

@@ -1,0 +1,2316 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>秘书简报 · Paseo 总控台</title>
+<style>
+  :root {
+    --paper: #F9F6F0;
+    --paper-elev: #FFFDF9;
+    --paper-sunk: #F0EBE1;
+    --paper-hover: #F5F1E8;
+    --ink: #1B1917;
+    --ink-2: #3F3B36;
+    --ink-3: #736D64;
+    --ink-4: #A69F95;
+    --rule: #E2DBD0;
+    --rule-strong: #C5BBAE;
+
+    --vermilion: #B5432A;
+    --vermilion-soft: #FBF0EC;
+    --vermilion-border: #E8C5BA;
+
+    --ochre: #9A5B13;
+    --ochre-soft: #FBF3E4;
+    --ochre-border: #E8D0A7;
+
+    --pine: #24684B;
+    --pine-soft: #EBF5EF;
+    --pine-border: #BDDCCB;
+
+    --slate: #5E5B55;
+    --slate-soft: #EFECE6;
+
+    --font-serif: "Songti SC", "STSong", "Noto Serif CJK SC", "Source Han Serif SC", Georgia, "Times New Roman", serif;
+    --font-sans: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+    --font-mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Monaco, monospace;
+
+    --ease: cubic-bezier(0.22, 1, 0.36, 1);
+    --dur: 240ms;
+  }
+
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: var(--paper);
+    color: var(--ink);
+    font-family: var(--font-sans);
+    font-size: 14px;
+    line-height: 1.7;
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+  }
+
+  button, input, textarea {
+    font: inherit;
+    color: inherit;
+  }
+  button { cursor: pointer; }
+
+  /* Subtle paper grain & top ink bar */
+  body::before {
+    content: "";
+    position: fixed;
+    top: 0; left: 0; right: 0;
+    height: 3px;
+    background: linear-gradient(90deg, var(--ink) 0%, var(--ink) 72%, var(--vermilion) 72%, var(--vermilion) 100%);
+    z-index: 30;
+  }
+
+  /* ── Page Container ── */
+  .folio {
+    max-width: 1220px;
+    margin: 0 auto;
+    padding: 20px 36px 88px;
+  }
+
+  /* ── Masthead ── */
+  .masthead {
+    padding-bottom: 15px;
+    border-bottom: 2px solid var(--ink);
+    position: relative;
+  }
+  .masthead::after {
+    content: "";
+    position: absolute;
+    left: 0; right: 0; bottom: -5px;
+    height: 1px;
+    background: var(--rule-strong);
+  }
+  .dateline {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    font-size: 11.5px;
+    color: var(--ink-3);
+    letter-spacing: 0.06em;
+    padding-bottom: 10px;
+    border-bottom: 1px solid var(--rule);
+    margin-bottom: 12px;
+  }
+  .dateline-left {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+  }
+  .edition-mark {
+    font-family: var(--font-serif);
+    font-weight: 700;
+    font-size: 12.5px;
+    color: var(--ink);
+    letter-spacing: 0.14em;
+  }
+  .dateline-sep { color: var(--ink-4); }
+  .dateline-right {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    font-family: var(--font-mono);
+    font-size: 11px;
+  }
+  .kbd-hint {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    color: var(--ink-3);
+  }
+  kbd {
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    padding: 1px 5px;
+    border: 1px solid var(--rule-strong);
+    border-bottom-width: 2px;
+    border-radius: 3px;
+    background: var(--paper-elev);
+    color: var(--ink-2);
+    line-height: 1.3;
+  }
+
+  .headline-row {
+    display: flex;
+    align-items: flex-end;
+    justify-content: space-between;
+    gap: 28px;
+  }
+  .headline-block { flex: 1; min-width: 0; }
+  .headline {
+    margin: 0;
+    font-family: var(--font-serif);
+    font-size: 34px;
+    font-weight: 700;
+    line-height: 1.24;
+    letter-spacing: -0.015em;
+    color: var(--ink);
+  }
+  .headline .num-ask {
+    color: var(--vermilion);
+    border-bottom: 2px solid var(--vermilion-border);
+    padding-bottom: 1px;
+  }
+  .headline .num-rev {
+    color: var(--ochre);
+    border-bottom: 2px solid var(--ochre-border);
+    padding-bottom: 1px;
+  }
+  .headline .num-clear {
+    color: var(--pine);
+  }
+  .standfirst {
+    margin: 8px 0 0;
+    font-size: 14px;
+    color: var(--ink-3);
+    max-width: 720px;
+  }
+  .standfirst strong {
+    color: var(--ink-2);
+    font-weight: 600;
+  }
+
+  .masthead-stats {
+    display: flex;
+    align-items: baseline;
+    gap: 20px;
+    flex: none;
+    padding-bottom: 3px;
+  }
+  .m-stat {
+    text-align: right;
+  }
+  .m-stat-val {
+    font-family: var(--font-serif);
+    font-size: 24px;
+    font-weight: 700;
+    line-height: 1;
+    color: var(--ink);
+  }
+  .m-stat-val.ask { color: var(--vermilion); }
+  .m-stat-val.rev { color: var(--ochre); }
+  .m-stat-val.run { color: var(--pine); }
+  .m-stat-lbl {
+    font-size: 11px;
+    color: var(--ink-3);
+    margin-top: 3px;
+    letter-spacing: 0.04em;
+  }
+
+  /* ── Editorial Two-Column Spread ── */
+  .spread {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 324px;
+    gap: 40px;
+    margin-top: 22px;
+    align-items: start;
+  }
+
+  /* ── Section Rubrics ── */
+  .rubric {
+    display: flex;
+    align-items: baseline;
+    gap: 10px;
+    margin: 0 0 12px;
+    padding-bottom: 7px;
+    border-bottom: 1px solid var(--rule);
+  }
+  .rubric-num {
+    font-family: var(--font-serif);
+    font-size: 13px;
+    font-weight: 700;
+    color: var(--vermilion);
+    letter-spacing: 0.08em;
+  }
+  .rubric-num.rev { color: var(--ochre); }
+  .rubric-num.rest { color: var(--ink-3); }
+  .rubric-title {
+    font-family: var(--font-serif);
+    font-size: 17px;
+    font-weight: 700;
+    color: var(--ink);
+    letter-spacing: 0.02em;
+  }
+  .rubric-count {
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    color: var(--ink-3);
+    margin-left: auto;
+  }
+  .section-block + .section-block {
+    margin-top: 24px;
+  }
+
+  /* ── Narrative Entries (Ask & Review) ── */
+  .entry {
+    position: relative;
+    padding: 13px 0 14px 18px;
+    border-left: 2.5px solid var(--vermilion);
+    border-bottom: 1px dashed var(--rule);
+    transition: opacity var(--dur) var(--ease), background var(--dur) var(--ease), border-color var(--dur) var(--ease), padding var(--dur) var(--ease);
+  }
+  .entry:last-child { border-bottom-style: solid; border-bottom-color: var(--rule); }
+  .entry.is-review { border-left-color: var(--ochre); }
+
+  .entry.is-handled {
+    border-left-color: var(--pine-border);
+    padding: 10px 12px 10px 16px;
+    background: var(--paper-sunk);
+    border-radius: 0 6px 6px 0;
+    margin-bottom: 8px;
+    border-bottom: 0;
+  }
+  .entry.is-handled .entry-active-body {
+    display: none;
+  }
+  .entry-receipt {
+    display: none;
+    align-items: center;
+    gap: 10px;
+    font-size: 13px;
+    color: var(--ink-3);
+    animation: fadeSlideIn 260ms var(--ease);
+  }
+  .entry.is-handled .entry-receipt {
+    display: flex;
+  }
+  @keyframes fadeSlideIn {
+    from { opacity: 0; transform: translateY(-4px); }
+    to { opacity: 1; transform: translateY(0); }
+  }
+  .receipt-check {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 18px; height: 18px;
+    border-radius: 50%;
+    background: var(--pine-soft);
+    color: var(--pine);
+    border: 1px solid var(--pine-border);
+    font-size: 11px;
+    font-weight: 700;
+    flex: none;
+  }
+  .receipt-strike {
+    font-family: var(--font-serif);
+    font-weight: 700;
+    color: var(--ink-3);
+    text-decoration: line-through;
+    text-decoration-color: var(--ink-4);
+    text-decoration-thickness: 1.5px;
+  }
+  .receipt-detail {
+    color: var(--ink-2);
+    flex: 1;
+    min-width: 0;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .receipt-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    flex: none;
+  }
+
+  .entry-meta {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 12px;
+    color: var(--ink-3);
+    margin-bottom: 6px;
+  }
+  .tag-project {
+    font-size: 11px;
+    padding: 0 6px;
+    border-radius: 3px;
+    background: var(--paper-sunk);
+    color: var(--ink-2);
+    border: 1px solid var(--rule);
+  }
+  .entry-time {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--ink-4);
+  }
+  .entry-step-pill {
+    margin-left: auto;
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--ink-3);
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .mini-dots {
+    display: inline-flex;
+    gap: 3px;
+    align-items: center;
+  }
+  .mini-dots i {
+    width: 6px; height: 6px;
+    border-radius: 50%;
+    background: var(--rule-strong);
+    display: inline-block;
+  }
+  .mini-dots i.d { background: var(--pine); }
+  .mini-dots i.c { background: var(--ink); }
+  .mini-dots i.w { background: var(--vermilion); }
+
+  /* Narrative prose */
+  .prose {
+    margin: 0;
+    font-size: 15px;
+    line-height: 1.82;
+    color: var(--ink-2);
+  }
+  .leader-link {
+    background: none;
+    border: 0;
+    padding: 0;
+    font-family: var(--font-serif);
+    font-size: 17px;
+    font-weight: 700;
+    color: var(--ink);
+    border-bottom: 1.5px solid var(--rule-strong);
+    transition: border-color var(--dur), color var(--dur);
+    vertical-align: baseline;
+  }
+  .leader-link:hover {
+    color: var(--vermilion);
+    border-bottom-color: var(--vermilion);
+  }
+  .leader-link:focus-visible {
+    outline: 2px solid var(--vermilion);
+    outline-offset: 2px;
+    border-radius: 2px;
+  }
+  .prose-q {
+    color: var(--ink);
+    font-weight: 600;
+    background: linear-gradient(180deg, transparent 58%, var(--vermilion-soft) 58%);
+    padding: 0 2px;
+  }
+  .prose-conclusion {
+    color: var(--ink);
+    font-weight: 500;
+    background: linear-gradient(180deg, transparent 58%, var(--ochre-soft) 58%);
+    padding: 0 2px;
+  }
+  .prose-why {
+    color: var(--ink-3);
+    font-size: 13.5px;
+  }
+
+  /* Inline decision / review controls embedded in the paragraph flow */
+  .inline-action-strip {
+    margin-top: 12px;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+  }
+  .inline-prompt-label {
+    font-size: 12.5px;
+    color: var(--ink-3);
+    font-family: var(--font-serif);
+    margin-right: 2px;
+  }
+
+  .choice-pill {
+    display: inline-flex;
+    align-items: baseline;
+    gap: 6px;
+    padding: 6px 12px;
+    border-radius: 6px;
+    border: 1px solid var(--rule-strong);
+    background: var(--paper-elev);
+    color: var(--ink);
+    font-size: 13px;
+    line-height: 1.35;
+    transition: border-color var(--dur), background var(--dur), transform 90ms var(--ease), box-shadow var(--dur);
+  }
+  .choice-pill:hover {
+    border-color: var(--vermilion);
+    background: var(--vermilion-soft);
+    box-shadow: 0 2px 8px rgba(181, 67, 42, 0.10);
+  }
+  .choice-pill:active { transform: translateY(1px); }
+  .choice-pill:focus-visible {
+    outline: 2px solid var(--vermilion);
+    outline-offset: 2px;
+  }
+  .choice-pill.recommended {
+    border-color: var(--vermilion-border);
+    background: var(--vermilion-soft);
+    font-weight: 600;
+  }
+  .choice-pill.recommended:hover {
+    background: var(--vermilion);
+    border-color: var(--vermilion);
+    color: #fff;
+  }
+  .choice-pill.recommended:hover .choice-hint,
+  .choice-pill.recommended:hover .rec-badge {
+    color: rgba(255,255,255,0.88);
+  }
+  .rec-badge {
+    font-size: 10.5px;
+    color: var(--vermilion);
+    font-weight: 700;
+  }
+  .choice-hint {
+    font-size: 11.5px;
+    color: var(--ink-3);
+    font-weight: 400;
+  }
+
+  /* Review evidence figures & actions */
+  .evidence-strip {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    margin-top: 10px;
+  }
+  .crit-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 12px;
+    font-weight: 600;
+    padding: 3px 9px;
+    border-radius: 4px;
+    background: var(--pine-soft);
+    color: var(--pine);
+    border: 1px solid var(--pine-border);
+  }
+  .crit-badge.warn {
+    background: var(--ochre-soft);
+    color: var(--ochre);
+    border-color: var(--ochre-border);
+  }
+  .fig-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 3px 9px;
+    border-radius: 4px;
+    border: 1px solid var(--rule);
+    background: var(--paper-elev);
+    font-size: 12px;
+    color: var(--ink-2);
+    transition: border-color var(--dur), background var(--dur);
+  }
+  .fig-chip:hover {
+    border-color: var(--ochre);
+    background: var(--ochre-soft);
+    color: var(--ink);
+  }
+  .fig-thumb {
+    width: 14px; height: 11px;
+    border-radius: 2px;
+    border: 1px solid var(--rule-strong);
+    background: linear-gradient(135deg, #fff 0%, #ebe3d5 100%);
+    display: inline-block;
+    position: relative;
+  }
+  .fig-thumb::after {
+    content: "";
+    position: absolute;
+    left: 2px; right: 2px; top: 3px; height: 2px;
+    background: var(--rule-strong);
+  }
+
+  .btn-accept {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 6px 14px;
+    border-radius: 6px;
+    border: 1px solid var(--pine);
+    background: var(--pine);
+    color: #fff;
+    font-size: 13px;
+    font-weight: 600;
+    transition: background var(--dur), transform 90ms;
+  }
+  .btn-accept:hover { background: #1C543C; }
+  .btn-accept:active { transform: translateY(1px); }
+  .btn-accept:focus-visible { outline: 2px solid var(--pine); outline-offset: 2px; }
+
+  .btn-reject {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 6px 13px;
+    border-radius: 6px;
+    border: 1px solid var(--ochre-border);
+    background: var(--paper-elev);
+    color: var(--ochre);
+    font-size: 13px;
+    font-weight: 500;
+    transition: background var(--dur), border-color var(--dur), transform 90ms;
+  }
+  .btn-reject:hover { background: var(--ochre-soft); border-color: var(--ochre); }
+  .btn-reject:active { transform: translateY(1px); }
+  .btn-reject:focus-visible { outline: 2px solid var(--ochre); outline-offset: 2px; }
+
+  /* Subtle text links */
+  .text-link {
+    background: none;
+    border: 0;
+    padding: 2px 6px;
+    border-radius: 4px;
+    font-size: 12.5px;
+    color: var(--ink-3);
+    transition: color var(--dur), background var(--dur);
+  }
+  .text-link:hover { color: var(--ink); background: var(--paper-sunk); }
+  .text-link:focus-visible { outline: 2px solid var(--ink); outline-offset: 1px; }
+  .text-link.undo-accent { color: var(--vermilion); font-weight: 600; }
+
+  .entry-foot {
+    margin-top: 10px;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    font-size: 12px;
+    color: var(--ink-3);
+  }
+  .latest-quote {
+    margin-top: 8px;
+    padding: 6px 10px;
+    border-left: 2px solid var(--rule-strong);
+    background: var(--paper-hover);
+    font-size: 12.5px;
+    color: var(--ink-2);
+    border-radius: 0 4px 4px 0;
+  }
+  .latest-quote b { color: var(--ink); font-weight: 600; }
+  .latest-quote .typing {
+    color: var(--pine);
+    font-style: italic;
+  }
+
+  /* Inline composer (Reply or Reject reason) */
+  .inline-box {
+    margin-top: 10px;
+    padding: 10px 12px;
+    border: 1px solid var(--rule-strong);
+    border-radius: 6px;
+    background: var(--paper-elev);
+    box-shadow: 0 4px 14px rgba(27, 25, 23, 0.05);
+    animation: fadeSlideIn 180ms var(--ease);
+  }
+  .inline-box.reject-mode {
+    border-color: var(--ochre-border);
+    background: #FFFBF4;
+  }
+  .inline-box-row {
+    display: flex;
+    gap: 8px;
+    align-items: center;
+  }
+  .inline-input {
+    flex: 1;
+    min-width: 0;
+    border: 1px solid var(--rule);
+    border-radius: 5px;
+    padding: 6px 10px;
+    font-size: 13px;
+    background: #fff;
+    outline: none;
+    transition: border-color var(--dur), box-shadow var(--dur);
+  }
+  .inline-input:focus {
+    border-color: var(--ink);
+    box-shadow: 0 0 0 3px rgba(27, 25, 23, 0.08);
+  }
+  .quick-reasons {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-top: 8px;
+  }
+  .reason-chip {
+    font-size: 11.5px;
+    padding: 2px 8px;
+    border-radius: 99px;
+    border: 1px solid var(--ochre-border);
+    background: #fff;
+    color: var(--ochre);
+    transition: background var(--dur);
+  }
+  .reason-chip:hover { background: var(--ochre-soft); }
+
+  .btn-solid {
+    padding: 6px 12px;
+    border-radius: 5px;
+    border: 1px solid var(--ink);
+    background: var(--ink);
+    color: #fff;
+    font-size: 12.5px;
+    font-weight: 500;
+    white-space: nowrap;
+    transition: background var(--dur);
+  }
+  .btn-solid:hover { background: #000; }
+  .btn-solid.warn { background: var(--ochre); border-color: var(--ochre); }
+  .btn-solid.warn:hover { background: #7D480C; }
+
+  .btn-ghost {
+    padding: 6px 10px;
+    border-radius: 5px;
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--ink-3);
+    font-size: 12.5px;
+    white-space: nowrap;
+  }
+  .btn-ghost:hover { background: var(--paper-sunk); color: var(--ink); }
+
+  /* ── Lower Ledger: Running & Idle ── */
+  .ledger-group-label {
+    font-size: 11.5px;
+    font-weight: 600;
+    letter-spacing: 0.08em;
+    color: var(--ink-3);
+    margin: 14px 0 6px;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .ledger-row {
+    padding: 11px 0;
+    border-bottom: 1px solid var(--rule);
+    transition: background var(--dur);
+  }
+  .ledger-row.is-fresh {
+    background: var(--pine-soft);
+    margin: 0 -10px;
+    padding: 11px 10px;
+    border-radius: 6px;
+    border-bottom-color: transparent;
+    animation: gentleHighlight 1.6s var(--ease);
+  }
+  @keyframes gentleHighlight {
+    0% { background: #D7EFE2; }
+    100% { background: var(--pine-soft); }
+  }
+  .ledger-top {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+  .status-dot {
+    width: 7px; height: 7px;
+    border-radius: 50%;
+    flex: none;
+  }
+  .status-dot.run {
+    background: var(--pine);
+    box-shadow: 0 0 0 3px rgba(36, 104, 75, 0.16);
+    animation: pulseDot 2.2s infinite;
+  }
+  .status-dot.idle {
+    background: var(--ink-4);
+  }
+  @keyframes pulseDot {
+    50% { opacity: 0.35; }
+  }
+  .ledger-name {
+    background: none; border: 0; padding: 0;
+    font-family: var(--font-serif);
+    font-size: 15.5px;
+    font-weight: 700;
+    color: var(--ink);
+    text-align: left;
+    border-bottom: 1px solid transparent;
+    transition: border-color var(--dur), color var(--dur);
+  }
+  .ledger-name:hover {
+    color: var(--vermilion);
+    border-bottom-color: var(--vermilion);
+  }
+  .ledger-activity {
+    font-size: 12.5px;
+    color: var(--pine);
+    flex: 1;
+    min-width: 0;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .ledger-activity.idle {
+    color: var(--ink-3);
+  }
+  .ledger-progress {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex: none;
+  }
+  .seg-bar {
+    display: flex;
+    gap: 2px;
+    width: 64px;
+  }
+  .seg-bar i {
+    flex: 1;
+    height: 4px;
+    border-radius: 1.5px;
+    background: var(--rule);
+  }
+  .seg-bar i.d { background: var(--pine); }
+  .seg-bar i.c { background: var(--ink); }
+  .seg-bar i.w { background: var(--vermilion); }
+  .seg-text {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--ink-3);
+    min-width: 30px;
+    text-align: right;
+  }
+  .ledger-sub {
+    margin-top: 4px;
+    padding-left: 17px;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    font-size: 12.5px;
+    color: var(--ink-3);
+  }
+  .ledger-quote {
+    flex: 1;
+    min-width: 0;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .ledger-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    flex: none;
+  }
+  .btn-nudge {
+    padding: 2px 9px;
+    border-radius: 4px;
+    border: 1px solid var(--rule-strong);
+    background: var(--paper-elev);
+    font-size: 12px;
+    color: var(--ink-2);
+    transition: border-color var(--dur), background var(--dur), color var(--dur);
+  }
+  .btn-nudge:hover {
+    border-color: var(--ink);
+    background: var(--ink);
+    color: #fff;
+  }
+  .dep-tag {
+    font-size: 11px;
+    padding: 0 5px;
+    border-radius: 3px;
+    background: var(--paper-sunk);
+    color: var(--ink-2);
+    border: 1px solid var(--rule);
+    margin-right: 4px;
+  }
+
+  /* ── Right Margin Rail ── */
+  .rail {
+    border-left: 1px solid var(--rule);
+    padding-left: 28px;
+    position: sticky;
+    top: 24px;
+  }
+
+  /* Quick Dispatch Box */
+  .dispatch-card {
+    background: var(--paper-elev);
+    border: 1px solid var(--rule-strong);
+    border-top: 2.5px solid var(--ink);
+    border-radius: 0 0 6px 6px;
+    padding: 14px 15px 13px;
+    margin-bottom: 26px;
+  }
+  .dispatch-title {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-family: var(--font-serif);
+    font-size: 15px;
+    font-weight: 700;
+    color: var(--ink);
+    margin: 0 0 8px;
+  }
+  .dispatch-form {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .dispatch-input {
+    width: 100%;
+    border: 1px solid var(--rule);
+    border-radius: 5px;
+    padding: 8px 10px;
+    font-size: 13px;
+    line-height: 1.5;
+    background: var(--paper);
+    resize: none;
+    outline: none;
+    transition: border-color var(--dur), background var(--dur);
+  }
+  .dispatch-input:focus {
+    border-color: var(--ink);
+    background: #fff;
+  }
+  .dispatch-foot {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .dispatch-hint {
+    font-size: 11px;
+    color: var(--ink-4);
+  }
+
+  /* While You Were Away Timeline */
+  .away-header {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    padding-bottom: 8px;
+    border-bottom: 1px solid var(--rule);
+    margin-bottom: 12px;
+  }
+  .away-title {
+    font-family: var(--font-serif);
+    font-size: 15.5px;
+    font-weight: 700;
+    color: var(--ink);
+    margin: 0;
+  }
+  .away-since {
+    font-size: 11.5px;
+    color: var(--ink-3);
+  }
+  .away-kpis {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 8px;
+    margin-bottom: 16px;
+    padding: 10px 0;
+    border-bottom: 1px dashed var(--rule);
+  }
+  .away-kpi {
+    text-align: center;
+  }
+  .away-kpi + .away-kpi {
+    border-left: 1px solid var(--rule);
+  }
+  .away-kpi b {
+    display: block;
+    font-family: var(--font-serif);
+    font-size: 20px;
+    line-height: 1.1;
+    color: var(--ink);
+  }
+  .away-kpi span {
+    font-size: 11px;
+    color: var(--ink-3);
+  }
+
+  .timeline {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    position: relative;
+  }
+  .timeline::before {
+    content: "";
+    position: absolute;
+    left: 5px;
+    top: 8px;
+    bottom: 8px;
+    width: 1px;
+    background: var(--rule-strong);
+  }
+  .tl-item {
+    position: relative;
+    padding: 0 0 14px 20px;
+    font-size: 12.5px;
+    line-height: 1.5;
+  }
+  .tl-item:last-child { padding-bottom: 0; }
+  .tl-dot {
+    position: absolute;
+    left: 2px;
+    top: 6px;
+    width: 7px; height: 7px;
+    border-radius: 50%;
+    background: var(--paper);
+    border: 1.5px solid var(--ink-3);
+  }
+  .tl-item.ask .tl-dot { border-color: var(--vermilion); background: var(--vermilion); }
+  .tl-item.review .tl-dot { border-color: var(--ochre); background: var(--ochre); }
+  .tl-item.progress .tl-dot { border-color: var(--pine); background: var(--pine); }
+  .tl-item.boss .tl-dot { border-color: var(--ink); background: var(--ink); }
+
+  .tl-top {
+    display: flex;
+    align-items: baseline;
+    gap: 6px;
+  }
+  .tl-time {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--ink-4);
+  }
+  .tl-leader {
+    background: none; border: 0; padding: 0;
+    font-weight: 600;
+    font-size: 12.5px;
+    color: var(--ink);
+  }
+  .tl-leader:hover { color: var(--vermilion); text-decoration: underline; }
+  .tl-text {
+    color: var(--ink-2);
+    margin-top: 1px;
+  }
+
+  /* ── Leader Dossier Drawer ── */
+  .scrim {
+    position: fixed;
+    inset: 0;
+    background: rgba(27, 25, 23, 0.28);
+    backdrop-filter: blur(2px);
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 240ms var(--ease);
+    z-index: 40;
+  }
+  .scrim.open { opacity: 1; pointer-events: auto; }
+
+  .dossier {
+    position: fixed;
+    top: 0; right: 0; bottom: 0;
+    width: min(640px, 92vw);
+    background: var(--paper);
+    border-left: 1px solid var(--rule-strong);
+    box-shadow: -24px 0 60px rgba(27, 25, 23, 0.14);
+    transform: translateX(102%);
+    transition: transform 300ms var(--ease);
+    z-index: 50;
+    display: flex;
+    flex-direction: column;
+  }
+  .dossier.open { transform: translateX(0); }
+
+  .dossier-head {
+    padding: 22px 26px 16px;
+    background: var(--paper-elev);
+    border-bottom: 1px solid var(--rule);
+  }
+  .dossier-eyebrow {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 11.5px;
+    color: var(--ink-3);
+    margin-bottom: 8px;
+  }
+  .state-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 2px 8px;
+    border-radius: 4px;
+    font-size: 11.5px;
+    font-weight: 600;
+  }
+  .state-pill.ask { background: var(--vermilion-soft); color: var(--vermilion); border: 1px solid var(--vermilion-border); }
+  .state-pill.review { background: var(--ochre-soft); color: var(--ochre); border: 1px solid var(--ochre-border); }
+  .state-pill.run { background: var(--pine-soft); color: var(--pine); border: 1px solid var(--pine-border); }
+  .state-pill.idle { background: var(--slate-soft); color: var(--slate); border: 1px solid var(--rule-strong); }
+  .state-pill.done { background: var(--pine-soft); color: var(--pine); border: 1px solid var(--pine-border); }
+
+  .dossier-title {
+    margin: 0;
+    font-family: var(--font-serif);
+    font-size: 24px;
+    font-weight: 700;
+    line-height: 1.25;
+    color: var(--ink);
+  }
+  .dossier-sub {
+    margin: 4px 0 0;
+    font-size: 13px;
+    color: var(--ink-3);
+  }
+  .btn-close {
+    border: 1px solid var(--rule);
+    background: var(--paper);
+    border-radius: 5px;
+    padding: 3px 9px;
+    font-size: 12px;
+    color: var(--ink-2);
+  }
+  .btn-close:hover { border-color: var(--ink); color: var(--ink); }
+
+  .dossier-body {
+    flex: 1;
+    overflow-y: auto;
+    padding: 20px 26px 28px;
+    display: flex;
+    flex-direction: column;
+    gap: 24px;
+  }
+
+  .dossier-section-title {
+    font-family: var(--font-serif);
+    font-size: 14px;
+    font-weight: 700;
+    color: var(--ink);
+    letter-spacing: 0.04em;
+    padding-bottom: 6px;
+    border-bottom: 1px solid var(--rule);
+    margin: 0 0 12px;
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+  }
+
+  /* Step Graph */
+  .step-list {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    position: relative;
+  }
+  .step-list::before {
+    content: "";
+    position: absolute;
+    left: 9px;
+    top: 10px;
+    bottom: 10px;
+    width: 1.5px;
+    background: var(--rule);
+  }
+  .step-item {
+    position: relative;
+    padding: 5px 0 5px 28px;
+    font-size: 13.5px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .step-node {
+    position: absolute;
+    left: 2px;
+    top: 8px;
+    width: 15px; height: 15px;
+    border-radius: 50%;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 9px;
+    font-weight: 700;
+    background: var(--paper);
+    border: 1.5px solid var(--rule-strong);
+    color: var(--ink-4);
+  }
+  .step-item.d .step-node { background: var(--pine); border-color: var(--pine); color: #fff; }
+  .step-item.d .step-label { color: var(--ink-3); }
+  .step-item.c .step-node { background: var(--paper-elev); border: 2px solid var(--ink); color: var(--ink); font-size: 7px; }
+  .step-item.c .step-label { color: var(--ink); font-weight: 600; }
+  .step-item.w .step-node { background: var(--vermilion); border-color: var(--vermilion); color: #fff; }
+  .step-item.w .step-label { color: var(--vermilion); font-weight: 600; }
+  .step-item.t .step-label { color: var(--ink-4); }
+  .step-status-tag {
+    font-size: 11px;
+    color: var(--ink-3);
+  }
+  .step-item.w .step-status-tag { color: var(--vermilion); font-weight: 600; }
+  .step-item.c .step-status-tag { color: var(--pine); font-weight: 600; }
+
+  /* Thread inside Dossier */
+  .thread-list {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .msg {
+    padding: 10px 13px;
+    border-radius: 6px;
+    font-size: 13.5px;
+    line-height: 1.65;
+    border: 1px solid var(--rule);
+    background: var(--paper-elev);
+  }
+  .msg.boss {
+    background: var(--paper-sunk);
+    border-color: var(--rule-strong);
+    border-left: 3px solid var(--ink);
+  }
+  .msg-head {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    font-size: 11.5px;
+    color: var(--ink-3);
+    margin-bottom: 3px;
+  }
+  .msg-who { font-weight: 600; color: var(--ink); }
+  .msg-at { font-family: var(--font-mono); font-size: 11px; color: var(--ink-4); }
+
+  .dossier-foot {
+    padding: 14px 26px 18px;
+    background: var(--paper-elev);
+    border-top: 1px solid var(--rule);
+  }
+
+  /* ── Shot Preview Modal ── */
+  .shot-modal {
+    position: fixed;
+    inset: 0;
+    z-index: 60;
+    display: none;
+    align-items: center;
+    justify-content: center;
+    background: rgba(27, 25, 23, 0.45);
+    backdrop-filter: blur(3px);
+  }
+  .shot-modal.open { display: flex; }
+  .shot-card {
+    width: min(520px, 90vw);
+    background: var(--paper-elev);
+    border: 1px solid var(--rule-strong);
+    border-radius: 8px;
+    padding: 18px 20px;
+    box-shadow: 0 24px 60px rgba(0,0,0,0.22);
+  }
+  .shot-canvas {
+    height: 220px;
+    border-radius: 6px;
+    border: 1px solid var(--rule);
+    background: linear-gradient(135deg, #FFFDF9 0%, #EFE8DC 100%);
+    margin: 12px 0;
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    align-items: center;
+    gap: 10px;
+    color: var(--ink-3);
+    font-family: var(--font-serif);
+    font-size: 16px;
+  }
+
+  /* ── Undo Toast ── */
+  .toast-wrap {
+    position: fixed;
+    left: max(36px, calc((100vw - 1220px) / 2 + 36px));
+    bottom: 24px;
+    transform: translateY(16px);
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 220ms var(--ease), transform 220ms var(--ease);
+    z-index: 70;
+  }
+  .toast-wrap.show {
+    opacity: 1;
+    transform: translateY(0);
+    pointer-events: auto;
+  }
+  .toast {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    background: var(--ink);
+    color: #F9F6F0;
+    padding: 10px 16px;
+    border-radius: 8px;
+    box-shadow: 0 12px 32px rgba(27, 25, 23, 0.28);
+    font-size: 13px;
+  }
+  .toast-undo {
+    border: 1px solid rgba(255,255,255,0.28);
+    background: rgba(255,255,255,0.1);
+    color: #fff;
+    border-radius: 4px;
+    padding: 3px 10px;
+    font-size: 12px;
+    font-weight: 600;
+  }
+  .toast-undo:hover { background: rgba(255,255,255,0.22); }
+
+  /* Empty all-clear banner */
+  .all-clear {
+    padding: 18px 20px;
+    border: 1px dashed var(--pine-border);
+    background: var(--pine-soft);
+    border-radius: 6px;
+    color: var(--pine);
+    font-family: var(--font-serif);
+    font-size: 15px;
+    margin-bottom: 12px;
+  }
+
+  /* Reduced motion */
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after {
+      animation-duration: 0.01ms !important;
+      animation-iteration-count: 1 !important;
+      transition-duration: 0.01ms !important;
+    }
+  }
+
+  @media (max-width: 980px) {
+    .spread { grid-template-columns: 1fr; }
+    .rail { border-left: 0; padding-left: 0; border-top: 1px solid var(--rule); padding-top: 24px; position: static; }
+    .headline-row { flex-direction: column; align-items: flex-start; }
+  }
+</style>
+</head>
+<body>
+<div class="folio">
+  <!-- ── Masthead ── -->
+  <header class="masthead">
+    <div class="dateline">
+      <div class="dateline-left">
+        <span class="edition-mark">PASEO 秘书简报</span>
+        <span class="dateline-sep">·</span>
+        <span id="dateline-meta">距上次审阅 2 小时</span>
+        <span class="dateline-sep">·</span>
+        <span id="dateline-count">共 8 位 Leader 在岗</span>
+      </div>
+      <div class="dateline-right">
+        <span class="kbd-hint"><kbd>N</kbd> 交办新事</span>
+        <span class="kbd-hint"><kbd>Z</kbd> 撤销</span>
+        <span class="kbd-hint"><kbd>Esc</kbd> 返回简报</span>
+      </div>
+    </div>
+
+    <div class="headline-row">
+      <div class="headline-block">
+        <h1 class="headline" id="headline">两件事等你定，两件交付等你验</h1>
+        <p class="standfirst" id="standfirst"></p>
+      </div>
+      <div class="masthead-stats" id="masthead-stats"></div>
+    </div>
+  </header>
+
+  <!-- ── Editorial Spread ── -->
+  <div class="spread">
+    <main class="main-col">
+      <!-- Section I: Ask -->
+      <section class="section-block" aria-labelledby="rubric-ask">
+        <div class="rubric">
+          <span class="rubric-num">壹</span>
+          <h2 class="rubric-title" id="rubric-ask">需你拍板</h2>
+          <span class="rubric-count" id="count-ask"></span>
+        </div>
+        <div id="list-ask"></div>
+      </section>
+
+      <!-- Section II: Review -->
+      <section class="section-block" aria-labelledby="rubric-rev">
+        <div class="rubric">
+          <span class="rubric-num rev">贰</span>
+          <h2 class="rubric-title" id="rubric-rev">待你验收</h2>
+          <span class="rubric-count" id="count-rev"></span>
+        </div>
+        <div id="list-rev"></div>
+      </section>
+
+      <!-- Section III: Rest (Run & Idle) -->
+      <section class="section-block" aria-labelledby="rubric-rest">
+        <div class="rubric">
+          <span class="rubric-num rest">叁</span>
+          <h2 class="rubric-title" id="rubric-rest">其余推进与停滞</h2>
+          <span class="rubric-count" id="count-rest"></span>
+        </div>
+        <div id="list-rest"></div>
+      </section>
+    </main>
+
+    <!-- Right Margin Rail -->
+    <aside class="rail">
+      <div class="dispatch-card">
+        <h3 class="dispatch-title">
+          <span>一句话交办新任务</span>
+          <kbd>N</kbd>
+        </h3>
+        <form class="dispatch-form" id="dispatch-form">
+          <textarea class="dispatch-input" id="dispatch-input" rows="2" placeholder="例如：把下周 OKR 复盘大纲拉出来，汇总各组风险…"></textarea>
+          <div class="dispatch-foot">
+            <span class="dispatch-hint">回车即派发新 Leader</span>
+            <button type="submit" class="btn-solid">派发</button>
+          </div>
+        </form>
+      </div>
+
+      <section aria-label="你不在时发生了什么">
+        <div class="away-header">
+          <h3 class="away-title">你不在时发生了什么</h3>
+          <span class="away-since" id="away-since"></span>
+        </div>
+        <div class="away-kpis" id="away-kpis"></div>
+        <ol class="timeline" id="timeline"></ol>
+      </section>
+    </aside>
+  </div>
+</div>
+
+<!-- ── Leader Context Dossier Drawer ── -->
+<div class="scrim" id="scrim"></div>
+<aside class="dossier" id="dossier" aria-hidden="true" aria-label="Leader 完整卷宗">
+  <div class="dossier-head">
+    <div class="dossier-eyebrow">
+      <div id="dossier-meta"></div>
+      <button type="button" class="btn-close" id="dossier-close">关闭 <kbd>Esc</kbd></button>
+    </div>
+    <h2 class="dossier-title" id="dossier-title"></h2>
+    <p class="dossier-sub" id="dossier-sub"></p>
+  </div>
+  <div class="dossier-body" id="dossier-body"></div>
+  <div class="dossier-foot">
+    <form class="inline-box-row" id="dossier-reply-form">
+      <input type="text" class="inline-input" id="dossier-reply-input" placeholder="给这位 Leader 发一句指示或追问…" autocomplete="off" />
+      <button type="submit" class="btn-solid">发送</button>
+    </form>
+  </div>
+</aside>
+
+<!-- ── Shot Preview Modal ── -->
+<div class="shot-modal" id="shot-modal" role="dialog" aria-modal="true">
+  <div class="shot-card">
+    <div style="display:flex;justify-content:space-between;align-items:center;">
+      <strong id="shot-modal-title" style="font-family:var(--font-serif);font-size:16px;"></strong>
+      <button type="button" class="btn-close" id="shot-modal-close">关闭</button>
+    </div>
+    <div class="shot-canvas" id="shot-modal-canvas"></div>
+    <div style="font-size:12px;color:var(--ink-3);text-align:right;" id="shot-modal-caption"></div>
+  </div>
+</div>
+
+<!-- ── Undo Toast ── -->
+<div class="toast-wrap" id="toast-wrap" role="status" aria-live="polite">
+  <div class="toast">
+    <span id="toast-msg"></span>
+    <button type="button" class="toast-undo" id="toast-undo">撤销</button>
+  </div>
+</div>
+
+<script src="../data.js"></script>
+<script>
+(() => {
+  const raw = window.BOARD_DATA;
+  if (!raw) {
+    document.body.innerHTML = "<p style='padding:40px'>未加载到 BOARD_DATA，请确认 ../data.js 存在。</p>";
+    return;
+  }
+
+  // Deep-clone initial data into mutable state
+  const clone = (o) => JSON.parse(JSON.stringify(o));
+  let state = {
+    boss: raw.boss,
+    lastVisit: raw.lastVisit,
+    sinceLastVisit: clone(raw.sinceLastVisit),
+    leaders: clone(raw.leaders),
+    events: clone(raw.events),
+    // Track items originally in ask/review so handled ones stay as folded strikethrough receipts
+    briefingAskIds: raw.leaders.filter(l => l.state === "ask").map(l => l.id),
+    briefingRevIds: raw.leaders.filter(l => l.state === "review").map(l => l.id),
+    handledReceipts: {}, // id -> { kind: 'ask'|'accept'|'reject', summary: string }
+    typingIds: {},       // id -> true while simulating 1.2s reply
+    freshId: null,
+  };
+
+  let undoStack = [];
+  let activeInlineReplyId = null;
+  let activeRejectId = null;
+  let openDossierId = null;
+  let toastTimer = null;
+
+  const $ = (id) => document.getElementById(id);
+
+  // Helpers
+  const zhNum = (n) => ["零","一","两","三","四","五","六","七","八","九","十"][n] || String(n);
+  const nowHM = () => {
+    const d = new Date();
+    return `${String(d.getHours()).padStart(2,"0")}:${String(d.getMinutes()).padStart(2,"0")}`;
+  };
+  const fmtAge = (min) => {
+    if (min <= 1) return "刚刚";
+    if (min < 60) return `${min} 分钟前`;
+    if (min < 1440) return `${Math.round(min / 60)} 小时前`;
+    return `${Math.round(min / 1440)} 天前`;
+  };
+  const parseSteps = (steps) => steps.map(s => {
+    const idx = s.lastIndexOf(":");
+    return { label: s.slice(0, idx), code: s.slice(idx + 1) };
+  });
+  const esc = (s) => String(s ?? "").replace(/[&<>"']/g, c => ({
+    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+  }[c]));
+
+  const findLeader = (id) => state.leaders.find(l => l.id === id);
+
+  function pushUndo(label) {
+    undoStack.push({ snapshot: clone(state), label });
+    if (undoStack.length > 25) undoStack.shift();
+  }
+
+  function performUndo() {
+    if (!undoStack.length) return;
+    const prev = undoStack.pop();
+    state = prev.snapshot;
+    activeInlineReplyId = null;
+    activeRejectId = null;
+    render();
+    showToast(`已撤销：${prev.label}`, false);
+  }
+
+  function showToast(msg, canUndo = true) {
+    $("toast-msg").textContent = msg;
+    $("toast-undo").style.display = canUndo && undoStack.length ? "inline-block" : "none";
+    $("toast-wrap").classList.add("show");
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => {
+      $("toast-wrap").classList.remove("show");
+    }, 5200);
+  }
+
+  // Simulated 1.2s Leader Reply
+  function scheduleLeaderReply(leaderId, replyText, activityText) {
+    state.typingIds[leaderId] = true;
+    render();
+    setTimeout(() => {
+      const l = findLeader(leaderId);
+      if (!l) return;
+      delete state.typingIds[leaderId];
+      l.thread.push({ who: "leader", at: nowHM(), text: replyText });
+      l.updatedMin = 0;
+      if (activityText) l.activity = activityText;
+      state.events.unshift({
+        at: nowHM(),
+        leader: leaderId,
+        kind: "progress",
+        text: replyText.length > 26 ? replyText.slice(0, 26) + "…" : replyText
+      });
+      render();
+    }, 1200);
+  }
+
+  // ── Actions ──
+  function handlePickOption(leaderId, optionIdx) {
+    const l = findLeader(leaderId);
+    if (!l || !l.ask) return;
+    const opt = l.ask.options[optionIdx];
+    if (!opt) return;
+
+    pushUndo(`给「${l.name}」拍板`);
+    l.state = "run";
+    l.updatedMin = 0;
+    l.activity = `按「${opt.label}」继续推进中`;
+    l.steps = l.steps.map(s => s.endsWith(":w") ? s.replace(/:w$/, ":d") : s);
+    const nextTodo = l.steps.findIndex(s => s.endsWith(":t"));
+    if (nextTodo !== -1 && !l.steps.some(s => s.endsWith(":c"))) {
+      l.steps[nextTodo] = l.steps[nextTodo].replace(/:t$/, ":c");
+    }
+    l.thread.push({ who: "boss", at: nowHM(), text: `选「${opt.label}」` });
+    state.handledReceipts[leaderId] = {
+      kind: "ask",
+      summary: `已拍板「${opt.label}」，已转入自主推进`
+    };
+    state.events.unshift({
+      at: nowHM(),
+      leader: leaderId,
+      kind: "boss",
+      text: `你拍板：${opt.label}`
+    });
+    activeInlineReplyId = null;
+    render();
+    showToast(`已向「${l.name}」拍板：${opt.label}`);
+    scheduleLeaderReply(
+      leaderId,
+      `收到，按「${opt.label}」推进。我先处理下一步，完成后再来汇报。`,
+      `已确认「${opt.label}」，正在推进下一步`
+    );
+  }
+
+  function handleAcceptReview(leaderId) {
+    const l = findLeader(leaderId);
+    if (!l) return;
+    pushUndo(`验收通过「${l.name}」`);
+    l.state = "done";
+    l.updatedMin = 0;
+    l.thread.push({ who: "boss", at: nowHM(), text: "验收通过，可以归档。" });
+    state.handledReceipts[leaderId] = {
+      kind: "accept",
+      summary: `已通过验收并归档`
+    };
+    state.events.unshift({
+      at: nowHM(),
+      leader: leaderId,
+      kind: "boss",
+      text: `你已通过验收`
+    });
+    activeRejectId = null;
+    activeInlineReplyId = null;
+    render();
+    showToast(`已验收通过「${l.name}」`);
+  }
+
+  function handleRejectReview(leaderId, reason) {
+    const l = findLeader(leaderId);
+    const trimmed = (reason || "").trim();
+    if (!l || !trimmed) return;
+    pushUndo(`打回「${l.name}」`);
+    l.state = "run";
+    l.updatedMin = 0;
+    l.activity = `返工修改中：${trimmed}`;
+    // Reopen last step as current
+    if (l.steps.length) {
+      l.steps[l.steps.length - 1] = l.steps[l.steps.length - 1].replace(/:d$/, ":c");
+    }
+    l.thread.push({ who: "boss", at: nowHM(), text: `打回重做：${trimmed}` });
+    state.handledReceipts[leaderId] = {
+      kind: "reject",
+      summary: `已打回返工（${trimmed}），Leader 正在修改`
+    };
+    state.events.unshift({
+      at: nowHM(),
+      leader: leaderId,
+      kind: "boss",
+      text: `打回重做：${trimmed}`
+    });
+    activeRejectId = null;
+    render();
+    showToast(`已打回「${l.name}」，附原因`);
+    scheduleLeaderReply(
+      leaderId,
+      `明白，我马上按「${trimmed}」返工，修好并补齐验证后重新提审。`,
+      `正在按打回意见返工`
+    );
+  }
+
+  function handleSendMessage(leaderId, text) {
+    const l = findLeader(leaderId);
+    const trimmed = (text || "").trim();
+    if (!l || !trimmed) return;
+    pushUndo(`给「${l.name}」发消息`);
+    l.thread.push({ who: "boss", at: nowHM(), text: trimmed });
+    l.updatedMin = 0;
+    if (l.state === "idle") {
+      l.state = "run";
+      l.activity = "收到新指示，重新启动中";
+    }
+    state.events.unshift({
+      at: nowHM(),
+      leader: leaderId,
+      kind: "boss",
+      text: `你发去指示：${trimmed.length > 22 ? trimmed.slice(0,22) + "…" : trimmed}`
+    });
+    activeInlineReplyId = null;
+    render();
+    showToast(`已向「${l.name}」发送指示`);
+    scheduleLeaderReply(
+      leaderId,
+      `收到，关于「${trimmed.length > 18 ? trimmed.slice(0,18) + "…" : trimmed}」我已记录并纳入当前步骤，有进展立刻同步。`
+    );
+  }
+
+  function handleNudgeIdle(leaderId) {
+    const l = findLeader(leaderId);
+    if (!l) return;
+    pushUndo(`催促「${l.name}」`);
+    l.state = "run";
+    l.updatedMin = 0;
+    l.activity = "已被老板催促，正在重新唤醒 Worker";
+    const todoIdx = l.steps.findIndex(s => s.endsWith(":t"));
+    if (todoIdx !== -1) l.steps[todoIdx] = l.steps[todoIdx].replace(/:t$/, ":c");
+    l.thread.push({ who: "boss", at: nowHM(), text: "进度如何？麻烦同步一下当前卡点并继续推进。" });
+    state.events.unshift({
+      at: nowHM(),
+      leader: leaderId,
+      kind: "boss",
+      text: `你催了一下进度`
+    });
+    state.freshId = leaderId;
+    render();
+    showToast(`已催促「${l.name}」`);
+    scheduleLeaderReply(
+      leaderId,
+      `抱歉久等！我已重新拉起下一步，预计半小时内给你第一份阶段产出。`,
+      `已重启推进，准备产出阶段结果`
+    );
+  }
+
+  function handleCreateTask(text) {
+    const trimmed = (text || "").trim();
+    if (!trimmed) return;
+    pushUndo(`新开任务「${trimmed.slice(0,12)}」`);
+    const id = "task_" + Date.now().toString(36);
+    const shortName = trimmed.length > 14 ? trimmed.slice(0, 14) + "…" : trimmed;
+    const newLeader = {
+      id,
+      state: "run",
+      name: shortName,
+      project: "新交办",
+      thing: trimmed,
+      activity: "正在拆解目标与执行步骤",
+      steps: ["明确目标与约束:d", "制定执行计划:c", "推进实施:t", "提交验收:t"],
+      updatedMin: 0,
+      thread: [
+        { who: "boss", at: nowHM(), text: trimmed }
+      ]
+    };
+    state.leaders.unshift(newLeader);
+    state.freshId = id;
+    state.events.unshift({
+      at: nowHM(),
+      leader: id,
+      kind: "boss",
+      text: `新开任务：${shortName}`
+    });
+    render();
+    showToast(`已派发新 Leader：${shortName}`);
+    scheduleLeaderReply(
+      id,
+      `领命！我先围绕「${shortName}」拆好 4 步计划并开始推进，遇到需要拍板的地方再来请示你。`,
+      "已接单，正在执行第 2 步"
+    );
+  }
+
+  // ── Rendering ──
+  function renderMasthead() {
+    const asks = state.leaders.filter(l => l.state === "ask");
+    const revs = state.leaders.filter(l => l.state === "review");
+    const runs = state.leaders.filter(l => l.state === "run");
+    const idles = state.leaders.filter(l => l.state === "idle");
+
+    $("dateline-meta").textContent = `上次审阅：${state.lastVisit}`;
+    $("dateline-count").textContent = `共 ${state.leaders.length} 位 Leader 在岗`;
+
+    // Editorial headline with live numbers
+    let hHtml = "";
+    if (asks.length && revs.length) {
+      hHtml = `<span class="num-ask">${zhNum(asks.length)}件事等你定</span>，<span class="num-rev">${zhNum(revs.length)}件交付等你验</span>`;
+    } else if (asks.length) {
+      hHtml = `还有<span class="num-ask">${zhNum(asks.length)}件事等你定</span>，交付已全部验完`;
+    } else if (revs.length) {
+      hHtml = `拍板已清零，还有<span class="num-rev">${zhNum(revs.length)}件交付等你验</span>`;
+    } else {
+      hHtml = `<span class="num-clear">眼下急件已全部清零</span>，各线按计划推进中`;
+    }
+    $("headline").innerHTML = hHtml;
+
+    const standParts = [];
+    if (runs.length) standParts.push(`<strong>${runs.length} 位</strong>正在自主推进`);
+    if (idles.length) standParts.push(`<strong>${idles.length} 位</strong>暂时停滞`);
+    const handledCount = Object.keys(state.handledReceipts).length;
+    if (handledCount) standParts.push(`本次简报你已处理 <strong>${handledCount} 件</strong>`);
+    $("standfirst").innerHTML = `${state.boss}，以下为按轻重缓急整理好的简报：${standParts.join("，")}。所有决断与验收均可直接在文中完成。`;
+
+    $("masthead-stats").innerHTML = `
+      <div class="m-stat"><div class="m-stat-val ask">${asks.length}</div><div class="m-stat-lbl">待拍板</div></div>
+      <div class="m-stat"><div class="m-stat-val rev">${revs.length}</div><div class="m-stat-lbl">待验收</div></div>
+      <div class="m-stat"><div class="m-stat-val run">${runs.length}</div><div class="m-stat-lbl">推进中</div></div>
+      <div class="m-stat"><div class="m-stat-val">${idles.length}</div><div class="m-stat-lbl">停滞</div></div>
+    `;
+  }
+
+  function renderMiniDots(steps) {
+    const parsed = parseSteps(steps);
+    const done = parsed.filter(s => s.code === "d").length;
+    const dots = parsed.map(s => `<i class="${s.code}" title="${esc(s.label)}"></i>`).join("");
+    return `<span class="entry-step-pill"><span class="mini-dots">${dots}</span> ${done}/${parsed.length} 步</span>`;
+  }
+
+  function renderAskSection() {
+    const ids = state.briefingAskIds;
+    const pendingCount = ids.filter(id => findLeader(id)?.state === "ask").length;
+    $("count-ask").textContent = pendingCount ? `待定 ${pendingCount} 项` : "已全部拍板";
+
+    let html = "";
+    if (pendingCount === 0) {
+      html += `<div class="all-clear">需要你拍板的事项已全部决断，Leader 均已继续推进。</div>`;
+    }
+
+    ids.forEach(id => {
+      const l = findLeader(id);
+      if (!l) return;
+      const receipt = state.handledReceipts[id];
+      const isHandled = l.state !== "ask" && receipt;
+      const parsed = parseSteps(l.steps);
+      const waitStep = parsed.find(s => s.code === "w")?.label || "当前节点";
+      const lastMsg = l.thread[l.thread.length - 1];
+      const isTyping = !!state.typingIds[id];
+
+      html += `
+        <article class="entry ${isHandled ? "is-handled" : ""}" data-id="${l.id}">
+          <div class="entry-receipt">
+            <span class="receipt-check">✓</span>
+            <span class="receipt-strike">${esc(l.name)}</span>
+            <span class="receipt-detail">${esc(receipt ? receipt.summary : "")}</span>
+            <span class="receipt-actions">
+              <button type="button" class="text-link" data-open="${l.id}">卷宗</button>
+              <button type="button" class="text-link undo-accent" data-undo-btn="1">撤销</button>
+            </span>
+          </div>
+
+          <div class="entry-active-body">
+            <div class="entry-meta">
+              <span class="tag-project">${esc(l.project)}</span>
+              <span class="entry-time">${fmtAge(l.updatedMin)}更新</span>
+              ${renderMiniDots(l.steps)}
+            </div>
+
+            <p class="prose">
+              <button type="button" class="leader-link" data-open="${l.id}">${esc(l.name)}</button>（${esc(l.thing)}）目前停在「${esc(waitStep)}」，它向你请示：<span class="prose-q">${esc(l.ask.q)}</span>
+              <span class="prose-why">——${esc(l.ask.why)}</span>
+            </p>
+
+            <div class="inline-action-strip" role="group" aria-label="给 ${esc(l.name)} 拍板">
+              <span class="inline-prompt-label">拍板：</span>
+              ${l.ask.options.map((o, idx) => `
+                <button type="button" class="choice-pill ${o.recommended ? "recommended" : ""}" data-pick="${l.id}:${idx}">
+                  ${o.recommended ? `<span class="rec-badge">★ 建议</span>` : ""}
+                  <span>${esc(o.label)}</span>
+                  ${o.hint ? `<span class="choice-hint">· ${esc(o.hint)}</span>` : ""}
+                </button>
+              `).join("")}
+            </div>
+
+            ${(lastMsg && lastMsg.who === "boss") || isTyping ? `
+              <div class="latest-quote">
+                ${isTyping
+                  ? `<span class="typing">${esc(l.name)} 正在回复你的指示…</span>`
+                  : `<b>你：</b>${esc(lastMsg.text)}`}
+              </div>
+            ` : ""}
+
+            <div class="entry-foot">
+              <button type="button" class="text-link" data-toggle-reply="${l.id}">回它一句…</button>
+              <span>·</span>
+              <button type="button" class="text-link" data-open="${l.id}">展开完整卷宗（${l.thread.length} 条对话 / ${parsed.length} 步）→</button>
+            </div>
+
+            ${activeInlineReplyId === l.id ? renderInlineReplyBox(l.id, l.name) : ""}
+          </div>
+        </article>
+      `;
+    });
+
+    $("list-ask").innerHTML = html;
+  }
+
+  function renderReviewSection() {
+    const ids = state.briefingRevIds;
+    const pendingCount = ids.filter(id => findLeader(id)?.state === "review").length;
+    $("count-rev").textContent = pendingCount ? `待验 ${pendingCount} 项` : "已全部验收";
+
+    let html = "";
+    if (pendingCount === 0) {
+      html += `<div class="all-clear">本批提交的交付物已全部验收完毕。</div>`;
+    }
+
+    ids.forEach(id => {
+      const l = findLeader(id);
+      if (!l) return;
+      const receipt = state.handledReceipts[id];
+      const isHandled = l.state !== "review" && receipt;
+      const parsed = parseSteps(l.steps);
+      const crit = l.review.criteria;
+      const allPass = crit.passed >= crit.total;
+      const lastMsg = l.thread[l.thread.length - 1];
+      const isTyping = !!state.typingIds[id];
+
+      html += `
+        <article class="entry is-review ${isHandled ? "is-handled" : ""}" data-id="${l.id}">
+          <div class="entry-receipt">
+            <span class="receipt-check">${receipt?.kind === "reject" ? "↺" : "✓"}</span>
+            <span class="receipt-strike">${esc(l.name)}</span>
+            <span class="receipt-detail">${esc(receipt ? receipt.summary : "")}</span>
+            <span class="receipt-actions">
+              <button type="button" class="text-link" data-open="${l.id}">卷宗</button>
+              <button type="button" class="text-link undo-accent" data-undo-btn="1">撤销</button>
+            </span>
+          </div>
+
+          <div class="entry-active-body">
+            <div class="entry-meta">
+              <span class="tag-project">${esc(l.project)}</span>
+              <span class="entry-time">${fmtAge(l.updatedMin)}提审</span>
+              ${renderMiniDots(l.steps)}
+            </div>
+
+            <p class="prose">
+              <button type="button" class="leader-link" data-open="${l.id}">${esc(l.name)}</button>（${esc(l.thing)}）已提交验收，结论是：<span class="prose-conclusion">${esc(l.review.conclusion)}</span>。
+            </p>
+
+            <div class="evidence-strip">
+              <span class="crit-badge ${allPass ? "" : "warn"}">
+                ${allPass ? "✓" : "!"} 验收标准 ${crit.passed}/${crit.total} 通过
+              </span>
+              ${(l.review.shots || []).map((s, idx) => `
+                <button type="button" class="fig-chip" data-shot="${l.id}:${idx}">
+                  <span class="fig-thumb"></span> 图 ${idx + 1} · ${esc(s)}
+                </button>
+              `).join("")}
+            </div>
+
+            <div class="inline-action-strip">
+              <span class="inline-prompt-label">验收：</span>
+              <button type="button" class="btn-accept" data-accept="${l.id}">✓ 通过验收</button>
+              <button type="button" class="btn-reject" data-toggle-reject="${l.id}">✕ 打回重做</button>
+              <button type="button" class="text-link" data-toggle-reply="${l.id}">回它一句…</button>
+              <button type="button" class="text-link" data-open="${l.id}" style="margin-left:auto;">完整卷宗 →</button>
+            </div>
+
+            ${(lastMsg && lastMsg.who === "boss") || isTyping ? `
+              <div class="latest-quote">
+                ${isTyping
+                  ? `<span class="typing">${esc(l.name)} 正在回复…</span>`
+                  : `<b>你：</b>${esc(lastMsg.text)}`}
+              </div>
+            ` : ""}
+
+            ${activeRejectId === l.id ? renderInlineRejectBox(l.id, l.name) : ""}
+            ${activeInlineReplyId === l.id ? renderInlineReplyBox(l.id, l.name) : ""}
+          </div>
+        </article>
+      `;
+    });
+
+    $("list-rev").innerHTML = html;
+  }
+
+  function renderInlineReplyBox(id, name) {
+    return `
+      <form class="inline-box" data-reply-form="${id}">
+        <div class="inline-box-row">
+          <input type="text" class="inline-input" data-autofocus="1" name="msg" placeholder="对「${esc(name)}」补充指示或追问（回车发送）…" autocomplete="off" />
+          <button type="submit" class="btn-solid">发送</button>
+          <button type="button" class="btn-ghost" data-cancel-inline="1">取消</button>
+        </div>
+      </form>
+    `;
+  }
+
+  function renderInlineRejectBox(id, name) {
+    const presets = ["验收项未全部通过，请补齐", "边界场景截图不足", "交互细节需微调"];
+    return `
+      <form class="inline-box reject-mode" data-reject-form="${id}">
+        <div class="inline-box-row">
+          <input type="text" class="inline-input" data-autofocus="1" name="reason" placeholder="写明打回「${esc(name)}」的具体原因…" autocomplete="off" />
+          <button type="submit" class="btn-solid warn">确认打回</button>
+          <button type="button" class="btn-ghost" data-cancel-inline="1">取消</button>
+        </div>
+        <div class="quick-reasons">
+          ${presets.map(p => `<button type="button" class="reason-chip" data-fill-reason="${esc(p)}">${esc(p)}</button>`).join("")}
+        </div>
+      </form>
+    `;
+  }
+
+  function renderRestSection() {
+    const runs = state.leaders.filter(l => l.state === "run");
+    const idles = state.leaders.filter(l => l.state === "idle");
+    $("count-rest").textContent = `推进 ${runs.length} · 停滞 ${idles.length}`;
+
+    const renderRow = (l) => {
+      const parsed = parseSteps(l.steps);
+      const done = parsed.filter(s => s.code === "d").length;
+      const lastMsg = l.thread[l.thread.length - 1];
+      const isTyping = !!state.typingIds[l.id];
+      const isIdle = l.state === "idle";
+      const depsHtml = (l.dependsOn || []).map(depId => {
+        const dl = findLeader(depId);
+        return dl ? `<span class="dep-tag">等 ${esc(dl.name)}</span>` : "";
+      }).join("");
+
+      return `
+        <div class="ledger-row ${state.freshId === l.id ? "is-fresh" : ""}" data-id="${l.id}">
+          <div class="ledger-top">
+            <span class="status-dot ${isIdle ? "idle" : "run"}"></span>
+            <button type="button" class="ledger-name" data-open="${l.id}">${esc(l.name)}</button>
+            <span class="tag-project">${esc(l.project)}</span>
+            <span class="ledger-activity ${isIdle ? "idle" : ""}">
+              ${isTyping ? "正在回复你的消息…" : esc(isIdle ? l.idleReason : (l.activity || l.thing))}
+            </span>
+            <div class="ledger-progress">
+              <div class="seg-bar">${parsed.map(s => `<i class="${s.code}"></i>`).join("")}</div>
+              <span class="seg-text">${done}/${parsed.length}</span>
+            </div>
+          </div>
+
+          <div class="ledger-sub">
+            <span class="ledger-quote">
+              ${depsHtml}
+              ${lastMsg ? `${lastMsg.who === "boss" ? "你" : "动态"}：${esc(lastMsg.text)}` : esc(l.thing)}
+              · ${fmtAge(l.updatedMin)}
+            </span>
+            <span class="ledger-actions">
+              ${isIdle ? `<button type="button" class="btn-nudge" data-nudge="${l.id}">催一下</button>` : ""}
+              <button type="button" class="text-link" data-toggle-reply="${l.id}">回一句</button>
+              <button type="button" class="text-link" data-open="${l.id}">卷宗 →</button>
+            </span>
+          </div>
+
+          ${activeInlineReplyId === l.id ? renderInlineReplyBox(l.id, l.name) : ""}
+        </div>
+      `;
+    };
+
+    let html = "";
+    if (runs.length) {
+      html += `<div class="ledger-group-label">● 正在自主推进（${runs.length}）</div>`;
+      html += runs.map(renderRow).join("");
+    }
+    if (idles.length) {
+      html += `<div class="ledger-group-label" style="margin-top:20px;">○ 暂缓与停滞（${idles.length}）</div>`;
+      html += idles.map(renderRow).join("");
+    }
+    $("list-rest").innerHTML = html;
+  }
+
+  function renderRail() {
+    $("away-since").textContent = `自 ${state.lastVisit}`;
+    const s = state.sinceLastVisit;
+    $("away-kpis").innerHTML = `
+      <div class="away-kpi"><b>${s.stepsDone}</b><span>步已推进</span></div>
+      <div class="away-kpi"><b>${s.newAsks}</b><span>项新请示</span></div>
+      <div class="away-kpi"><b>${s.merged}</b><span>项已合入</span></div>
+    `;
+
+    $("timeline").innerHTML = state.events.slice(0, 9).map(ev => {
+      const l = findLeader(ev.leader);
+      const name = l ? l.name : ev.leader;
+      return `
+        <li class="tl-item ${ev.kind}">
+          <span class="tl-dot"></span>
+          <div class="tl-top">
+            <span class="tl-time">${esc(ev.at)}</span>
+            <button type="button" class="tl-leader" data-open="${esc(ev.leader)}">${esc(name)}</button>
+          </div>
+          <div class="tl-text">${esc(ev.text)}</div>
+        </li>
+      `;
+    }).join("");
+  }
+
+  function renderDossier() {
+    const drawer = $("dossier");
+    const scrim = $("scrim");
+    if (!openDossierId) {
+      drawer.classList.remove("open");
+      scrim.classList.remove("open");
+      drawer.setAttribute("aria-hidden", "true");
+      return;
+    }
+    const l = findLeader(openDossierId);
+    if (!l) {
+      openDossierId = null;
+      renderDossier();
+      return;
+    }
+
+    drawer.classList.add("open");
+    scrim.classList.add("open");
+    drawer.setAttribute("aria-hidden", "false");
+
+    const stateLabels = { ask: "等你拍板", review: "等你验收", run: "自主推进中", idle: "暂缓 / 停滞", done: "已验收归档" };
+    $("dossier-meta").innerHTML = `
+      <span class="state-pill ${l.state}">${stateLabels[l.state] || l.state}</span>
+      <span style="margin-left:8px;">${esc(l.project)} · ${fmtAge(l.updatedMin)}更新</span>
+    `;
+    $("dossier-title").textContent = l.name;
+    $("dossier-sub").textContent = l.thing + (l.activity && l.state === "run" ? ` · ${l.activity}` : "");
+
+    const parsed = parseSteps(l.steps);
+    const done = parsed.filter(s => s.code === "d").length;
+    const codeGlyph = { d: "✓", c: "●", w: "!", t: "" };
+    const codeText = { d: "已完成", c: "进行中", w: "等你拍板", t: "待办" };
+
+    // Optional quick action card inside dossier if still ask or review
+    let actionHtml = "";
+    if (l.state === "ask" && l.ask) {
+      actionHtml = `
+        <section style="background:var(--vermilion-soft);border:1px solid var(--vermilion-border);border-radius:6px;padding:14px 16px;">
+          <div style="font-weight:700;color:var(--vermilion);margin-bottom:4px;">当前请示：${esc(l.ask.q)}</div>
+          <div style="font-size:12.5px;color:var(--ink-2);margin-bottom:10px;">${esc(l.ask.why)}</div>
+          <div style="display:flex;flex-wrap:wrap;gap:8px;">
+            ${l.ask.options.map((o, idx) => `
+              <button type="button" class="choice-pill ${o.recommended ? "recommended" : ""}" data-pick="${l.id}:${idx}">
+                ${o.recommended ? `<span class="rec-badge">★</span>` : ""} ${esc(o.label)}
+              </button>
+            `).join("")}
+          </div>
+        </section>
+      `;
+    } else if (l.state === "review" && l.review) {
+      actionHtml = `
+        <section style="background:var(--ochre-soft);border:1px solid var(--ochre-border);border-radius:6px;padding:14px 16px;">
+          <div style="font-weight:700;color:var(--ochre);margin-bottom:4px;">提审结论</div>
+          <div style="font-size:13px;color:var(--ink);margin-bottom:10px;">${esc(l.review.conclusion)}（标准 ${l.review.criteria.passed}/${l.review.criteria.total} 通过）</div>
+          <div style="display:flex;gap:8px;">
+            <button type="button" class="btn-accept" data-accept="${l.id}">✓ 通过验收</button>
+          </div>
+        </section>
+      `;
+    }
+
+    const stepsHtml = `
+      <section>
+        <h3 class="dossier-section-title">
+          <span>步骤进展图</span>
+          <span style="font-family:var(--font-mono);font-size:11.5px;color:var(--ink-3);font-weight:400;">${done} / ${parsed.length} 步</span>
+        </h3>
+        <ol class="step-list">
+          ${parsed.map(s => `
+            <li class="step-item ${s.code}">
+              <span class="step-node">${codeGlyph[s.code] || ""}</span>
+              <span class="step-label">${esc(s.label)}</span>
+              <span class="step-status-tag">${codeText[s.code] || ""}</span>
+            </li>
+          `).join("")}
+        </ol>
+      </section>
+    `;
+
+    const isTyping = !!state.typingIds[l.id];
+    const threadHtml = `
+      <section>
+        <h3 class="dossier-section-title">
+          <span>完整对话</span>
+          <span style="font-family:var(--font-mono);font-size:11.5px;color:var(--ink-3);font-weight:400;">${l.thread.length} 条记录</span>
+        </h3>
+        <div class="thread-list">
+          ${l.thread.map(m => `
+            <div class="msg ${m.who === "boss" ? "boss" : ""}">
+              <div class="msg-head">
+                <span class="msg-who">${m.who === "boss" ? state.boss : esc(l.name)}</span>
+                <span class="msg-at">${esc(m.at)}</span>
+              </div>
+              <div>${esc(m.text)}</div>
+            </div>
+          `).join("")}
+          ${isTyping ? `<div class="msg" style="color:var(--pine);font-style:italic;">${esc(l.name)} 正在回复…</div>` : ""}
+        </div>
+      </section>
+    `;
+
+    $("dossier-body").innerHTML = actionHtml + stepsHtml + threadHtml;
+  }
+
+  function render() {
+    renderMasthead();
+    renderAskSection();
+    renderReviewSection();
+    renderRestSection();
+    renderRail();
+    renderDossier();
+
+    const af = document.querySelector("[data-autofocus='1']");
+    if (af) af.focus();
+  }
+
+  // ── Event Delegation ──
+  document.addEventListener("click", (e) => {
+    const pick = e.target.closest("[data-pick]");
+    if (pick) {
+      const [id, idx] = pick.dataset.pick.split(":");
+      handlePickOption(id, Number(idx));
+      return;
+    }
+
+    const acc = e.target.closest("[data-accept]");
+    if (acc) {
+      handleAcceptReview(acc.dataset.accept);
+      return;
+    }
+
+    const togRej = e.target.closest("[data-toggle-reject]");
+    if (togRej) {
+      const id = togRej.dataset.toggleReject;
+      activeInlineReplyId = null;
+      activeRejectId = activeRejectId === id ? null : id;
+      render();
+      return;
+    }
+
+    const fillR = e.target.closest("[data-fill-reason]");
+    if (fillR) {
+      const form = fillR.closest("form");
+      const inp = form?.querySelector("input[name='reason']");
+      if (inp) {
+        inp.value = fillR.dataset.fillReason;
+        inp.focus();
+      }
+      return;
+    }
+
+    const togRep = e.target.closest("[data-toggle-reply]");
+    if (togRep) {
+      const id = togRep.dataset.toggleReply;
+      activeRejectId = null;
+      activeInlineReplyId = activeInlineReplyId === id ? null : id;
+      render();
+      return;
+    }
+
+    if (e.target.closest("[data-cancel-inline]")) {
+      activeInlineReplyId = null;
+      activeRejectId = null;
+      render();
+      return;
+    }
+
+    const nudge = e.target.closest("[data-nudge]");
+    if (nudge) {
+      handleNudgeIdle(nudge.dataset.nudge);
+      return;
+    }
+
+    const openBtn = e.target.closest("[data-open]");
+    if (openBtn) {
+      openDossierId = openBtn.dataset.open;
+      renderDossier();
+      return;
+    }
+
+    const undoBtn = e.target.closest("[data-undo-btn]");
+    if (undoBtn) {
+      performUndo();
+      return;
+    }
+
+    const shotBtn = e.target.closest("[data-shot]");
+    if (shotBtn) {
+      const [id, idx] = shotBtn.dataset.shot.split(":");
+      const l = findLeader(id);
+      const label = l?.review?.shots?.[Number(idx)] || "交付截图";
+      $("shot-modal-title").textContent = `${l.name} · 图 ${Number(idx) + 1}：${label}`;
+      $("shot-modal-canvas").innerHTML = `
+        <div style="width:76%;height:12px;border-radius:4px;background:var(--rule);"></div>
+        <div style="width:76%;height:78px;border-radius:6px;border:1px dashed var(--rule-strong);display:flex;align-items:center;justify-content:center;background:#fff;">${esc(label)} · 真机验收截图示意</div>
+        <div style="width:52%;height:10px;border-radius:4px;background:var(--paper-sunk);"></div>
+      `;
+      $("shot-modal-caption").textContent = l.review.conclusion;
+      $("shot-modal").classList.add("open");
+      return;
+    }
+  });
+
+  document.addEventListener("submit", (e) => {
+    const repForm = e.target.closest("[data-reply-form]");
+    if (repForm) {
+      e.preventDefault();
+      const val = repForm.querySelector("input[name='msg']")?.value;
+      handleSendMessage(repForm.dataset.replyForm, val);
+      return;
+    }
+    const rejForm = e.target.closest("[data-reject-form]");
+    if (rejForm) {
+      e.preventDefault();
+      const val = rejForm.querySelector("input[name='reason']")?.value;
+      handleRejectReview(rejForm.dataset.rejectForm, val);
+      return;
+    }
+  });
+
+  // Dispatch new task
+  $("dispatch-form").addEventListener("submit", (e) => {
+    e.preventDefault();
+    const inp = $("dispatch-input");
+    if (!inp.value.trim()) return;
+    handleCreateTask(inp.value);
+    inp.value = "";
+  });
+  $("dispatch-input").addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !e.shiftKey) {
+      e.preventDefault();
+      $("dispatch-form").requestSubmit();
+    }
+  });
+
+  // Dossier close & reply
+  const closeDossier = () => { openDossierId = null; renderDossier(); };
+  $("dossier-close").addEventListener("click", closeDossier);
+  $("scrim").addEventListener("click", closeDossier);
+  $("dossier-reply-form").addEventListener("submit", (e) => {
+    e.preventDefault();
+    const inp = $("dossier-reply-input");
+    if (!openDossierId || !inp.value.trim()) return;
+    handleSendMessage(openDossierId, inp.value);
+    inp.value = "";
+  });
+
+  // Shot modal close
+  $("shot-modal-close").addEventListener("click", () => $("shot-modal").classList.remove("open"));
+  $("shot-modal").addEventListener("click", (e) => {
+    if (e.target === $("shot-modal")) $("shot-modal").classList.remove("open");
+  });
+
+  // Toast undo
+  $("toast-undo").addEventListener("click", performUndo);
+
+  // Keyboard shortcuts
+  document.addEventListener("keydown", (e) => {
+    const tag = document.activeElement?.tagName;
+    const inField = tag === "INPUT" || tag === "TEXTAREA";
+
+    if (e.key === "Escape") {
+      if ($("shot-modal").classList.contains("open")) {
+        $("shot-modal").classList.remove("open");
+      } else if (openDossierId) {
+        closeDossier();
+      } else if (activeInlineReplyId || activeRejectId) {
+        activeInlineReplyId = null;
+        activeRejectId = null;
+        render();
+      } else if (inField) {
+        document.activeElement.blur();
+      }
+      return;
+    }
+
+    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "z" && !inField) {
+      e.preventDefault();
+      performUndo();
+      return;
+    }
+
+    if (!inField && !e.metaKey && !e.ctrlKey && !e.altKey) {
+      if (e.key.toLowerCase() === "n") {
+        e.preventDefault();
+        $("dispatch-input").focus();
+      } else if (e.key.toLowerCase() === "z") {
+        e.preventDefault();
+        performUndo();
+      }
+    }
+  });
+
+  render();
+})();
+</script>
+</body>
+</html>

@@ -80,9 +80,20 @@ async function submit(store, thing, extra = {}) {
   return result.thing.reviewId;
 }
 
+async function confirmManual(store, thing, reviewId) {
+  const approval = { thingId: thing.id, reviewId, approved: true };
+  const before = await store.getBook(rootId);
+  await assert.rejects(store.reviewThing(rootId, approval), /人工项未确认/);
+  assert.deepEqual(await store.getBook(rootId), before);
+  await store.toggleCriterion(rootId, {
+    deliveryId: thing.id, nodeId: "goal", criterionId: "manual", reviewId, passed: true,
+  });
+}
+
 async function acceptThing(store, thing) {
   await finishRoute(store, thing);
   const reviewId = await submit(store, thing);
+  await confirmManual(store, thing, reviewId);
   await store.reviewThing(rootId, { thingId: thing.id, reviewId, approved: true });
   return reviewId;
 }
@@ -647,6 +658,8 @@ test("ledger status, entries and current step follow the route", async (t) => {
   await submit(store, await thingOf(thing.id));
   [entry] = ledgerEntries(await book());
   assert.deepEqual([entry.status, entry.reviewStatus], ["pending_review", "pending"]);
+  await assert.rejects(store.closeThing(rootId, { thingId: thing.id, reason: "superseded" }), /办公室/);
+  await assert.rejects(store.createThing(rootId, { ...thingInput, supersedes: [thing.id] }), /办公室/);
   await store.closeThing(rootId, { thingId: thing.id, reason: "paused" });
   assert.equal(ledgerEntries(await book())[0].status, "paused");
   assert.equal(ledgerEntries(await book())[0].closeReason, "paused");
@@ -713,6 +726,7 @@ test("getPlan projects a thing to a delivery with a dependsOn chain and a goal n
   await store.reviewThing(rootId, { thingId: thing.id, reviewId, approved: false });
   assert.equal((await store.getPlan(rootId)).deliveries[0].nodes.at(-1).status, "failed");
   const second = await submit(store, thing);
+  await confirmManual(store, thing, second);
   await store.reviewThing(rootId, { thingId: thing.id, reviewId: second, approved: true });
   assert.equal((await store.getPlan(rootId)).deliveries[0].nodes.at(-1).status, "done");
 });
@@ -810,18 +824,13 @@ test("the compact Leader protocol covers the route book, map rules, five endings
   assert.match(protocol, /急活另开一件.*被打断的.*留在图上.*先放着才 paused/);
   assert.match(protocol, /reason=dropped/);
   assert.match(protocol, /五种结局.*提审.*waitingOnUser.*答完清掉.*supersedes.*superseded\/dropped\/paused.*没有「先不管」/);
-  // Dispatch modes and asking rules.
-  assert.match(prompt, /execute.*查证.*小操作.*不建图.*有取舍.*聊方案/);
-  assert.match(prompt, /对话里.*预览.*定了再动手.*别用提审代替方案确认/);
-  assert.match(prompt, /propose.*带预览的方案.*用户点头后再执行/);
-  assert.match(prompt, /research.*简短调研.*用户讨论.*propose/);
-  assert.match(prompt, /一次问完.*选项.*建议/);
-  assert.match(prompt, /手里的事就是进展图上的事.*五种结局.*Worker 回报.*未闭环.*已获授权且不受阻的先推进/);
-  assert.match(prompt, /可逆的小取舍.*直接做.*一句话.*按 X 做了，不对就说/);
-  assert.match(prompt, /方向性取舍.*不可逆.*验收.*一次问完.*选项.*推荐.*waitingOnUser.*答复后清掉/);
-  assert.match(prompt, /只追问剩下的未决项.*别把建议或沉默当成同意/);
-  assert.match(prompt, /已解决.*暂缓.*别再催/);
-  assert.match(prompt, /不在进展图上的小事.*不追/);
+  // Work follows the task and its authorization, without a dispatch mode.
+  assert.doesNotMatch(prompt, /\b(?:execute|propose|research)\b/);
+  assert.match(prompt, /老板的要求和任务需要选择工作方式.*有疑问及时沟通/);
+  assert.match(prompt, /每轮对话.*Worker 回报.*回看进展图.*授权范围内持续推进/);
+  assert.match(prompt, /授权内可逆的小取舍直接做/);
+  assert.match(prompt, /方向性取舍.*不可逆或对外操作.*验收由老板决定.*明确授权.*未获授权不执行/);
+  assert.match(prompt, /尊重暂缓决定.*已解决.*不再催/);
   assert.doesNotMatch(prompt, /待你处理|宁可重复/);
   // Templates and Worker selection sections stay.
   assert.match(prompt, /方案模板.*目标.*效果预览.*做法.*验收标准.*不做/);

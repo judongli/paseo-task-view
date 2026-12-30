@@ -1,3 +1,5 @@
+import { SecretaryPlansPanel } from "./secretary-plans-panel";
+import { hasDraft, ScreenDrafts, screenDrafts, screenRecipient, type ScreenDraft } from "./secretary-screen-drafts";
 import { publishTaskStates } from "./task-states";
 import {
   INITIAL_REPLY_TARGET_STATE,
@@ -35,48 +37,36 @@ import {
   type NativeScrollEvent,
   type NativeSyntheticEvent,
 } from "react-native";
-import type { PluginProjectSnapshot, PluginTheme, PluginWorkspaceSnapshot } from "@getpaseo/plugin";
+import type { PluginTheme, PluginWorkspaceSnapshot } from "@getpaseo/plugin";
 import {
   usePaseo,
-  useProject,
-  useProjects,
   useRpc,
   useSubscription,
   useWorkspaces,
   type PluginScreenProps,
-  type ProjectRef,
-  type Query,
 } from "@getpaseo/plugin/client";
 import { readTaskParentId } from "./task-tree";
-import { pressPoint, SecretaryTaskContextMenu, TaskRenameInput, TaskTitle, type MenuTarget } from "./secretary-task-context-menu";
-import * as PluginUi from "@getpaseo/plugin/client/ui";
+import { ChatRichText } from "./chat-rich-text";
+import { ComposerToolbarLeft, isolatedHorizontalScroll } from "./secretary-model-picker";
 import {
   clearReadInboxRpc,
-  deleteAgendaItemRpc,
   getSecretaryFeedRpc,
   getSecretaryModelCatalogRpc,
   handoffSecretarySessionRpc,
-  listAgendaRpc,
   markInboxReadRpc,
   respondSecretaryQuestionRpc,
   sendSecretaryMessageRpc,
   updateSecretaryModelRpc,
-  upsertAgendaItemRpc,
-  watchAgendaSubscription,
   pendingWorkspaceIds,
   reconcileTaskState,
   compareLeaderRosterEntries,
   readTaskBucketFromMetadata,
   watchSecretaryQuestions,
   type TaskBucket,
-  type AgendaDocument,
-  type AgendaBucket,
-  type AgendaItem,
   type LeaderRosterEntry,
   type MentionableLeader,
   type MemoDocSummary,
   type RoutingReceipt,
-  type RunningLeader,
   type SecretaryChatMessage,
   type SecretaryCurrentModel,
   type SecretaryInboxItem,
@@ -85,10 +75,9 @@ import {
   type SecretaryProviderOption,
 } from "../shared/secretary-contracts";
 import { SecretaryDockToolbar } from "./secretary-dock-toolbar";
-import { secretaryLayoutFlags, type SecretaryVariant } from "./secretary-dock-logic";
+import type { SecretaryVariant } from "./secretary-dock-logic";
 import {
-  getDockTargetRequest,
-  getLastWorkspaceId,
+  consumeSecretaryTarget,
   getSecretaryAgendaFocusSeq,
   getSecretaryFocusSeq,
   getSecretaryScreenActive,
@@ -96,7 +85,6 @@ import {
   setSecretaryScreenActive,
   subscribeSecretaryNav,
 } from "./secretary-nav-bridge";
-import { ConfettiBurst } from "./confetti-burst";
 import { filterLeaderMentions } from "./secretary-mentions";
 import {
   closestFeedCard,
@@ -109,146 +97,19 @@ import {
   type FeedGeometry,
   type FeedKeyboardEvent,
 } from "./secretary-scroll-spy";
-import { TaskRouteView } from "./task-route-view";
-import { FaceDots, LeaderCardFlip, type LeaderFeedHandle } from "./leader-card-flip";
 import { MemoLibraryView, type MemoLibraryHandle } from "./memo-library-view";
 import { TodoDocView, type TodoDocHandle } from "./todo-doc-view";
 import { MemoryDrawer } from "./memory-drawer";
-import { neutralizeUnfinishedBlocks, splitMarkdownAndUiBlocks } from "./genui-parser";
-import { InlineGenUiBlock } from "./genui-standard";
-import { propsKey } from "paseo-plugin-genui/client/runtime";
 import {
   DEFAULT_WIDTHS, fitWidths, parseWidths, resetSide, resizeSide, serializeWidths,
   type LayoutOptions, type Side, type Widths,
 } from "./secretary-layout-widths";
 import { SecretaryQuestionCard } from "./secretary-question-card";
-import { InlineAppBlock } from "./inline-app-block";
+import { TaskRouteView } from "./task-route-view";
 import { LeaderTurnView } from "./leader-turn-view";
 import { openFilePreview } from "./open-file-preview";
 import { ImageLightbox } from "./image-lightbox";
 import { galleryFromSources, singleImage, type LightboxState } from "./image-lightbox-logic";
-
-const appFence = /^ {0,3}(?:`{3,}|~{3,})[^\S\r\n]*app\b/im;
-
-function ChatRichText({ text, agentId, theme, onSend }: {
-  text: string;
-  agentId?: string | null;
-  theme: PluginTheme;
-  onSend?: (message: string) => Promise<void>;
-}) {
-  const scrollRef = useRef<View | null>(null);
-  const syncHorizontalContainment = useCallback(() => {
-    if (Platform.OS !== "web") return;
-    const node = scrollRef.current as unknown as {
-      scrollWidth: number;
-      clientWidth: number;
-      style: { overscrollBehaviorX: string };
-    } | null;
-    // Only trap gestures on actual horizontal overflow. Plain text must still
-    // allow the user to initiate a page swipe from inside the message.
-    if (node) {
-      node.style.overscrollBehaviorX = node.scrollWidth > node.clientWidth ? "contain" : "auto";
-    }
-  }, []);
-  useLayoutEffect(syncHorizontalContainment, [syncHorizontalContainment, text]);
-
-  const RichMessageComp = (
-    PluginUi as unknown as {
-      RichMessage?: React.ComponentType<{ children: string; agentId?: string }>;
-    }
-  ).RichMessage;
-  const MarkdownComp = (
-    PluginUi as unknown as {
-      Markdown?: React.ComponentType<{ children: string }>;
-    }
-  ).Markdown;
-
-  const segments = useMemo(
-    () => splitMarkdownAndUiBlocks(neutralizeUnfinishedBlocks(text)),
-    [text],
-  );
-  const renderMarkdown = (value: string, key?: number) => MarkdownComp
-    ? <MarkdownComp key={key}>{value}</MarkdownComp>
-    : <Text key={key} style={[styles.fallbackText, { color: theme.colors.foreground }]}>{value}</Text>;
-  const content = RichMessageComp && !segments.length ? (
-    <RichMessageComp agentId={agentId ?? undefined}>{neutralizeUnfinishedBlocks(text)}</RichMessageComp>
-  ) : segments.map((segment, index) => {
-    if (segment.kind === "app") {
-      if (Platform.OS !== "web") return renderMarkdown(segment.raw, index);
-      return (
-        <InlineAppBlock
-          key={`app-${index}`}
-          source={segment.source}
-          theme={theme}
-          fallback={renderMarkdown(segment.raw)}
-        />
-      );
-    }
-    // Empty, unfinished and quoted app fences must stay literal even on hosts with timeline transforms.
-    if (RichMessageComp && segment.kind === "markdown" && !appFence.test(segment.text)) {
-      return (
-        <RichMessageComp key={index} agentId={agentId ?? undefined}>
-          {segment.text}
-        </RichMessageComp>
-      );
-    }
-    if (segment.kind === "ui") {
-      return (
-        <InlineGenUiBlock
-          key={`ui-${index}`}
-          scope={`secretary:${agentId ?? "self"}:${index}:${propsKey(segment.source)}`}
-          source={segment.source}
-          theme={theme}
-          onSend={onSend}
-          fallback={renderMarkdown(segment.raw)}
-        />
-      );
-    }
-    return renderMarkdown(segment.text, index);
-  });
-
-  return (
-    <View
-      ref={scrollRef}
-      onLayout={Platform.OS === "web" ? syncHorizontalContainment : undefined}
-      style={[
-        styles.richScrollWrap,
-        {
-          overflowX: "auto",
-          overflowY: "visible",
-          WebkitOverflowScrolling: "touch",
-          touchAction: "pan-x pan-y",
-        } as never,
-      ]}
-    >
-      {content}
-    </View>
-  );
-}
-
-// Let nested horizontal scrollers consume gestures even at their edges.
-const isolatedHorizontalScroll = Platform.OS === "web"
-  ? ({ overscrollBehaviorX: "contain", touchAction: "pan-x" } as never)
-  : undefined;
-
-function ComposerToolbarLeft({ compact, children }: { compact: boolean; children: React.ReactNode }) {
-  if (!compact) {
-    return <View style={styles.nativeToolbarLeft}>{children}</View>;
-  }
-  return (
-    <View style={styles.compactToolbarClip} testID="secretary-composer-toolbar">
-      <ScrollView
-        horizontal
-        showsHorizontalScrollIndicator={false}
-        keyboardShouldPersistTaps="handled"
-        style={[styles.compactToolbarScroll, isolatedHorizontalScroll]}
-        contentContainerStyle={styles.nativeToolbarLeftContent}
-      >
-        {children}
-      </ScrollView>
-    </View>
-  );
-}
 
 const SECRETARY_MARK_BACKGROUND = "#236044";
 const SECRETARY_MARK_FOREGROUND = "#ffffff";
@@ -346,320 +207,9 @@ function formatShortTime(iso: string | null): string {
   }
 }
 
-function formatElapsedShort(iso: string | null): string {
-  if (!iso) return "";
-  try {
-    const diffSec = Math.max(0, Math.floor((Date.now() - new Date(iso).getTime()) / 1000));
-    if (!Number.isFinite(diffSec)) return "";
-    if (diffSec < 60) return `${diffSec}s`;
-    const min = Math.floor(diffSec / 60);
-    if (min < 60) return `${min}m`;
-    return `${Math.floor(min / 60)}h${min % 60}m`;
-  } catch {
-    return "";
-  }
-}
-
-function ProjectChip({
-  projectRef,
-  theme,
-  disabled,
-  onPick,
-}: {
-  projectRef: ProjectRef;
-  theme: PluginTheme;
-  disabled: boolean;
-  onPick: (project: PluginProjectSnapshot) => void;
-}) {
-  const project = useProject(projectRef);
-  if (!project) return null;
-  return (
-    <Pressable
-      disabled={disabled}
-      onPress={() => onPick(project)}
-      style={[
-        styles.projectChip,
-        {
-          backgroundColor: theme.colors.surface0,
-          borderColor: theme.colors.border,
-          opacity: disabled ? 0.5 : 1,
-        },
-      ]}
-    >
-      <Text style={[styles.projectChipText, { color: theme.colors.foreground }]}>
-        {project.displayName}
-      </Text>
-    </Pressable>
-  );
-}
-
-function extractAgendaTimeBadge(
-  title: string,
-  now: Date,
-): { label: string; urgent: boolean } | null {
-  const m = title.match(
-    /(明天|后天|今天|(?:本周|下周|周)[一二三四五六日天]?|\d{1,2}月\d{1,2}日)?\s*(上午|下午|晚上|今晚)?\s*(\d{1,2})\s*[:：点]\s*(\d{1,2})?/,
-  );
-  if (!m) return null;
-  const dayWord = m[1] || "";
-  const periodWord = m[2] || "";
-  let hour = Number(m[3]);
-  const minute = m[4] ? Number(m[4]) : 0;
-  if (hour > 23 || minute > 59) return null;
-  if ((periodWord === "下午" || periodWord === "晚上" || periodWord === "今晚") && hour < 12) {
-    hour += 12;
-  }
-  const hh = String(hour).padStart(2, "0");
-  const mm = String(minute).padStart(2, "0");
-  const label = dayWord && dayWord !== "今天" ? `${dayWord} ${hh}:${mm}` : `${hh}:${mm}`;
-  if (dayWord && dayWord !== "今天" && dayWord !== "明天") return { label, urgent: false };
-  const target = new Date(now);
-  if (dayWord === "明天") target.setDate(target.getDate() + 1);
-  target.setHours(hour, minute, 0, 0);
-  const diffMin = (target.getTime() - now.getTime()) / 60000;
-  return { label, urgent: diffMin >= -15 && diffMin <= 45 };
-}
-
-const AGENDA_COMPLETION_MS = 550;
-
-function AgendaRowCollapse({ celebrating, children }: { celebrating: boolean; children: React.ReactNode }) {
-  const height = useRef(0);
-  const progress = useRef(new Animated.Value(0)).current;
-  const [clip, setClip] = useState(false);
-  useEffect(() => {
-    progress.setValue(0);
-    setClip(false);
-    if (!celebrating) return;
-    const clipTimer = setTimeout(() => setClip(true), 430);
-    const animation = Animated.timing(progress, {
-      toValue: 1,
-      duration: AGENDA_COMPLETION_MS,
-      easing: Easing.linear,
-      useNativeDriver: false,
-    });
-    animation.start();
-    return () => {
-      clearTimeout(clipTimer);
-      animation.stop();
-    };
-  }, [celebrating, progress]);
-  return (
-    <Animated.View style={celebrating ? {
-      maxHeight: clip ? progress.interpolate({
-        inputRange: [0, 0.78, 1],
-        outputRange: [height.current, height.current, 0],
-      }) : undefined,
-      overflow: clip ? "hidden" : "visible",
-      zIndex: 1,
-    } : undefined}>
-      <View
-        style={styles.agendaMeasuredRow}
-        onLayout={({ nativeEvent: { layout } }) => {
-          if (!celebrating) height.current = layout.height;
-        }}
-      >
-        {children}
-      </View>
-    </Animated.View>
-  );
-}
-
-function LiveRadarDot({ color, size = 6 }: { color: string; size?: number }) {
-  const opacity = useRef(new Animated.Value(1)).current;
-  useEffect(() => {
-    const loop = Animated.loop(
-      Animated.sequence([
-        Animated.timing(opacity, { toValue: 0.25, duration: 750, useNativeDriver: false }),
-        Animated.timing(opacity, { toValue: 1, duration: 750, useNativeDriver: false }),
-      ]),
-    );
-    loop.start();
-    return () => loop.stop();
-  }, [opacity]);
-  return (
-    <Animated.View
-      style={{
-        width: size,
-        height: size,
-        borderRadius: 999,
-        backgroundColor: color,
-        opacity,
-        flexShrink: 0,
-      }}
-    />
-  );
-}
-
-const RUNNING_COLOR = "#2563eb";
-const REVIEW_COLOR = "#d97706";
-
-const ORBIT_SIZE = 16;
-const ORBIT_CENTER = ORBIT_SIZE / 2;
-const ORBIT_TRACK_RADIUS = 7;
-const ORBIT_TRACK_WIDTH = 1;
-const ORBIT_SATELLITE_RADIUS = ORBIT_TRACK_RADIUS - ORBIT_TRACK_WIDTH / 2;
-const ORBIT_SATELLITE_SIZE = 3;
-
-function OrbitalAgentRing({ count, color }: { count: number; color: string }) {
-  const satelliteCount = Math.min(Math.max(count, 0), 7);
-  const hasSatellites = satelliteCount > 0;
-  const [rotation] = useState(() => new Animated.Value(0));
-  const rotate = useMemo(() => rotation.interpolate({
-    inputRange: [0, 1],
-    outputRange: ["0deg", "360deg"],
-  }), [rotation]);
-
-  useEffect(() => {
-    if (!hasSatellites) return;
-    rotation.setValue(0);
-    const loop = Animated.loop(
-      Animated.timing(rotation, {
-        toValue: 1,
-        duration: 3200,
-        easing: Easing.linear,
-        useNativeDriver: Platform.OS !== "web",
-        isInteraction: false,
-      }),
-    );
-    loop.start();
-    return () => loop.stop();
-  }, [hasSatellites, rotation]);
-
-  return (
-    <View
-      testID="secretary-leader-orbit"
-      style={styles.rosterIndicator}
-      accessibilityRole="image"
-      accessibilityLabel={`${count} 个活跃 Worker`}
-      pointerEvents="none"
-    >
-      <View testID="secretary-leader-orbit-outer" style={styles.orbitTrack} />
-      <View style={[styles.orbitCore, { backgroundColor: color }]} />
-      {hasSatellites ? (
-        <Animated.View
-          testID="secretary-leader-rotor"
-          style={[StyleSheet.absoluteFillObject, { transform: [{ rotate }] }]}
-        >
-          {Array.from({ length: satelliteCount }, (_, i) => {
-            const angle = (2 * Math.PI * i) / satelliteCount - Math.PI / 2;
-            const offset = ORBIT_CENTER - ORBIT_SATELLITE_SIZE / 2;
-            return (
-              <View
-                key={i}
-                testID="secretary-leader-satellite"
-                style={[
-                  styles.orbitSatellite,
-                  {
-                    backgroundColor: color,
-                    left: offset + ORBIT_SATELLITE_RADIUS * Math.cos(angle),
-                    top: offset + ORBIT_SATELLITE_RADIUS * Math.sin(angle),
-                  },
-                ]}
-              />
-            );
-          })}
-        </Animated.View>
-      ) : null}
-    </View>
-  );
-}
-
-function ShimmerProgressTrack({
-  done,
-  total,
-  running,
-  color,
-  trackColor,
-}: Pick<LeaderRosterEntry, "done" | "total"> & {
-  running: boolean;
-  color: string;
-  trackColor: string;
-}) {
-  const [sweepWidth, setSweepWidth] = useState(0);
-  const [sweep] = useState(() => new Animated.Value(0));
-  useEffect(() => {
-    if (!running || sweepWidth <= 0) return;
-    sweep.setValue(0);
-    const loop = Animated.loop(
-      Animated.timing(sweep, {
-        toValue: 1,
-        duration: 2200,
-        easing: Easing.linear,
-        useNativeDriver: Platform.OS !== "web",
-        isInteraction: false,
-      }),
-    );
-    loop.start();
-    return () => loop.stop();
-  }, [running, sweep, sweepWidth]);
-
-  const progress = total > 0 ? Math.min((done / total) * 100, 100) : 0;
-  const useFullTrack = running && progress === 0;
-  const highlightWidth = Math.min(42, sweepWidth);
-  return (
-    <View
-      testID="secretary-leader-track"
-      style={[styles.rosterTrack, { backgroundColor: trackColor }]}
-    >
-      <View
-        onLayout={
-          running ? ({ nativeEvent: { layout } }) => setSweepWidth(layout.width) : undefined
-        }
-        style={[
-          styles.rosterTrackFill,
-          {
-            width: useFullTrack ? "100%" : `${progress}%`,
-            backgroundColor: useFullTrack ? "rgba(37, 99, 235, 0.24)" : color,
-          },
-        ]}
-      >
-        {running && sweepWidth > 0 ? (
-          <Animated.View
-            testID="secretary-leader-shimmer"
-            pointerEvents="none"
-            style={[
-              styles.rosterShimmer,
-              {
-                width: highlightWidth,
-                transform: [
-                  {
-                    translateX: sweep.interpolate({
-                      inputRange: [0, 1],
-                      outputRange: [-highlightWidth, sweepWidth],
-                    }),
-                  },
-                ],
-              },
-            ]}
-          >
-            <View style={styles.rosterShimmerHighlight} />
-          </Animated.View>
-        ) : null}
-      </View>
-    </View>
-  );
-}
-
 // The server prioritizes user-facing states even when a Worker is still active.
 function rosterIsRunning(entry: LeaderRosterEntry) {
   return entry.runningAgentCount > 0 || entry.runningWorkerCount > 0 || entry.liveState === "running";
-}
-
-function rosterStateMeta(state: LeaderRosterEntry["liveState"], theme: PluginTheme) {
-  switch (state) {
-    case "needs_input":
-      return { label: "待回复", color: "#ea580c", pulsing: true };
-    case "running":
-      return { label: "运行中", color: RUNNING_COLOR, pulsing: false };
-    case "pending_review":
-      return { label: "待验收", color: REVIEW_COLOR, pulsing: true };
-    case "failed":
-      return { label: "异常", color: theme.colors.statusDanger, pulsing: false };
-    case "attention":
-      return { label: "待查看", color: REVIEW_COLOR, pulsing: false };
-    case "idle":
-      return { label: null, color: theme.colors.statusSuccess, pulsing: false };
-  }
 }
 
 const rootBucketQuery = {
@@ -667,281 +217,6 @@ const rootBucketQuery = {
     !ws.background && !ws.parentWorkspace && readTaskParentId(ws.metadata) === null,
   groupBy: (ws: PluginWorkspaceSnapshot) => readTaskBucketFromMetadata(ws.metadata),
 };
-
-function RightProgressMapPane({
-  leaderRoster,
-  activeEntry,
-  runningLeaderCount,
-  onSelectWsId,
-  onError,
-  onOpenWorkspace,
-  onReviewed,
-  onClose,
-  fullWidth,
-  paneWidth,
-  theme,
-}: {
-  leaderRoster: readonly LeaderRosterEntry[];
-  activeEntry: LeaderRosterEntry | null;
-  runningLeaderCount: number;
-  onError: (message: string) => void;
-  onSelectWsId: (wsId: string) => void;
-  onOpenWorkspace: (wsId: string) => void;
-  onReviewed: () => void;
-  onClose?: () => void;
-  fullWidth: boolean;
-  paneWidth: number;
-  theme: PluginTheme;
-}) {
-  const [menu, setMenu] = useState<MenuTarget | null>(null);
-  const [editing, setEditing] = useState<PluginWorkspaceSnapshot | null>(null);
-  const closeMenu = useCallback(() => setMenu(null), []);
-  const [hoveredWsId, setHoveredWsId] = useState<string | null>(null);
-  const activeRunning = activeEntry && rosterIsRunning(activeEntry);
-  const plan = activeEntry?.plan ?? null;
-  const autonomousEntries = leaderRoster.filter((entry) => entry.autonomous);
-  const normalEntries = leaderRoster.filter((entry) => !entry.autonomous);
-
-  const renderEntry = (entry: LeaderRosterEntry) => {
-          const isSel = entry.workspaceId === activeEntry?.workspaceId;
-          const isHov = hoveredWsId === entry.workspaceId;
-          const isEditing = editing?.id === entry.workspaceId;
-          const running = rosterIsRunning(entry);
-          const rowState = entry.liveState;
-          const state = rosterStateMeta(rowState, theme);
-          const elapsed = running ? formatElapsedShort(entry.startedAt) : "";
-          const label = rowState === "running"
-            ? [entry.activityLabel || state.label, elapsed].filter(Boolean).join(" · ")
-            : state.label;
-          const barColor =
-            running || entry.liveState === "failed" || entry.liveState === "pending_review"
-              ? state.color
-              : theme.colors.statusSuccess;
-          const select = () => onSelectWsId(entry.workspaceId);
-          const indicator = running ? (
-            <OrbitalAgentRing count={entry.runningWorkerCount} color={RUNNING_COLOR} />
-          ) : (
-            <View style={styles.rosterIndicator}>
-              {state.pulsing ? (
-                <LiveRadarDot color={state.color} />
-              ) : (
-                <View style={[styles.rosterStaticDot, { backgroundColor: state.color }]} />
-              )}
-            </View>
-          );
-          return (
-            <View
-              key={entry.workspaceId}
-              {...(Platform.OS === "web" && !isEditing ? {
-                onContextMenu: (event: React.MouseEvent) => {
-                  event.preventDefault();
-                  event.stopPropagation();
-                  setMenu({ id: entry.workspaceId, x: event.clientX, y: event.clientY });
-                },
-              } : {})}
-              testID={`secretary-leader-row-${entry.workspaceId}`}
-              {...(!fullWidth ? ({
-                onMouseEnter: () => setHoveredWsId(entry.workspaceId),
-                onMouseLeave: () =>
-                  setHoveredWsId((prev) => (prev === entry.workspaceId ? null : prev)),
-              } as object) : {})}
-              style={[
-                styles.rosterRow,
-                {
-                  backgroundColor: isSel
-                    ? theme.colors.surface2
-                    : isHov
-                      ? theme.colors.surface1
-                      : "transparent",
-                },
-              ]}
-            >
-              <View style={styles.rosterRowTop}>
-                {isEditing ? (
-                  <View style={styles.rosterRowMainBtn}>
-                    {indicator}
-                    <TaskRenameInput workspace={editing} theme={theme} onFinish={() => setEditing(null)} onError={onError} />
-                  </View>
-                ) : (
-                  <Pressable
-                    accessibilityRole="button"
-                    {...(Platform.OS === "web" ? { dataSet: { leaderRosterWs: entry.workspaceId } } : {})}
-                    accessibilityLabel={running
-                      ? `${entry.workspaceTitle}，${entry.runningWorkerCount} 个活跃 Worker，${label}`
-                      : undefined}
-                    accessibilityState={{ selected: isSel }}
-                    onPress={select}
-                    style={styles.rosterRowMainBtn}
-                  >
-                    {indicator}
-                    <TaskTitle id={entry.workspaceId} fallback={entry.workspaceTitle} selected={isSel} theme={theme} />
-                    <Text
-                      testID={`secretary-leader-state-${rowState}`}
-                      numberOfLines={1}
-                      style={[styles.rosterMeta, { color: state.color }]}
-                    >
-                      {label}
-                    </Text>
-                  </Pressable>
-                )}
-                {!isEditing ? (
-                  <>
-                    {isHov ? (
-                      <Pressable
-                        accessibilityRole="button"
-                        onPress={() => onOpenWorkspace(entry.workspaceId)}
-                        hitSlop={6}
-                      >
-                        <Text style={[styles.rosterJumpHover, { color: theme.colors.accent }]}>
-                          原现场 →
-                        </Text>
-                      </Pressable>
-                    ) : entry.total > 0 ? (
-                      <Pressable onPress={select}>
-                        <Text
-                          style={[
-                            styles.rosterProgressText,
-                            {
-                              color: isSel ? theme.colors.foreground : theme.colors.foregroundMuted,
-                            },
-                          ]}
-                        >
-                          {entry.done}/{entry.total}
-                        </Text>
-                      </Pressable>
-                    ) : null}
-                    {isHov || fullWidth ? (
-                      <Pressable
-                        accessibilityRole="button"
-                        accessibilityLabel={`「${entry.workspaceTitle}」任务菜单`}
-                        testID={`secretary-leader-menu-${entry.workspaceId}`}
-                        onPress={(event) => setMenu({ id: entry.workspaceId, ...pressPoint(event) })}
-                        hitSlop={6}
-                        style={styles.rosterMenuBtn}
-                      >
-                        <Text style={[styles.rosterJumpHover, { color: theme.colors.foregroundMuted }]}>···</Text>
-                      </Pressable>
-                    ) : null}
-                    {fullWidth ? (
-                      <Pressable
-                        accessibilityRole="button"
-                        accessibilityLabel={`打开「${entry.workspaceTitle}」原现场`}
-                        onPress={() => onOpenWorkspace(entry.workspaceId)}
-                        style={styles.rosterJumpTouch}
-                      >
-                        <Text style={[styles.rosterJumpHover, { color: theme.colors.accent }]}>→</Text>
-                      </Pressable>
-                    ) : null}
-                  </>
-                ) : null}
-              </View>
-
-              <Pressable onPress={select}>
-                <ShimmerProgressTrack
-                  done={entry.done}
-                  total={entry.total}
-                  running={running}
-                  color={barColor}
-                  trackColor={theme.colors.surface1}
-                />
-              </Pressable>
-            </View>
-          );
-  };
-
-  return (
-    <View
-      testID="secretary-map-pane"
-      {...(Platform.OS === "web" ? { dataSet: { selectedWorkspaceId: activeEntry?.workspaceId ?? "" } } : {})}
-      style={[
-        styles.rightPane,
-        fullWidth ? styles.fullWidthPane : { width: paneWidth },
-        fullWidth && { borderLeftWidth: 0 },
-        { backgroundColor: theme.colors.surface0, borderLeftColor: theme.colors.border },
-      ]}
-    >
-      {/* Right Pane Header */}
-      <View style={[styles.rightPaneHeader, { borderBottomColor: theme.colors.border }]}>
-        <View style={styles.rightPaneTitleRow}>
-          <Text style={[styles.rightPaneTitle, { color: theme.colors.foreground }]}>进展图</Text>
-          {runningLeaderCount > 0 ? (
-            <View
-              style={[
-                styles.rightLiveBadge,
-                { backgroundColor: "rgba(37, 99, 235, 0.08)" },
-              ]}
-            >
-              <LiveRadarDot color="#2563eb" size={5} />
-              <Text style={[styles.rightLiveBadgeText, { color: "#2563eb" }]}>
-                {runningLeaderCount} 运行中
-              </Text>
-            </View>
-          ) : null}
-        </View>
-        {onClose ? (
-          <View style={styles.rightPaneHeaderActions}>
-            <Pressable onPress={onClose} hitSlop={6}>
-              <Text style={[styles.rightPaneClose, { color: theme.colors.foregroundMuted }]}>×</Text>
-            </Pressable>
-          </View>
-        ) : null}
-      </View>
-
-      <ScrollView
-        testID="secretary-leader-roster"
-        onScroll={menu ? closeMenu : undefined}
-        style={[styles.rosterScroll, { borderBottomColor: theme.colors.border }]}
-        contentContainerStyle={styles.rosterContent}
-      >
-        {normalEntries.map(renderEntry)}
-        {autonomousEntries.length > 0 && normalEntries.length > 0 ? (
-          <View style={[styles.rosterGroupDivider, { backgroundColor: theme.colors.border }]} />
-        ) : null}
-        {autonomousEntries.length > 0 ? (
-          <Text
-            testID="secretary-leader-autonomous-title"
-            style={[styles.rosterGroupTitle, { color: theme.colors.foreground }]}
-          >
-            Leader 自主执行 · {autonomousEntries.length}
-          </Text>
-        ) : null}
-        {autonomousEntries.map(renderEntry)}
-      </ScrollView>
-
-      {menu && leaderRoster.some((entry) => entry.workspaceId === menu.id) ? (
-        <SecretaryTaskContextMenu
-          key={`menu-${menu.id}`}
-          target={menu}
-          theme={theme}
-          onClose={closeMenu}
-          onRename={setEditing}
-          onOpen={onOpenWorkspace}
-          onError={onError}
-        />
-      ) : null}
-
-      {!activeEntry || !plan ? (
-        <View style={styles.rightPaneEmpty}>
-          <Text style={[styles.emptyDesc, { color: theme.colors.foregroundMuted }]}>
-            {leaderRoster.length === 0
-              ? "暂无 Leader 进展"
-              : activeEntry && activeRunning
-                ? `「${activeEntry.workspaceTitle}」正在推进中，尚未创建进展图节点`
-                : "当前选中的 Leader 暂无进展图"}
-          </Text>
-        </View>
-      ) : (
-        <TaskRouteView
-          key={activeEntry.workspaceId}
-          workspaceId={activeEntry.workspaceId}
-          theme={theme}
-          liveActivityLabel={activeRunning ? activeEntry.activityLabel : undefined}
-          onReviewed={onReviewed}
-        />
-      )}
-    </View>
-  );
-}
 
 type MergedFeedEntry =
   | {
@@ -969,8 +244,6 @@ type MergedFeedEntry =
       entry: OptimisticSendEntry;
     };
 
-const secretaryPageModes = ["agenda", "feed", "map"] as const;
-type SecretaryPageIndex = 0 | 1 | 2;
 let handledAgendaFocusSeq = 0;
 
 const clampMentionIndex = (index: number, count: number) => Math.max(0, Math.min(index, count - 1));
@@ -992,15 +265,13 @@ const LEADER_SCROLL_DEBOUNCE_MS = 120;
 const FEED_SETTLE_MS = 180;
 
 function useLeaderFeedNavigation({
-  scrollRef, orderedIds, chatVisible, paged, drawerOpen, shortcutsBlocked, selectWorkspace,
+  scrollRef, orderedIds, chatVisible, drawerOpen, shortcutsBlocked,
 }: {
   scrollRef: React.RefObject<ScrollView | null>;
   orderedIds: readonly string[];
   chatVisible: boolean;
-  paged: boolean;
   drawerOpen: boolean;
   shortcutsBlocked: boolean;
-  selectWorkspace: (workspaceId: string) => void;
 }) {
   const nativeCards = useRef(new Map<string, FeedBounds>());
   const nativeViewport = useRef({ scrollTop: 0, height: 0, scrollHeight: 0, columnTop: 0 });
@@ -1008,7 +279,6 @@ function useLeaderFeedNavigation({
   ids.current = orderedIds;
   const followingEnd = useRef(true);
   const scrollingToEnd = useRef(false);
-  const pinned = useRef(false);
   const suppressedUntil = useRef(0);
   // Where our own instant jump to the end landed; lets onScroll tell its (late) scroll event
   // apart from the user's, when the feed has meanwhile grown from lazily rendered cards.
@@ -1017,8 +287,7 @@ function useLeaderFeedNavigation({
   const spyBlocked = useRef(false);
   const keyBlocked = useRef(false);
   const activeCard = useRef<string | null>(null);
-  // cardId is sticky (keeps the progress map filled); visibleCardId is the Leader card
-  // actually on screen right now, or null when the viewport shows none.
+  // Keep the last focused card for shortcuts even after the auto-@ leaves the viewport.
   const [cardId, setCardId] = useState<string | null>(null);
   const [visibleCardId, setVisibleCardId] = useState<string | null>(null);
   const [highlightId, setHighlightId] = useState<string | null>(null);
@@ -1031,15 +300,6 @@ function useLeaderFeedNavigation({
     if (pendingSpy.current !== null) clearTimeout(pendingSpy.current);
     pendingSpy.current = null;
   }, []);
-
-  const selectFromMap = useCallback((workspaceId: string) => {
-    pinned.current = true;
-    scrollingToEnd.current = false;
-    activeCard.current = null;
-    setCardId(null);
-    cancelSpy();
-    selectWorkspace(workspaceId);
-  }, [cancelSpy, selectWorkspace]);
 
   const getWebFeed = useCallback(() => Platform.OS === "web"
     ? scrollRef.current?.getScrollableNode() as unknown as FeedWebNode | undefined : undefined, [scrollRef]);
@@ -1071,13 +331,10 @@ function useLeaderFeedNavigation({
     };
   }, [getWebFeed]);
 
-  // Map focus only. visibleCardId (the composer's auto-@) is owned by visibleAutoReplyCardId,
-  // which resolves to null at the bottom of the feed; overwriting it here left the @ stuck there.
   const focusCard = useCallback((workspaceId: string) => {
     activeCard.current = workspaceId;
     setCardId(workspaceId);
-    selectWorkspace(workspaceId);
-  }, [selectWorkspace]);
+  }, []);
 
   // Keyboard jump: the target card is the explicit focus even though the feed is mid-scroll.
   const selectCard = useCallback((workspaceId: string) => {
@@ -1091,7 +348,6 @@ function useLeaderFeedNavigation({
     if (geometry.viewport.bottom <= geometry.viewport.top || geometry.scrollHeight <= 0) return;
     const current = closestFeedCard(geometry);
     setVisibleCardId(visibleAutoReplyCardId(geometry));
-    if (pinned.current) return;
     followingEnd.current = isFeedAtBottom(geometry);
     if (current && current.workspaceId !== activeCard.current) focusCard(current.workspaceId);
   }, [focusCard, measureFeed]);
@@ -1119,7 +375,6 @@ function useLeaderFeedNavigation({
   }, [cancelSpy, getWebFeed, scheduleSpy, scrollRef, syncCurrent]);
 
   const interruptScroll = useCallback(() => {
-    pinned.current = false;
     suppressedUntil.current = 0;
     scrollingToEnd.current = false;
     activeCard.current = null;
@@ -1133,7 +388,7 @@ function useLeaderFeedNavigation({
     const height = layoutMeasurement.height;
     const scrollHeight = contentSize.height;
     Object.assign(nativeViewport.current, { scrollTop, height, scrollHeight });
-    if (pinned.current || spyBlocked.current || height <= 0) return;
+    if (spyBlocked.current || height <= 0) return;
     if (Date.now() < suppressedUntil.current) {
       // Shortcut navigation owns the focus through smooth-scroll momentum.
       suppressedUntil.current = Math.max(suppressedUntil.current, Date.now() + FEED_SETTLE_MS);
@@ -1166,7 +421,7 @@ function useLeaderFeedNavigation({
     if (layoutTimer.current !== null) return;
     layoutTimer.current = setTimeout(() => {
       layoutTimer.current = null;
-      if (pinned.current || spyBlocked.current || Date.now() < suppressedUntil.current) return;
+      if (spyBlocked.current || Date.now() < suppressedUntil.current) return;
       // A changing card can move the destination during a smooth scroll.
       // Finish at the new bottom rather than settling at the old offset.
       if (followingEnd.current || scrollingToEnd.current) scrollToEnd(false);
@@ -1182,10 +437,10 @@ function useLeaderFeedNavigation({
     }
     // A new reply can move an existing card to the end without changing the
     // feed height. Restore the previous bottom position before the next paint.
-    if (Platform.OS === "web" && followingEnd.current && !pinned.current && Date.now() >= suppressedUntil.current) {
+    if (Platform.OS === "web" && followingEnd.current && Date.now() >= suppressedUntil.current) {
       scrollToEnd(false);
     } else layoutChanged();
-  }, [cancelSpy, cardOrder, chatVisible, drawerOpen, layoutChanged, paged, scrollToEnd]);
+  }, [cancelSpy, cardOrder, chatVisible, drawerOpen, layoutChanged, scrollToEnd]);
 
   useEffect(() => {
     if (Platform.OS === "web") return;
@@ -1245,7 +500,7 @@ function useLeaderFeedNavigation({
       web.removeEventListener("touchstart", onTouchStart);
       web.removeEventListener("touchmove", onTouchMove);
     };
-  }, [chatVisible, getWebFeed, interruptScroll, paged]);
+  }, [chatVisible, getWebFeed, interruptScroll]);
 
   useEffect(() => {
     if (Platform.OS !== "web" || shortcutsBlocked || !chatVisible || drawerOpen || orderedIds.length === 0) return;
@@ -1278,7 +533,6 @@ function useLeaderFeedNavigation({
       event.preventDefault();
       event.stopPropagation();
       cancelSpy();
-      pinned.current = false;
       scrollingToEnd.current = false;
       followingEnd.current = false;
       suppressedUntil.current = Date.now() + 500;
@@ -1310,22 +564,8 @@ function useLeaderFeedNavigation({
     highlightAnimation.current?.stop();
   }, [cancelSpy]);
 
-  // While a card flips faces its height changes on purpose; that must not look like new
-  // content to follow, nor like the user scrolling.
-  const suspendFollow = useCallback((ms: number) => {
-    followingEnd.current = false;
-    scrollingToEnd.current = false;
-    endJump.current = null;
-    cancelSpy();
-    suppressedUntil.current = Math.max(suppressedUntil.current, Date.now() + ms);
-  }, [cancelSpy]);
-  const feedHandle = useMemo<LeaderFeedHandle>(() => ({
-    suspend: suspendFollow,
-    getScroller: () => getWebFeed(),
-  }), [getWebFeed, suspendFollow]);
-
   return {
-    cardId, visibleCardId, highlightId, highlightOpacity, onScroll, scrollToEnd, selectFromMap, syncCurrent, feedHandle,
+    cardId, visibleCardId, highlightId, highlightOpacity, onScroll, scrollToEnd, syncCurrent,
     setViewportHeight: (height: number) => {
       nativeViewport.current.height = height;
       layoutChanged();
@@ -1400,7 +640,7 @@ function PaneDivider({ side, width, accent, onResize, onReset, onCancel }: {
         data-testid={`secretary-divider-${side}`}
         role="separator"
         aria-orientation="vertical"
-        aria-label={side === "left" ? "调整今日与备忘宽度" : "调整进展图宽度"}
+        aria-label="调整待办与计划宽度"
         aria-valuemin={side === "left" ? 200 : 280}
         aria-valuemax={side === "left" ? 640 : 960}
         aria-valuenow={Math.round(width)}
@@ -1449,13 +689,13 @@ export type SecretaryScreenProps = Pick<PluginScreenProps, "theme"> & {
   readonly navigation?: Pick<NonNullable<PluginScreenProps["navigation"]>, "openWorkspace">;
   /** "dock" = narrow single-column mode embedded in the left sidebar. */
   readonly variant?: SecretaryVariant;
+  readonly onOpenRoom?: () => void;
   /** Dock only: false while the sidebar shows the task list (disables ⌥↑↓). */
   readonly dockVisible?: boolean;
 };
 
-export function SecretaryScreen({ theme, navigation, variant = "screen", dockVisible = true }: SecretaryScreenProps) {
-  const layoutFlags = secretaryLayoutFlags(variant);
-  const isDock = layoutFlags.collapsedToolbar;
+export function SecretaryScreen({ theme, navigation, onOpenRoom, variant = "screen", dockVisible = true }: SecretaryScreenProps) {
+  const isDock = variant === "dock";
   // The dock yields ⌥↑↓ to the full-screen Secretary whenever that page is open.
   const [fullScreenOpen, setFullScreenOpen] = useState(getSecretaryScreenActive);
   useEffect(() => {
@@ -1467,20 +707,15 @@ export function SecretaryScreen({ theme, navigation, variant = "screen", dockVis
   const dockShortcutsBlocked = isDock && (fullScreenOpen || !dockVisible);
   const { width: viewportWidth } = useWindowDimensions();
   const [screenWidth, setScreenWidth] = useState(viewportWidth);
-  const [screenHeight, setScreenHeight] = useState(0);
   const [preferredWidths, setPreferredWidths] = useState(loadPaneWidths);
   const [previewWidths, setPreviewWidths] = useState<Widths | null>(null);
   const cancelResize = useCallback(() => setPreviewWidths(null), []);
-  const isCompact = viewportWidth < 640;
+  const isCompact = Math.min(screenWidth, viewportWidth) < 640;
   const leaderSlate = useMemo(() => leaderSlatePalette(theme.colors.surface0), [theme.colors.surface0]);
   const routePills = useMemo(() => routePillPalette(theme), [theme]);
   // The host sidebar can leave less room than the viewport breakpoints suggest.
-  const useMobilePager = layoutFlags.allowMobilePager && (viewportWidth < 900 || screenWidth < 520);
-  const useTabletSplit = layoutFlags.allowTabletSplit && !useMobilePager && (viewportWidth < 1024 || screenWidth < 800);
+  const singlePane = isDock || isCompact;
   const paseo = usePaseo();
-  const fetchAgenda = useRpc(listAgendaRpc);
-  const upsertAgenda = useRpc(upsertAgendaItemRpc);
-  const deleteAgenda = useRpc(deleteAgendaItemRpc);
   const fetchFeed = useRpc(getSecretaryFeedRpc);
   const respondQuestion = useRpc(respondSecretaryQuestionRpc);
   const fetchModelCatalog = useRpc(getSecretaryModelCatalogRpc);
@@ -1489,60 +724,23 @@ export function SecretaryScreen({ theme, navigation, variant = "screen", dockVis
   const sendMessageRpc = useRpc(sendSecretaryMessageRpc);
   const markReadRpc = useRpc(markInboxReadRpc);
   const clearReadRpc = useRpc(clearReadInboxRpc);
-  const hostToast = PluginUi.useToast();
-
-  const allProjectsQuery = useMemo(
-    (): Query<PluginProjectSnapshot> & { groupBy?: undefined } => ({
-      orderBy: (a, b) => a.displayName.localeCompare(b.displayName),
-    }),
-    [],
-  );
-  const projectRefs = useProjects(allProjectsQuery);
   const feedScrollRef = useRef<ScrollView | null>(null);
   const composerInputRef = useRef<TextInput | null>(null);
   const lastFocusSeqRef = useRef<number>(getSecretaryFocusSeq());
 
-  const [mobilePageIndex, setMobilePageIndex] = useState<SecretaryPageIndex>(1);
-  const [tabletView, setTabletView] = useState<"feed" | "map">("feed");
-  const viewMode = useMobilePager
-    ? secretaryPageModes[mobilePageIndex]
-    : useTabletSplit ? tabletView : "feed";
-  const pageWidth = screenWidth || viewportWidth;
-  const pagerRef = useRef<ScrollView | null>(null);
-  const requestedMobilePage = useRef<SecretaryPageIndex>(1);
-  const initialPagerOffset = useRef({ x: pageWidth, y: 0 });
-  const pagerSettleTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [mobileAgendaOpen, setMobileAgendaOpen] = useState(false);
   const [leftAgendaOpen, setLeftAgendaOpen] = useState(true);
+  const showLeftAgenda = singlePane ? mobileAgendaOpen : leftAgendaOpen;
+  const chatVisible = !singlePane || !mobileAgendaOpen;
   const [memoryOpen, setMemoryOpen] = useState(false);
-  const [memoryButtonHovered, setMemoryButtonHovered] = useState(false);
-  const [rightMapOpen, setRightMapOpen] = useState(true);
-  const [selectedAgendaId, setSelectedAgendaId] = useState<string | null>(null);
-  const [agendaDraftTitle, setAgendaDraftTitle] = useState("");
-  const [agendaDraftNotes, setAgendaDraftNotes] = useState("");
-  const [agendaDraftDue, setAgendaDraftDue] = useState("");
-  const [savingAgendaEdit, setSavingAgendaEdit] = useState(false);
   const [showProcessed, setShowProcessed] = useState(false);
-  const [focusedMapWsId, setFocusedMapWsId] = useState<string | null>(null);
   const [expandedReadWsIds, setExpandedReadWsIds] = useState<readonly string[]>([]);
-  const [agenda, setAgenda] = useState<AgendaDocument | null>(null);
-  const latestAgenda = useRef<AgendaDocument | null>(null);
-  const latestAgendaUpsert = useRef(upsertAgenda);
-  const reportBackgroundCompletionFailure = useRef((error: unknown) => {
-    hostToast.show(error instanceof Error ? error.message : String(error), { variant: "error" });
-  });
   const [leftTab, setLeftTab] = useState<"todo" | "notes">("todo");
   const [todoOpenCount, setTodoOpenCount] = useState(0);
   const todoDocRef = useRef<TodoDocHandle>(null);
   const [memoDocs, setMemoDocs] = useState<MemoDocSummary[] | null>(null);
   const [memoEditing, setMemoEditing] = useState(false);
   const memoLibrary = useRef<MemoLibraryHandle>(null);
-  const [agendaClock, setAgendaClock] = useState(Date.now);
-  const [todayDoneOpen, setTodayDoneOpen] = useState(false);
-  const agendaBadgeScale = useRef(new Animated.Value(1)).current;
-  const previousTodayDoneIds = useRef<Set<string> | null>(null);
-  const [celebratingIds, setCelebratingIds] = useState<ReadonlySet<string>>(() => new Set());
-  const completionTimers = useRef(new Map<string, ReturnType<typeof setTimeout> | null>());
-  const agendaMounted = useRef(false);
   const [serverInboxItems, setInboxItems] = useState<readonly SecretaryInboxItem[]>([]);
   const [secretaryMessages, setSecretaryMessages] = useState<readonly SecretaryChatMessage[]>([]);
   const [secretaryAgentId, setSecretaryAgentId] = useState<string | null>(null);
@@ -1552,7 +750,6 @@ export function SecretaryScreen({ theme, navigation, variant = "screen", dockVis
   const [secretaryActivityLabel, setSecretaryActivityLabel] = useState<string | null>(null);
   const [receipts, setReceipts] = useState<readonly RoutingReceipt[]>([]);
   const [serverRoster, setLeaderRoster] = useState<readonly LeaderRosterEntry[]>([]);
-  const [runningLeaders, setRunningLeaders] = useState<readonly RunningLeader[]>([]);
   const [mentionableLeaders, setMentionableLeaders] = useState<readonly MentionableLeader[]>([]);
   const readWrites = useRef(0);
   const bucketGroups = useWorkspaces(rootBucketQuery);
@@ -1570,8 +767,7 @@ export function SecretaryScreen({ theme, navigation, variant = "screen", dockVis
   );
   const leaderRoster = useMemo(() => {
     const unread = new Set(inboxItems.filter(i => i.unread).map(i => i.workspaceId));
-    // Live workspace metadata beats the polled roster, so a bucket change
-    // made in the sidebar or the map shows up in both lists immediately.
+    // Live workspace metadata beats the polled roster after a bucket change.
     return serverRoster.flatMap(entry => {
       const bucket = bucketById.get(entry.workspaceId);
       if (bucket === "paused" || bucket === "completed") return [];
@@ -1586,17 +782,17 @@ export function SecretaryScreen({ theme, navigation, variant = "screen", dockVis
   const [loadingFeed, setLoadingFeed] = useState(false);
   const feedRequestSequence = useRef(0);
   const appliedFeedSequence = useRef(0);
-  const [lastWsId, setLastWsId] = useState<string | null>(() => getLastWorkspaceId());
-
-  const [replyTargetState, setReplyTargetState] = useState<ReplyTargetState>(INITIAL_REPLY_TARGET_STATE);
-  const [composerText, setComposerText] = useState("");
+  const [drafts] = useState(() => isDock ? new ScreenDrafts() : screenDrafts(paseo));
+  const [replyTargetState, setReplyTargetState] = useState<ReplyTargetState>(() =>
+    drafts.current.workspaceId ? pinLeader(drafts.current.workspaceId) : INITIAL_REPLY_TARGET_STATE);
+  const [restoredSecretary, setRestoredSecretary] = useState(() =>
+    hasDraft(drafts.current) && !drafts.current.workspaceId);
+  const [composerText, setComposerText] = useState(() => drafts.current.text);
   const [composerFocused, setComposerFocused] = useState(false);
   const [composerHeight, setComposerHeight] = useState(24);
   const [compactComposerHeight, setCompactComposerHeight] = useState(24);
   const [mentionIdx, setMentionIdx] = useState(0);
-  const [pastedImages, setPastedImages] = useState<
-    readonly { id: string; dataUrl: string; data: string; mimeType: string }[]
-  >([]);
+  const [pastedImages, setPastedImages] = useState(() => drafts.current.images);
   const [sending, setSending] = useState(false);
   const inlineSendInFlight = useRef(false);
   const [optimisticSends, setOptimisticSends] = useState<readonly OptimisticSendEntry[]>([]);
@@ -1614,8 +810,6 @@ export function SecretaryScreen({ theme, navigation, variant = "screen", dockVis
   const [savingModel, setSavingModel] = useState(false);
   const [handoffing, setHandoffing] = useState(false);
 
-  const [dispatchingItemId, setDispatchingItemId] = useState<string | null>(null);
-  const [dispatchBusy, setDispatchBusy] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
   const [lightbox, setLightbox] = useState<LightboxState | null>(null);
   const openLightbox = useCallback((dataUrl: string, caption: string) => setLightbox(singleImage(dataUrl, caption)), []);
@@ -1655,55 +849,15 @@ export function SecretaryScreen({ theme, navigation, variant = "screen", dockVis
     }
   }, [fetchModelCatalog]);
 
-  const clearPagerSettle = useCallback(() => {
-    if (pagerSettleTimer.current !== null) clearTimeout(pagerSettleTimer.current);
-    pagerSettleTimer.current = null;
-  }, []);
-
-  useLayoutEffect(() => {
-    if (!useMobilePager || !pagerRef.current) return;
-    const pager = pagerRef.current;
-    if (Platform.OS === "web") {
-      // React Native Web adds snap targets around each child when pagingEnabled is set.
-      const content = pager.getInnerViewNode() as {
-        children: ArrayLike<{ style: { scrollSnapStop: string } }>;
-      } | null;
-      for (const page of Array.from(content?.children ?? [])) {
-        page.style.scrollSnapStop = "always";
-      }
-    }
-    // Set the offset before the first paint and restore it after width changes.
-    pager.scrollTo({ x: requestedMobilePage.current * pageWidth, animated: false });
-    setMobilePageIndex(requestedMobilePage.current);
-    return clearPagerSettle;
-  }, [clearPagerSettle, pageWidth, useMobilePager, viewportWidth]);
-
-  const handlePagerScroll = useCallback((event: NativeSyntheticEvent<NativeScrollEvent>) => {
-    const { contentOffset } = event.nativeEvent;
-    clearPagerSettle();
-    pagerSettleTimer.current = setTimeout(() => {
-      pagerSettleTimer.current = null;
-      // Commit only once the native snap or programmatic animation finishes.
-      const page = Math.max(0, Math.min(2, Math.round(contentOffset.x / pageWidth))) as SecretaryPageIndex;
-      requestedMobilePage.current = page;
-      setMobilePageIndex(page);
-      if (page !== 1) {
-        composerInputRef.current?.blur();
-        setOpenComposerPopover(null);
-      }
-    }, 120);
-  }, [clearPagerSettle, pageWidth]);
-
-  const scrollToMobilePage = useCallback((page: SecretaryPageIndex) => {
-    clearPagerSettle();
-    requestedMobilePage.current = page;
-    pagerRef.current?.scrollTo({ x: page * pageWidth, animated: true });
-  }, [clearPagerSettle, pageWidth]);
-
   const showAgenda = useCallback(() => {
-    setLeftAgendaOpen(true);
-    if (useMobilePager) scrollToMobilePage(0);
-  }, [scrollToMobilePage, useMobilePager]);
+    if (singlePane) {
+      composerInputRef.current?.blur();
+      setOpenComposerPopover(null);
+      setMobileAgendaOpen(true);
+    } else {
+      setLeftAgendaOpen(true);
+    }
+  }, [singlePane]);
 
   useEffect(() => {
     if (isDock) return;
@@ -1715,51 +869,7 @@ export function SecretaryScreen({ theme, navigation, variant = "screen", dockVis
     void loadModelCatalog();
   }, [loadModelCatalog]);
 
-  // The Leader overview can aim the dock composer at a Leader ("@ 它说话").
-  useEffect(() => {
-    if (!isDock) return;
-    let handledSeq = getDockTargetRequest().seq;
-    return subscribeSecretaryNav(() => {
-      const { seq, workspaceId } = getDockTargetRequest();
-      if (seq === handledSeq) return;
-      handledSeq = seq;
-      if (!workspaceId) return;
-      setReplyTargetState(pinLeader(workspaceId));
-      focusComposer();
-    });
-  }, [focusComposer, isDock]);
-
-  const didHandleInitialFocus = useRef(false);
-  useEffect(() => {
-    const syncNavigation = () => {
-      setLastWsId(getLastWorkspaceId());
-      // The full-screen Secretary owns focus/agenda requests; the dock must not consume them.
-      if (isDock) return;
-      const agendaSeq = getSecretaryAgendaFocusSeq();
-      if (agendaSeq !== handledAgendaFocusSeq) {
-        handledAgendaFocusSeq = agendaSeq;
-        showAgenda();
-        return;
-      }
-      const seq = getSecretaryFocusSeq();
-      if (seq !== lastFocusSeqRef.current) {
-        lastFocusSeqRef.current = seq;
-        if (useMobilePager) scrollToMobilePage(1);
-        else setTabletView("feed");
-        focusComposer();
-      }
-    };
-    if (!didHandleInitialFocus.current) {
-      didHandleInitialFocus.current = true;
-      if (isDock) syncNavigation();
-      else if (getSecretaryAgendaFocusSeq() !== handledAgendaFocusSeq) syncNavigation();
-      else if (!useMobilePager) focusComposer();
-    }
-    return subscribeSecretaryNav(syncNavigation);
-  }, [focusComposer, isDock, scrollToMobilePage, showAgenda, useMobilePager]);
-
-  // Rich chat images use delegated zoom. The separate map panel owns its
-  // thumbnails and must receive their pointer events through to its lightbox.
+  // Delegate image zoom to the chat feed.
   useEffect(() => {
     if (Platform.OS !== "web") return;
     const el = feedScrollRef.current?.getScrollableNode() as {
@@ -1792,7 +902,7 @@ export function SecretaryScreen({ theme, navigation, variant = "screen", dockVis
     return () => {
       el.removeEventListener?.("click", onClick);
     };
-  }, [useMobilePager]);
+  }, []);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -1801,66 +911,13 @@ export function SecretaryScreen({ theme, navigation, variant = "screen", dockVis
     }, 2800);
   }, []);
 
-  const updateAgenda = useCallback((next: AgendaDocument) => {
-    if (latestAgenda.current && next.revision < latestAgenda.current.revision) return;
-    latestAgenda.current = next;
-    setAgenda(next);
-  }, []);
-
-  useEffect(() => {
-    latestAgendaUpsert.current = upsertAgenda;
-    reportBackgroundCompletionFailure.current = (error) => {
-      hostToast.show(error instanceof Error ? error.message : String(error), { variant: "error" });
-    };
-  }, [hostToast, upsertAgenda]);
-
-  useEffect(() => {
-    agendaMounted.current = true;
-    const timers = completionTimers.current;
-    return () => {
-      agendaMounted.current = false;
-      for (const [id, timer] of timers) {
-        if (timer === null) continue;
-        clearTimeout(timer);
-        const item = latestAgenda.current?.items.find((entry) => entry.id === id);
-        if (item && item.status !== "done" && item.bucket !== "memo") {
-          void latestAgendaUpsert.current({ id, title: item.title, status: "done" })
-            .catch((error: unknown) => reportBackgroundCompletionFailure.current(error));
-        }
-      }
-      timers.clear();
-    };
-  }, []);
-
-  useEffect(() => {
-    let timer: ReturnType<typeof setTimeout>;
-    const tick = () => {
-      const now = Date.now();
-      setAgendaClock(now);
-      timer = setTimeout(tick, 60_000 - (now % 60_000));
-    };
-    tick();
-    return () => clearTimeout(timer);
-  }, []);
-
   const emptySub = useMemo(() => ({}), []);
-  useSubscription(
-    watchAgendaSubscription,
-    emptySub,
-    useCallback((event: { agenda: AgendaDocument }) => {
-      updateAgenda(event.agenda);
-    }, [updateAgenda]),
-  );
-
   const refreshFeed = useCallback(
     async (silent = false) => {
       const requestSequence = ++feedRequestSequence.current;
       if (!silent) setLoadingFeed(true);
       try {
-        const [feedRes, agendaRes] = await Promise.all([
-          fetchFeed({}),
-          latestAgenda.current ? Promise.resolve(null) : fetchAgenda({}),
-        ]);
+        const feedRes = await fetchFeed({});
         if (readWrites.current || requestSequence < appliedFeedSequence.current) return;
         appliedFeedSequence.current = requestSequence;
         setInboxItems((prev) => {
@@ -1879,16 +936,14 @@ export function SecretaryScreen({ theme, navigation, variant = "screen", dockVis
         setSecretaryActivityLabel(feedRes.secretaryActivityLabel ?? null);
         setReceipts(feedRes.receipts);
         setLeaderRoster(feedRes.leaderRoster);
-        setRunningLeaders(feedRes.runningLeaders ?? []);
         setMentionableLeaders(feedRes.mentionableLeaders ?? []);
-        if (agendaRes) updateAgenda(agendaRes.agenda);
       } catch {
         // Ignore transient fetch errors
       } finally {
         if (!silent) setLoadingFeed(false);
       }
     },
-    [fetchAgenda, fetchFeed, updateAgenda],
+    [fetchFeed],
   );
 
   useSubscription(
@@ -1897,6 +952,10 @@ export function SecretaryScreen({ theme, navigation, variant = "screen", dockVis
     useCallback(() => { void refreshFeed(true); }, [refreshFeed]),
   );
 
+  const reviewWorkspaces = useMemo(() => new Set(
+    leaderRoster.filter(entry => entry.plan || entry.liveState === "pending_review").map(entry => entry.workspaceId),
+  ), [leaderRoster]);
+  const [reviewWorkspaceId, setReviewWorkspaceId] = useState<string | null>(null);
   const runningRosterCount = useMemo(
     () => leaderRoster.filter(rosterIsRunning).length,
     [leaderRoster],
@@ -1915,7 +974,8 @@ export function SecretaryScreen({ theme, navigation, variant = "screen", dockVis
   }, [refreshFeed, runningRosterCount, secretaryStatus]);
 
   const openWorkspaceById = useCallback(
-    (workspaceId: string) => {
+    (workspaceId: string | null | undefined) => {
+      if (!workspaceId) return;
       navigation?.openWorkspace({ workspaceId });
     },
     [navigation],
@@ -1927,46 +987,9 @@ export function SecretaryScreen({ theme, navigation, variant = "screen", dockVis
     [inboxItems, pendingIds]);
   const readCount = readIds.length;
 
-  const inboxMapEntry = useMemo<LeaderRosterEntry | null>(() => {
-    if (!focusedMapWsId || leaderRoster.some((entry) => entry.workspaceId === focusedMapWsId)) return null;
-    const focusedBucket = bucketById.get(focusedMapWsId);
-    if (focusedBucket === "paused" || focusedBucket === "completed") return null;
-    const item = inboxItems.find((entry) => entry.workspaceId === focusedMapWsId);
-    if (!item) return null;
-    const nodes = item.plan?.nodes ?? [];
-    return {
-      workspaceId: item.workspaceId,
-      workspaceTitle: item.workspaceTitle,
-      liveState: reconcileTaskState(item.kind, false, item.unread),
-      runningAgentCount: 0,
-      runningWorkerCount: 0,
-      activityLabel: null,
-      startedAt: null,
-      plan: item.plan,
-      done: nodes.filter((node) => node.status === "done").length,
-      total: nodes.length,
-      updatedAt: item.updatedAt,
-      autonomous: bucketById.get(item.workspaceId) === "autonomous",
-    };
-  }, [bucketById, focusedMapWsId, inboxItems, leaderRoster]);
-  const activeMapEntry =
-    leaderRoster.find((entry) => entry.workspaceId === focusedMapWsId) ??
-    inboxMapEntry ??
-    leaderRoster.find((entry) => rosterIsRunning(entry) && entry.plan) ??
-    leaderRoster.find((entry) => entry.plan) ??
-    leaderRoster[0] ?? null;
-  const mapRoster = inboxMapEntry ? [...leaderRoster, inboxMapEntry] : leaderRoster;
-  const rosterPlanIds = useMemo(
-    () => new Set(leaderRoster.filter((entry) => entry.plan).map((entry) => entry.workspaceId)),
-    [leaderRoster],
-  );
-
-  const showLeftAgenda = layoutFlags.showLeftAgenda && !useMobilePager && leftAgendaOpen;
-  const showSplitMap = layoutFlags.showMap && !useMobilePager && !useTabletSplit && rightMapOpen && mapRoster.length > 0 &&
-    (!showLeftAgenda || !memoEditing || screenWidth >= 1240);
   const layoutOptions: LayoutOptions = {
-    width: screenWidth, showLeft: showLeftAgenda, showRight: showSplitMap,
-    memoWidth: memoEditing ? (viewportWidth < 1100 ? 480 : 520) : 0,
+    width: screenWidth, showLeft: showLeftAgenda && !singlePane, showRight: false,
+    memoWidth: memoEditing && showLeftAgenda ? (viewportWidth < 1100 ? 480 : 520) : 0,
   };
   const paneWidths = fitWidths(previewWidths ?? preferredWidths, layoutOptions);
   function updateWidths(next: Widths, commit: boolean) {
@@ -1991,28 +1014,11 @@ export function SecretaryScreen({ theme, navigation, variant = "screen", dockVis
       onCancel={cancelResize}
     />
   ) : null;
-  // Scroll, shortcuts and map clicks share focusedMapWsId. A visible map also
-  // has a rendered default selection before any of those interactions.
-  const currentMentionWorkspaceId = showSplitMap || viewMode === "map"
-    ? activeMapEntry?.workspaceId ?? null
-    : focusedMapWsId;
-
   // Detect active `@query` at the end of composerText for instant Leader @mention autocomplete
   const activeMentionMatch = useMemo(() => {
     const m = composerText.match(/(?:^|\s)@([^\s@]*)$/);
     return m ? { full: m[0], query: m[1] ?? "" } : null;
   }, [composerText]);
-
-  const mentionQuery = activeMentionMatch?.query;
-  const filteredMentions = useMemo(
-    () => mentionQuery === undefined ? [] : filterLeaderMentions(mentionableLeaders, mentionQuery, currentMentionWorkspaceId),
-    [currentMentionWorkspaceId, mentionQuery, mentionableLeaders],
-  );
-  const mentionIndex = clampMentionIndex(mentionIdx, filteredMentions.length);
-
-  useLayoutEffect(() => {
-    setMentionIdx(0);
-  }, [currentMentionWorkspaceId, mentionQuery]);
 
   const handlePickMention = useCallback(
     (leader: MentionableLeader) => {
@@ -2088,49 +1094,101 @@ export function SecretaryScreen({ theme, navigation, variant = "screen", dockVis
   const {
     cardId: focusedFeedCardId, visibleCardId, highlightId: highlightedLeaderId, highlightOpacity,
     onScroll: handleFeedScroll, onScrollBeginDrag: handleFeedScrollBeginDrag, scrollToEnd: scrollFeedToEnd,
-    selectFromMap: selectMapLeader, setCardLayout, setColumnLayout, syncCurrent: syncCurrentLeader,
-    setViewportHeight, setContentSize, feedHandle,
+    setCardLayout, setColumnLayout, syncCurrent: syncCurrentLeader,
+    setViewportHeight, setContentSize,
   } = useLeaderFeedNavigation({
     scrollRef: feedScrollRef,
     orderedIds: leaderCardIds,
-    chatVisible: viewMode === "feed",
-    paged: useMobilePager,
+    chatVisible,
     drawerOpen: memoryOpen,
-    shortcutsBlocked: Boolean(dockShortcutsBlocked || openComposerPopover || lightbox || (activeMentionMatch && filteredMentions.length)),
-    selectWorkspace: setFocusedMapWsId,
+    shortcutsBlocked: Boolean(dockShortcutsBlocked || openComposerPopover || lightbox || activeMentionMatch),
   });
+
+  const currentMentionWorkspaceId = focusedFeedCardId;
+  const mentionQuery = activeMentionMatch?.query;
+  const filteredMentions = useMemo(
+    () => mentionQuery === undefined ? [] : filterLeaderMentions(mentionableLeaders, mentionQuery, currentMentionWorkspaceId),
+    [currentMentionWorkspaceId, mentionQuery, mentionableLeaders],
+  );
+  const mentionIndex = clampMentionIndex(mentionIdx, filteredMentions.length);
+  useLayoutEffect(() => {
+    setMentionIdx(0);
+  }, [currentMentionWorkspaceId, mentionQuery]);
 
   const replyableIds = useMemo(() => {
     const ids = new Set<string>();
     for (const m of mentionableLeaders) if (m.agentId) ids.add(m.workspaceId);
     for (const i of inboxItems) if (i.agentId) ids.add(i.workspaceId);
+    // Keep explicit pins through initial loading and roster changes. Sending
+    // still requires an actual agent from the current roster or inbox.
+    if (replyTargetState.pinnedWorkspaceId) ids.add(replyTargetState.pinnedWorkspaceId);
     return ids;
-  }, [inboxItems, mentionableLeaders]);
+  }, [inboxItems, mentionableLeaders, replyTargetState.pinnedWorkspaceId]);
   const replyTargetCtx = useMemo(
-    () => ({ focusedCardId: viewMode === "feed" ? visibleCardId : null, replyableIds }),
-    [visibleCardId, replyableIds, viewMode],
+    () => ({ focusedCardId: !restoredSecretary && chatVisible ? visibleCardId : null, replyableIds }),
+    [visibleCardId, replyableIds, chatVisible, restoredSecretary],
   );
   const resolvedReplyTarget = resolveReplyTarget(replyTargetState, replyTargetCtx);
   const quoteTargetWsId = resolvedReplyTarget.kind === "leader" ? resolvedReplyTarget.workspaceId : null;
-  const quoteTarget = useMemo(() => {
-    if (!quoteTargetWsId) return null;
-    const fromMention = mentionableLeaders.find((m) => m.workspaceId === quoteTargetWsId);
-    if (fromMention) return fromMention;
-    const fromInbox = inboxItems.find((i) => i.workspaceId === quoteTargetWsId);
-    if (fromInbox?.agentId) {
-      return {
-        workspaceId: fromInbox.workspaceId,
-        workspaceTitle: fromInbox.workspaceTitle,
-        agentId: fromInbox.agentId,
-        running: false,
-      };
-    }
-    return null;
-  }, [inboxItems, mentionableLeaders, quoteTargetWsId]);
+  const quoteTarget = useMemo(
+    () => screenRecipient(quoteTargetWsId, mentionableLeaders, inboxItems),
+    [inboxItems, mentionableLeaders, quoteTargetWsId],
+  );
+  const targetUnavailable = !!quoteTargetWsId && !quoteTarget?.agentId;
+  const pendingNavigation = useRef<string | null>(null);
+  useLayoutEffect(() => {
+    // Offscreen pages clear scroll focus. Keep the last visible draft recipient.
+    if (!chatVisible && !replyTargetState.pinnedWorkspaceId) return;
+    if (pendingNavigation.current && pendingNavigation.current !== quoteTargetWsId) return;
+    drafts.save({ workspaceId: quoteTargetWsId, text: composerText, images: pastedImages });
+    pendingNavigation.current = null;
+  }, [composerText, drafts, pastedImages, quoteTargetWsId, replyTargetState, chatVisible]);
 
-  // Release a Secretary lock / stale pin as soon as focus moves on.
+  const draftGeneration = useRef(0);
+  const loadDraft = useCallback((draft: ScreenDraft) => {
+    draftGeneration.current++;
+    setComposerText(draft.text);
+    setPastedImages(draft.images);
+    setRestoredSecretary(!draft.workspaceId && hasDraft(draft));
+    setReplyTargetState(draft.workspaceId ? pinLeader(draft.workspaceId) : INITIAL_REPLY_TARGET_STATE);
+  }, []);
+
+  const didHandleInitialFocus = useRef(false);
+  useLayoutEffect(() => {
+    // Defer navigation until the drawer closes through its editor flush guard.
+    if (isDock || memoryOpen) return;
+    const syncNavigation = () => {
+      const target = consumeSecretaryTarget();
+      const agendaSeq = getSecretaryAgendaFocusSeq();
+      const seq = getSecretaryFocusSeq();
+      const focusRequested = seq !== lastFocusSeqRef.current;
+      lastFocusSeqRef.current = seq;
+      const agendaRequested = agendaSeq !== handledAgendaFocusSeq;
+      handledAgendaFocusSeq = agendaSeq;
+      if (target) {
+        pendingNavigation.current = target;
+        loadDraft(drafts.switchTo(target));
+        setOpenComposerPopover(null);
+      } else if (agendaRequested) {
+        showAgenda();
+        return;
+      }
+      if (target || focusRequested) {
+        setMobileAgendaOpen(false);
+        focusComposer();
+      } else if (!didHandleInitialFocus.current && !singlePane) {
+        focusComposer();
+      }
+    };
+    const unsubscribe = subscribeSecretaryNav(syncNavigation);
+    syncNavigation();
+    didHandleInitialFocus.current = true;
+    return unsubscribe;
+  }, [drafts, focusComposer, isDock, loadDraft, memoryOpen, showAgenda, singlePane]);
+
+  // A previous render can still reconcile while a navigation pin is being applied.
   useEffect(() => {
-    setReplyTargetState((prev) => reconcileReplyTarget(prev, replyTargetCtx));
+    setReplyTargetState(prev => prev.mode === "leader_pinned" ? prev : reconcileReplyTarget(prev, replyTargetCtx));
   }, [replyTargetCtx]);
 
   const handleDismissReplyTarget = useCallback(() => {
@@ -2144,7 +1202,7 @@ export function SecretaryScreen({ theme, navigation, variant = "screen", dockVis
 
   // Support Cmd+V / Ctrl+V image pasting anywhere on the Secretary screen (capture phase on window)
   useEffect(() => {
-    if (memoryOpen) return;
+    if (memoryOpen || !chatVisible) return;
     const win =
       typeof globalThis !== "undefined"
         ? (globalThis as unknown as {
@@ -2285,13 +1343,14 @@ export function SecretaryScreen({ theme, navigation, variant = "screen", dockVis
       if (imageBlobs.length === 0) return;
 
       evt.preventDefault?.();
+      const generation = draftGeneration.current;
       for (const { blob, mimeType } of imageBlobs) {
         const reader = new FileReader();
         reader.onload = () => {
           const dataUrl = typeof reader.result === "string" ? reader.result : "";
           if (!dataUrl) return;
           void compressDataUrlIfNeeded(dataUrl, mimeType).then((compressed) => {
-            if (!compressed.data) return;
+            if (!compressed.data || generation !== draftGeneration.current) return;
             setPastedImages((prev) =>
               prev.length >= 6
                 ? prev
@@ -2318,7 +1377,7 @@ export function SecretaryScreen({ theme, navigation, variant = "screen", dockVis
     return () => {
       win.removeEventListener?.("paste", onPaste, true);
     };
-  }, [isDock, memoryOpen, showToast]);
+  }, [isDock, memoryOpen, showToast, chatVisible]);
 
   const expandedReadSet = useMemo(() => new Set(expandedReadWsIds), [expandedReadWsIds]);
 
@@ -2461,21 +1520,6 @@ export function SecretaryScreen({ theme, navigation, variant = "screen", dockVis
     }
   }, [handleRedirectToLeader, handleRedirectToSecretary, sending, showToast]);
 
-  const focusMapWorkspace = useCallback(
-    (workspaceId: string | null | undefined) => {
-      if (!workspaceId) return;
-      if (isDock) {
-        openWorkspaceById(workspaceId);
-        return;
-      }
-      selectMapLeader(workspaceId);
-      if (useMobilePager) scrollToMobilePage(2);
-      else if (useTabletSplit) setTabletView("map");
-      else setRightMapOpen(true);
-    },
-    [isDock, openWorkspaceById, scrollToMobilePage, selectMapLeader, setRightMapOpen, setTabletView, useMobilePager, useTabletSplit],
-  );
-
   const runOptimisticSend = useCallback(
     async (entry: OptimisticSendEntry) => {
       try {
@@ -2511,19 +1555,11 @@ export function SecretaryScreen({ theme, navigation, variant = "screen", dockVis
   );
 
   const handleSend = useCallback(async () => {
+    if (targetUnavailable || pendingNavigation.current) return;
     const clean = composerText.trim();
     const imagesSnapshot = [...pastedImages];
     const hasImages = imagesSnapshot.length > 0;
     if (!clean && !hasImages) return;
-
-    const explicitTarget =
-      quoteTarget && quoteTarget.agentId
-        ? {
-            workspaceId: quoteTarget.workspaceId,
-            agentId: quoteTarget.agentId,
-            workspaceTitle: quoteTarget.workspaceTitle,
-          }
-        : null;
 
     const id = `opt-${Date.now()}-${++optimisticSeqRef.current}`;
     const entry = createOptimisticSendEntry({
@@ -2531,10 +1567,12 @@ export function SecretaryScreen({ theme, navigation, variant = "screen", dockVis
       createdAt: new Date().toISOString(),
       rawText: clean,
       images: imagesSnapshot,
-      explicitTarget,
+      explicitTarget: quoteTarget,
     });
 
     // 0ms optimistic UI: clear composer and append bubble immediately BEFORE awaiting RPC
+    draftGeneration.current++;
+    setRestoredSecretary(false);
     setComposerText("");
     setPastedImages([]);
     setReplyTargetState((prev) => afterSend(prev));
@@ -2542,7 +1580,7 @@ export function SecretaryScreen({ theme, navigation, variant = "screen", dockVis
     setTimeout(() => scrollFeedToEnd(true), 16);
 
     await runOptimisticSend(entry);
-  }, [composerText, pastedImages, quoteTarget, runOptimisticSend, scrollFeedToEnd]);
+  }, [composerText, pastedImages, quoteTarget, runOptimisticSend, scrollFeedToEnd, targetUnavailable]);
 
   const handleRetryOptimisticSend = useCallback(
     async (entry: OptimisticSendEntry) => {
@@ -2565,16 +1603,14 @@ export function SecretaryScreen({ theme, navigation, variant = "screen", dockVis
 
   const handleRestoreOptimisticDraft = useCallback((entry: OptimisticSendEntry) => {
     setOptimisticSends((prev) => prev.filter((item) => item.id !== entry.id));
-    if (entry.rawText) {
-      setComposerText((prev) => (prev.trim() ? `${prev}\n${entry.rawText}` : entry.rawText));
-    }
-    if (entry.images.length > 0) {
-      setPastedImages((prev) => [...prev, ...entry.images]);
-    }
-    if (entry.explicitTarget) {
-      setReplyTargetState(pinLeader(entry.explicitTarget.workspaceId));
-    }
-  }, []);
+    const workspaceId = entry.explicitTarget?.workspaceId ?? null;
+    const draft = drafts.switchTo(workspaceId);
+    loadDraft({
+      workspaceId,
+      text: [draft.text, entry.rawText].filter(Boolean).join("\n"),
+      images: [...draft.images, ...entry.images],
+    });
+  }, [drafts, loadDraft]);
 
   const handleSelectSecretaryModel = useCallback(
     async (selection: {
@@ -2632,207 +1668,33 @@ export function SecretaryScreen({ theme, navigation, variant = "screen", dockVis
   }, [handoffSessionRpc, handoffing, refreshFeed, savingModel, showToast]);
 
 
-  const handleOpenAgendaItem = useCallback((item: AgendaItem) => {
-    setSelectedAgendaId((prev) => {
-      if (prev === item.id) return null;
-      setAgendaDraftTitle(item.title);
-      setAgendaDraftNotes(item.notes ?? "");
-      setAgendaDraftDue(item.dueLabel ?? "");
-      return item.id;
-    });
-    setDispatchingItemId((prev) => (prev && prev !== item.id ? null : prev));
-  }, []);
-
-  const handleSaveAgendaDetail = useCallback(
-    async (
-      item: AgendaItem,
-      overrides?: { dueLabel?: string },
-    ) => {
-      const nextTitle = agendaDraftTitle.trim() || item.title;
-      const nextNotes = agendaDraftNotes.trim();
-      const nextDue = (overrides?.dueLabel ?? agendaDraftDue).trim();
-      if (
-        nextTitle === item.title &&
-        nextNotes === (item.notes ?? "").trim() &&
-        nextDue === item.dueLabel.trim()
-      ) {
-        return true;
-      }
-      setSavingAgendaEdit(true);
-      try {
-        const res = await upsertAgenda({
-          id: item.id,
-          title: nextTitle,
-          notes: nextNotes,
-          dueLabel: nextDue,
-        });
-        updateAgenda(res.agenda);
-        return true;
-      } catch (e) {
-        showToast(e instanceof Error ? e.message : String(e));
-        return false;
-      } finally {
-        setSavingAgendaEdit(false);
-      }
-    },
-    [agendaDraftDue, agendaDraftNotes, agendaDraftTitle, showToast, updateAgenda, upsertAgenda],
-  );
-
-  const clearCelebration = (id: string) => {
-    setCelebratingIds((current) => {
-      const next = new Set(current);
-      next.delete(id);
-      return next;
-    });
+  const closeAgenda = () => {
+    if (singlePane) setMobileAgendaOpen(false);
+    else setLeftAgendaOpen(false);
   };
-
-  const celebrateAgendaDone = (item: AgendaItem) => {
-    if (completionTimers.current.has(item.id)) return;
-    setSelectedAgendaId((id) => (id === item.id ? null : id));
-    setDispatchingItemId((id) => (id === item.id ? null : id));
-    setCelebratingIds((current) => new Set(current).add(item.id));
-    const timer = setTimeout(async () => {
-      completionTimers.current.set(item.id, null);
-      try {
-        const current = latestAgenda.current?.items.find((entry) => entry.id === item.id);
-        if (!current || current.status === "done" || current.bucket === "memo") return;
-        const res = await latestAgendaUpsert.current({ id: item.id, title: current.title, status: "done" });
-        if (agendaMounted.current) updateAgenda(res.agenda);
-      } catch (e) {
-        if (agendaMounted.current) showToast(e instanceof Error ? e.message : String(e));
-        else reportBackgroundCompletionFailure.current(e);
-      } finally {
-        completionTimers.current.delete(item.id);
-        if (agendaMounted.current) clearCelebration(item.id);
-      }
-    }, AGENDA_COMPLETION_MS);
-    completionTimers.current.set(item.id, timer);
+  const selectLeftTab = async (tab: typeof leftTab) => {
+    if (leftTab === tab) return;
+    if (leftTab === "todo" && !((await todoDocRef.current?.flush()) ?? true)) return;
+    if (leftTab === "notes" && !((await memoLibrary.current?.close()) ?? true)) return;
+    setLeftTab(tab);
   };
-
-  const closeMemo = async () => (await memoLibrary.current?.close()) ?? true;
-
-  const openMemo = (id: string) => {
-    setLeftTab("notes");
-    setTodayDoneOpen(false);
-    memoLibrary.current?.open(id);
-  };
-
-  const handleRestoreAgenda = useCallback(
-    async (item: AgendaItem) => {
-      try {
-        const res = await upsertAgenda({ id: item.id, title: item.title, status: "todo" });
-        updateAgenda(res.agenda);
-      } catch (e) {
-        showToast(e instanceof Error ? e.message : String(e));
-      }
-    },
-    [showToast, updateAgenda, upsertAgenda],
-  );
-
-  const handleDeleteAgenda = useCallback(
-    async (id: string) => {
-      try {
-        const res = await deleteAgenda({ id });
-        updateAgenda(res.agenda);
-      } catch {
-        // Ignore
-      }
-    },
-    [deleteAgenda, updateAgenda],
-  );
-
-  const handleDispatchToProject = useCallback(
-    async (item: AgendaItem, project: PluginProjectSnapshot) => {
-      setDispatchBusy(true);
-      try {
-        const created = await paseo.projects.ref(project.ref).createWorkspace({
-          source: { kind: "directory", path: project.rootPath },
-          title: item.title,
-        });
-        await upsertAgenda({
-          id: item.id,
-          title: item.title,
-          kind: "agent",
-          status: "in_progress",
-          workspaceId: created.id,
-        });
-        setDispatchingItemId(null);
-        showToast(`已为「${item.title}」创建任务工作区`);
-        openWorkspaceById(created.id);
-      } catch (e) {
-        showToast(e instanceof Error ? e.message : String(e));
-      } finally {
-        setDispatchBusy(false);
-      }
-    },
-    [openWorkspaceById, paseo, showToast, upsertAgenda],
-  );
-
-  const todayAgenda = useMemo(() => {
-    const now = new Date(agendaClock);
-    const runningIds = new Set(runningLeaders.map((leader) => leader.workspaceId));
-    return (agenda?.items ?? [])
-      .filter((item) => item.status !== "done" && item.bucket !== "memo")
-      .map((item) => {
-        const due = item.dueLabel.trim();
-        const badge = extractAgendaTimeBadge(due || item.title, now);
-        const timeDisplay = due || badge?.label || "";
-        const timeUrgent = badge?.urgent ?? false;
-        const linkedRunning = !!item.workspaceId && runningIds.has(item.workspaceId);
-        const priority = timeUrgent ? 0 : timeDisplay ? 1 : linkedRunning ? 2 : 3;
-        return { item, timeDisplay, timeUrgent, linkedRunning, priority };
-      })
-      .sort((a, b) => a.priority - b.priority || b.item.updatedAt.localeCompare(a.item.updatedAt));
-  }, [agenda, agendaClock, runningLeaders]);
-
-  const todayCount = todayAgenda.filter(({ item }) => !celebratingIds.has(item.id)).length;
-  const todayDoneItems = useMemo(() => {
-    const midnight = new Date(agendaClock);
-    midnight.setHours(0, 0, 0, 0);
-    const tomorrow = new Date(midnight);
-    tomorrow.setDate(tomorrow.getDate() + 1);
-    return (agenda?.items ?? [])
-      .flatMap((item) => {
-        if (item.bucket !== "today" || item.status !== "done" || !item.completedAt) return [];
-        const time = Date.parse(item.completedAt);
-        return time >= midnight.getTime() && time < tomorrow.getTime() ? [{ item, time }] : [];
-      })
-      .sort((a, b) => b.time - a.time);
-  }, [agenda, agendaClock]);
-
-  useEffect(() => {
-    if (!agenda) return;
-    const previous = previousTodayDoneIds.current;
-    previousTodayDoneIds.current = new Set(todayDoneItems.map(({ item }) => item.id));
-    if (todayDoneItems.length === 0) setTodayDoneOpen(false);
-    if (!previous || !todayDoneItems.some(({ item }) => !previous.has(item.id))) return;
-    agendaBadgeScale.stopAnimation();
-    agendaBadgeScale.setValue(1);
-    Animated.sequence([
-      Animated.timing(agendaBadgeScale, { toValue: 1.16, duration: 105, useNativeDriver: false }),
-      Animated.timing(agendaBadgeScale, { toValue: 1, duration: 145, useNativeDriver: false }),
-    ]).start();
-  }, [agenda, agendaBadgeScale, todayDoneItems]);
-
-  const closeAgenda = async () => {
-    if (!((await todoDocRef.current?.flush()) ?? true)) return;
-    if (!(await closeMemo())) return;
-    setLeftAgendaOpen(false);
-  };
+  const plansVisible = leftTab === "todo" && showLeftAgenda && !lightbox && !memoryOpen && (!isDock || dockVisible);
+  const compactTabs = (singlePane ? screenWidth : paneWidths.left) < 260;
   const agendaPanel = (
     <View
       testID="secretary-agenda-pane"
       style={[
-        useMobilePager || isDock
+        singlePane
           ? styles.fullWidthPane
           : [styles.leftAgendaPane, { width: paneWidths.left }],
         { backgroundColor: theme.colors.surface0, borderRightColor: theme.colors.border },
+        !showLeftAgenda && styles.hiddenPane,
       ]}
     >
       <View style={[styles.leftAgendaHeader, { borderBottomColor: theme.colors.border }]}>
         <View accessibilityRole="tablist" style={styles.leftAgendaTitleRow}>
           {([
-            { tab: "todo", label: "待办", count: todoOpenCount },
+            { tab: "todo", label: "待办与计划", count: todoOpenCount },
             { tab: "notes", label: "随记", count: memoDocs?.length ?? 0 },
           ] as const).map(({ tab, label, count }) => {
             const selected = leftTab === tab;
@@ -2844,17 +1706,10 @@ export function SecretaryScreen({ theme, navigation, variant = "screen", dockVis
                 accessibilityLabel={label}
                 accessibilityState={{ selected }}
                 aria-selected={selected}
-                onPress={async () => {
-                  if (selected) return;
-                  if (leftTab === "todo") {
-                    if (!((await todoDocRef.current?.flush()) ?? true)) return;
-                  } else if (!(await closeMemo())) {
-                    return;
-                  }
-                  setLeftTab(tab);
-                }}
+                onPress={() => void selectLeftTab(tab)}
                 style={[
                   styles.agendaTab,
+                  compactTabs && { paddingHorizontal: 4 },
                   { backgroundColor: selected ? theme.colors.surface2 : "transparent" },
                 ]}
               >
@@ -2867,9 +1722,9 @@ export function SecretaryScreen({ theme, navigation, variant = "screen", dockVis
                 ]}>
                   {label}
                 </Text>
-                {count > 0 ? (
+                {!compactTabs && count > 0 ? (
                   <Text style={[styles.leftAgendaCountText, { color: theme.colors.foregroundMuted }]}>
-                    {count}
+                    {count > 99 ? "99+" : count}
                   </Text>
                 ) : null}
               </Pressable>
@@ -2877,11 +1732,21 @@ export function SecretaryScreen({ theme, navigation, variant = "screen", dockVis
           })}
         </View>
         <View style={styles.agendaHeaderActions}>
-          {!useMobilePager && !isDock ? (
-            <Pressable accessibilityRole="button" accessibilityLabel="关闭待办面板" onPress={closeAgenda} hitSlop={8}>
-              <Text style={[styles.rightPaneClose, { color: theme.colors.foregroundMuted }]}>×</Text>
-            </Pressable>
-          ) : null}
+          {singlePane && <Pressable testID="secretary-agenda-memory" accessibilityRole="button" accessibilityLabel="秘书记忆"
+            onPress={() => setMemoryOpen(true)} style={{ padding: 5 }}>
+            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>记忆</Text>
+          </Pressable>}
+          <Pressable
+            testID={singlePane ? "secretary-back-to-chat" : "secretary-close-agenda"}
+            accessibilityRole="button"
+            accessibilityLabel={singlePane ? "返回会话" : "收起待办与计划"}
+            onPress={closeAgenda}
+            hitSlop={8}
+          >
+            <Text style={[styles.leftAgendaHeading, { color: theme.colors.foregroundMuted }]}>
+              {singlePane ? "‹ 会话" : "×"}
+            </Text>
+          </Pressable>
         </View>
       </View>
 
@@ -2897,6 +1762,12 @@ export function SecretaryScreen({ theme, navigation, variant = "screen", dockVis
           onPreviewImage={openLightbox}
         />
       </View>
+      {plansVisible ? (
+        <View testID="secretary-work-plans" style={[styles.plansSection, { borderTopColor: theme.colors.border }]}>
+          <Text accessibilityRole="header" style={[styles.plansHeading, { color: theme.colors.foreground }]}>工作计划</Text>
+          <SecretaryPlansPanel theme={theme} />
+        </View>
+      ) : null}
       <View style={[styles.memoLibrarySlot, leftTab !== "notes" && styles.hiddenPane]}>
         <MemoLibraryView
           ref={memoLibrary}
@@ -2909,96 +1780,6 @@ export function SecretaryScreen({ theme, navigation, variant = "screen", dockVis
     </View>
   );
 
-  const mapPanel = (
-    <RightProgressMapPane
-      leaderRoster={mapRoster}
-      activeEntry={activeMapEntry}
-      runningLeaderCount={runningRosterCount}
-      onSelectWsId={selectMapLeader}
-      onError={showToast}
-      onOpenWorkspace={openWorkspaceById}
-      onReviewed={() => void refreshFeed(true)}
-      onClose={useMobilePager ? undefined : useTabletSplit ? () => setTabletView("feed") : () => setRightMapOpen(false)}
-      fullWidth={useMobilePager || useTabletSplit}
-      paneWidth={paneWidths.right}
-      theme={theme}
-    />
-  );
-
-  const renderPanes = (chatPanel: React.ReactNode) => useMobilePager ? (
-    <ScrollView
-      ref={pagerRef}
-      testID="secretary-mobile-pager"
-      horizontal
-      pagingEnabled
-      showsHorizontalScrollIndicator={false}
-      keyboardShouldPersistTaps="handled"
-      nestedScrollEnabled
-      contentOffset={initialPagerOffset.current}
-      onScroll={handlePagerScroll}
-      scrollEventThrottle={16}
-      style={styles.mobilePager}
-    >
-      {[agendaPanel, chatPanel, mapPanel].map((panel, index) => (
-        <View
-          key={secretaryPageModes[index]}
-          testID={`secretary-mobile-page-${index}`}
-          style={[styles.mobilePagerPage, { width: pageWidth }]}
-        >
-          {panel}
-        </View>
-      ))}
-    </ScrollView>
-  ) : (
-    <View style={styles.splitBody}>
-      {showLeftAgenda ? agendaPanel : null}
-      {chatPanel}
-      {showSplitMap || viewMode === "map" ? mapPanel : null}
-      {showLeftAgenda && divider("left")}
-      {showSplitMap && divider("right")}
-    </View>
-  );
-
-  const showOuterMemoryBar = !isDock && useMobilePager || (useTabletSplit && viewMode === "map");
-  const memoryButton = (
-    <Pressable
-      testID="secretary-memory-trigger"
-      accessibilityRole="button"
-      accessibilityLabel="秘书记忆"
-      accessibilityState={{ expanded: memoryOpen }}
-      onPress={() => setMemoryOpen(true)}
-      onHoverIn={() => setMemoryButtonHovered(true)}
-      onHoverOut={() => setMemoryButtonHovered(false)}
-      style={({ pressed }) => [
-        styles.memoryTrigger,
-        { backgroundColor: memoryOpen || pressed || memoryButtonHovered ? theme.colors.surface2 : "transparent" },
-      ]}
-    >
-      <PluginUi.Icon
-        name="Brain"
-        size={16}
-        color={memoryOpen ? theme.colors.foreground : theme.colors.foregroundMuted}
-      />
-    </Pressable>
-  );
-  const unreadButton = unreadCount > 0 ? (
-    <Pressable
-      accessibilityRole="button"
-      onPress={() => {
-        if (useMobilePager && mobilePageIndex !== 1) scrollToMobilePage(1);
-        if (useTabletSplit && viewMode === "map") setTabletView("feed");
-        scrollFeedToEnd(true);
-      }}
-      style={({ pressed }) => [
-        styles.flatToggleBtn,
-        { backgroundColor: pressed ? theme.colors.surface2 : "transparent" },
-      ]}
-    >
-      <Text numberOfLines={1} style={[styles.flatToggleText, { color: theme.colors.accent, fontWeight: "500" }]}>
-        未处理 {unreadCount}
-      </Text>
-    </Pressable>
-  ) : null;
   const historyActions = readCount > 0 ? (
     <>
       <Pressable accessibilityRole="button" onPress={() => setShowProcessed(value => !value)} style={styles.flatToggleBtn}>
@@ -3014,7 +1795,6 @@ export function SecretaryScreen({ theme, navigation, variant = "screen", dockVis
     </>
   ) : null;
   const currentLeaderCardIndex = focusedFeedCardId ? leaderCardIds.indexOf(focusedFeedCardId) : -1;
-  const showLeaderShortcutHint = Platform.OS === "web" && !useMobilePager;
   const leaderCardData = (workspaceId: string) => Platform.OS === "web" ? {
     dataSet: {
       leaderCardWs: workspaceId,
@@ -3036,7 +1816,6 @@ export function SecretaryScreen({ theme, navigation, variant = "screen", dockVis
     <View
       onLayout={({ nativeEvent }) => {
         setScreenWidth(nativeEvent.layout.width);
-        setScreenHeight(nativeEvent.layout.height);
       }}
       style={[styles.screenRoot, { backgroundColor: theme.colors.surface0 }]}
     >
@@ -3055,92 +1834,30 @@ export function SecretaryScreen({ theme, navigation, variant = "screen", dockVis
         </View>
       ) : null}
 
-      {showOuterMemoryBar ? (
-        <View style={[styles.centerMiniTopBar, styles.outerMemoryBar]}>
-          {unreadButton}
-          {historyActions}
-          {memoryButton}
-        </View>
-      ) : null}
-
-      {renderPanes(
+      <View style={styles.splitBody}>
+        {agendaPanel}
         <View
           testID="secretary-chat-pane"
-          style={[styles.feedContainer, useTabletSplit && viewMode === "map" && styles.hiddenPane]}
+          style={[styles.feedContainer, !chatVisible && styles.hiddenPane]}
         >
-          {isDock ? (
-            <SecretaryDockToolbar
-              theme={theme}
-              width={screenWidth}
-              height={screenHeight}
-              todoOpenCount={todoOpenCount}
-              unreadCount={unreadCount}
-              onScrollToUnread={() => scrollFeedToEnd(true)}
-              historyActions={historyActions}
-              onOpenMemory={() => setMemoryOpen(true)}
-              shortcutHint={
-                dockShortcutsBlocked || leaderCardIds.length === 0
-                  ? null
-                  : currentLeaderCardIndex >= 0
-                    ? `${currentLeaderCardIndex + 1}/${leaderCardIds.length} · ⌥↑↓ 上一条/下一条 Leader`
-                    : "⌥↑↓ 上一条/下一条 Leader"
-              }
-              agendaPanel={agendaPanel}
-            />
-          ) : !showOuterMemoryBar ? (
-            <View style={styles.centerMiniTopBar}>
-              <View style={styles.centerMiniLeft}>
-                {historyActions}
-                {!showLeftAgenda ? (
-                  <Pressable
-                    accessibilityLabel="切换待办面板 (⌘⇧M)"
-                    onPress={() => setLeftAgendaOpen(true)}
-                    style={({ pressed }) => [
-                      styles.flatToggleBtn,
-                      { backgroundColor: pressed ? theme.colors.surface2 : "transparent" },
-                    ]}
-                  >
-                    <Text style={[styles.flatToggleText, { color: theme.colors.foregroundMuted }]}>
-                      待办{todoOpenCount > 0 ? ` ${todoOpenCount}` : ""}
-                    </Text>
-                  </Pressable>
-                ) : null}
-              </View>
-
-              <View style={styles.centerMiniRight}>
-                {showLeaderShortcutHint ? (
-                  <Text
-                    testID="secretary-leader-shortcut-hint"
-                    accessibilityLabel="上一条或下一条 Leader 消息：Option（或 Alt）加上、下方向键"
-                    numberOfLines={1}
-                    style={[styles.leaderShortcutHint, { color: theme.colors.foregroundMuted }]}
-                  >
-                    {leaderCardIds.length > 0 && currentLeaderCardIndex >= 0
-                      ? `${currentLeaderCardIndex + 1}/${leaderCardIds.length} · ⌥↑↓`
-                      : "⌥↑↓"}
-                  </Text>
-                ) : null}
-                {unreadButton}
-                {useTabletSplit || (!rightMapOpen && mapRoster.length > 0) ? (
-                  <Pressable
-                    onPress={() => {
-                      if (useTabletSplit) setTabletView("map");
-                      else setRightMapOpen(true);
-                    }}
-                    style={({ pressed }) => [
-                      styles.flatToggleBtn,
-                      { backgroundColor: pressed ? theme.colors.surface2 : "transparent" },
-                    ]}
-                  >
-                    <Text style={[styles.flatToggleText, { color: theme.colors.foregroundMuted }]}>
-                      进展图{runningRosterCount > 0 ? ` · ${runningRosterCount}` : ""}
-                    </Text>
-                  </Pressable>
-                ) : null}
-                {memoryButton}
-              </View>
-            </View>
-          ) : null}
+          <SecretaryDockToolbar
+            theme={theme}
+            agendaOpen={showLeftAgenda}
+            onToggleAgenda={showLeftAgenda ? closeAgenda : showAgenda}
+            onOpenRoom={onOpenRoom}
+            todoOpenCount={todoOpenCount}
+            unreadCount={unreadCount}
+            onScrollToUnread={() => scrollFeedToEnd(true)}
+            historyActions={historyActions}
+            onOpenMemory={() => setMemoryOpen(true)}
+            shortcutHint={
+              dockShortcutsBlocked || leaderCardIds.length === 0
+                ? null
+                : currentLeaderCardIndex >= 0
+                  ? `${currentLeaderCardIndex + 1}/${leaderCardIds.length} · ⌥↑↓ 上一条/下一条 Leader`
+                  : "⌥↑↓ 上一条/下一条 Leader"
+            }
+          />
 
           <ScrollView
             ref={feedScrollRef}
@@ -3159,8 +1876,8 @@ export function SecretaryScreen({ theme, navigation, variant = "screen", dockVis
                 overscrollBehaviorY: "contain",
                 // Reordering a Leader must not let browser anchoring impersonate user scrolling.
                 overflowAnchor: "none",
-                touchAction: useMobilePager ? "auto" : "pan-y",
-                overscrollBehaviorX: useMobilePager ? "auto" : "contain",
+                touchAction: "auto",
+                overscrollBehaviorX: "auto",
               } as never,
             ]}
             contentContainerStyle={styles.scrollContentCenter}
@@ -3276,7 +1993,7 @@ export function SecretaryScreen({ theme, navigation, variant = "screen", dockVis
                               <Pressable
                                 accessibilityRole="button"
                                 testID="route-pill-leader"
-                                onPress={() => focusMapWorkspace(phase.targetWorkspaceId)}
+                                onPress={() => openWorkspaceById(phase.targetWorkspaceId)}
                                 style={({ pressed }) => [
                                   styles.routePill,
                                   {
@@ -3385,7 +2102,7 @@ export function SecretaryScreen({ theme, navigation, variant = "screen", dockVis
                           <Pressable
                             accessibilityRole="button"
                             testID="route-pill-leader"
-                            onPress={() => focusMapWorkspace(r.targetWorkspaceId)}
+                            onPress={() => openWorkspaceById(r.targetWorkspaceId)}
                             style={({ pressed }) => [
                               styles.routePill,
                               {
@@ -3527,6 +2244,8 @@ export function SecretaryScreen({ theme, navigation, variant = "screen", dockVis
                   // Leader notification block
                   const item = entry.item;
                   const meta = inboxKindMeta(item.kind, theme, leaderSlate);
+                  const canReview = item.kind === "pending_review" || !!item.plan || reviewWorkspaces.has(item.workspaceId);
+                  const reviewing = reviewWorkspaceId === item.workspaceId;
                   const isQuotingThis = replyTargetState.mode === "leader_pinned" && replyTargetState.pinnedWorkspaceId === item.workspaceId;
                   const timeStr = formatShortTime(item.updatedAt);
                   const hasQuestions = !!item.questionCards?.length;
@@ -3610,7 +2329,6 @@ export function SecretaryScreen({ theme, navigation, variant = "screen", dockVis
                     );
                   }
 
-                  const flippable = Boolean(item.plan || rosterPlanIds.has(item.workspaceId));
                   return (
                     <View
                       key={entry.key}
@@ -3626,140 +2344,132 @@ export function SecretaryScreen({ theme, navigation, variant = "screen", dockVis
                         },
                       ]}
                     >
-                      <LeaderCardFlip
-                        flippable={flippable}
-                        feed={feedHandle}
-                        renderMap={() => (
-                          <TaskRouteView
-                            embedded
-                            workspaceId={item.workspaceId}
-                            theme={theme}
-                            onReviewed={() => void refreshFeed(true)}
-                          />
-                        )}
-                        renderHeader={(face, toggleFace) => (
+                      <Pressable
+                        accessibilityRole="button"
+                        accessibilityLabel={`打开工作区 ${item.workspaceTitle}`}
+                        onPress={() => openWorkspaceById(item.workspaceId)}
+                        testID="secretary-leader-header"
+                        style={[
+                          styles.leaderHeader,
+                          { backgroundColor: leaderSlate.header, borderBottomColor: leaderSlate.border },
+                        ]}
+                      >
+                        <View style={styles.leaderIdentity}>
                           <View
-                            testID="secretary-leader-header"
                             style={[
-                              styles.leaderHeader,
-                              { backgroundColor: leaderSlate.header, borderBottomColor: leaderSlate.border },
+                              styles.leaderAvatar,
+                              { backgroundColor: leaderSlate.mark, borderColor: leaderSlate.border },
                             ]}
                           >
-                            <View style={styles.leaderIdentity}>
-                              <View
-                                style={[
-                                  styles.leaderAvatar,
-                                  { backgroundColor: leaderSlate.mark, borderColor: leaderSlate.border },
-                                ]}
-                              >
-                                <Text style={[styles.leaderAvatarChar, { color: leaderSlate.text }]}>
-                                  {item.workspaceTitle.slice(0, 1).toUpperCase()}
-                                </Text>
-                              </View>
-
-                              <Text
-                                numberOfLines={1}
-                                style={[styles.senderName, styles.leaderName, { color: theme.colors.foreground }]}
-                              >
-                                {item.workspaceTitle}
-                              </Text>
-
-                              <View
-                                style={[
-                                  styles.kindPill,
-                                  { borderColor: item.kind === "attention" ? leaderSlate.border : theme.colors.border },
-                                ]}
-                              >
-                                <View
-                                  pointerEvents="none"
-                                  style={[styles.kindPillTint, { backgroundColor: meta.tint }]}
-                                />
-                                <Text
-                                  style={[
-                                    styles.kindPillText,
-                                    { color: item.kind === "attention" ? leaderSlate.text : theme.colors.foreground },
-                                  ]}
-                                >
-                                  {meta.label}
-                                </Text>
-                              </View>
-
-                              {timeStr ? (
-                                <Text style={[styles.senderMeta, { color: theme.colors.foregroundMuted }]}>
-                                  {timeStr}
-                                </Text>
-                              ) : null}
-
-                              {flippable ? (
-                                <FaceDots face={face} active={leaderSlate.text} idle={theme.colors.border} onToggle={toggleFace} />
-                              ) : null}
-                            </View>
+                            <Text style={[styles.leaderAvatarChar, { color: leaderSlate.text }]}>
+                              {item.workspaceTitle.slice(0, 1).toUpperCase()}
+                            </Text>
                           </View>
-                        )}
-                      >
-                          {item.lastUserMessage || leaderReply ? (
-                            <View style={styles.leaderMessageBody}>
-                              {item.lastUserMessage ? (
-                                <View
-                                  style={[
-                                    styles.quoteAnchor,
-                                    {
-                                      backgroundColor: theme.colors.surface2,
-                                      borderLeftColor: theme.colors.statusSuccess,
-                                    },
-                                  ]}
-                                >
-                                  <Text
-                                    numberOfLines={4}
-                                    style={[styles.quoteAnchorText, { color: theme.colors.foreground }]}
-                                  >
-                                    <Text style={styles.quoteAnchorLabel}>你：</Text>{item.lastUserMessage}
-                                  </Text>
-                                </View>
-                              ) : null}
 
-                              {leaderReply ? (
-                                <LeaderTurnView
-                                  item={item}
-                                  theme={theme}
-                                  onPreviewImage={openLightbox}
-                                  onLinkPress={(href) => openFilePreview(
-                                    href,
-                                    { id: item.workspaceId, directory: item.workspaceDirectory },
-                                    { layoutFor: resolveWorkspaceLayout, openWorkspace: openWorkspaceById },
-                                  )}
-                                  renderText={(text) => (
-                                    <ChatRichText
-                                      text={text}
-                                      agentId={item.agentId}
-                                      theme={theme}
-                                      onSend={item.agentId && !sending ? (reply) => handleInlineSend(reply, item) : undefined}
-                                    />
-                                  )}
-                                />
-                              ) : null}
+                          <Text
+                            numberOfLines={1}
+                            style={[styles.senderName, styles.leaderName, { color: theme.colors.foreground }]}
+                          >
+                            {item.workspaceTitle}
+                          </Text>
+
+                          <View
+                            style={[
+                              styles.kindPill,
+                              { borderColor: item.kind === "attention" ? leaderSlate.border : theme.colors.border },
+                            ]}
+                          >
+                            <View
+                              pointerEvents="none"
+                              style={[styles.kindPillTint, { backgroundColor: meta.tint }]}
+                            />
+                            <Text
+                              style={[
+                                styles.kindPillText,
+                                { color: item.kind === "attention" ? leaderSlate.text : theme.colors.foreground },
+                              ]}
+                            >
+                              {meta.label}
+                            </Text>
+                          </View>
+
+                          {timeStr ? (
+                            <Text style={[styles.senderMeta, { color: theme.colors.foregroundMuted }]}>
+                              {timeStr}
+                            </Text>
+                          ) : null}
+                        </View>
+                      </Pressable>
+                      {item.lastUserMessage || leaderReply ? (
+                        <View style={styles.leaderMessageBody}>
+                          {item.lastUserMessage ? (
+                            <View
+                              style={[
+                                styles.quoteAnchor,
+                                {
+                                  backgroundColor: theme.colors.surface2,
+                                  borderLeftColor: theme.colors.statusSuccess,
+                                },
+                              ]}
+                            >
+                              <Text
+                                numberOfLines={4}
+                                style={[styles.quoteAnchorText, { color: theme.colors.foreground }]}
+                              >
+                                <Text style={styles.quoteAnchorLabel}>你：</Text>{item.lastUserMessage}
+                              </Text>
                             </View>
                           ) : null}
 
-                          {item.questionCards?.map(card => (
-                            <SecretaryQuestionCard
-                              key={JSON.stringify([card.agentId, card.requestId, card.version])}
-                              card={card}
+                          {leaderReply ? (
+                            <LeaderTurnView
+                              item={item}
                               theme={theme}
-                              onRespond={async (answers) => {
-                                try {
-                                  await respondQuestion({
-                                    workspaceId: item.workspaceId, agentId: card.agentId,
-                                    requestId: card.requestId, version: card.version, answers,
-                                  });
-                                } finally {
-                                  await refreshFeed(true);
-                                }
-                              }}
+                              onPreviewImage={openLightbox}
+                              onLinkPress={(href) => openFilePreview(
+                                href,
+                                { id: item.workspaceId, directory: item.workspaceDirectory },
+                                { layoutFor: resolveWorkspaceLayout, openWorkspace: openWorkspaceById },
+                              )}
+                              renderText={(text) => (
+                                <ChatRichText
+                                  text={text}
+                                  agentId={item.agentId}
+                                  theme={theme}
+                                  onSend={item.agentId && !sending ? (reply) => handleInlineSend(reply, item) : undefined}
+                                />
+                              )}
                             />
-                          ))}
+                          ) : null}
+                        </View>
+                      ) : null}
 
-                      </LeaderCardFlip>
+                      {item.questionCards?.map(card => (
+                        <SecretaryQuestionCard
+                          key={JSON.stringify([card.agentId, card.requestId, card.version])}
+                          card={card}
+                          theme={theme}
+                          onRespond={async (answers) => {
+                            try {
+                              await respondQuestion({
+                                workspaceId: item.workspaceId, agentId: card.agentId,
+                                requestId: card.requestId, version: card.version, answers,
+                              });
+                            } finally {
+                              await refreshFeed(true);
+                            }
+                          }}
+                        />
+                      ))}
+
+                      {/* Load the read-only map only while its report is expanded. */}
+                      {reviewing ? (
+                        <TaskRouteView
+                          embedded
+                          workspaceId={item.workspaceId}
+                          theme={theme}
+                        />
+                      ) : null}
                       <View
                         testID="secretary-leader-footer"
                         style={[styles.leaderFooter, { borderTopColor: leaderSlate.border }]}
@@ -3770,35 +2480,16 @@ export function SecretaryScreen({ theme, navigation, variant = "screen", dockVis
                           </Text>
                         ) : null}
 
-                        {!isDock && (item.plan || rosterPlanIds.has(item.workspaceId)) ? (
+                        {canReview || reviewing ? (
                           <Pressable
+                            testID="secretary-review-toggle"
                             accessibilityRole="button"
-                            onPress={() => {
-                              focusMapWorkspace(item.workspaceId);
-                            }}
-                            style={[
-                              styles.inlineActionBtn,
-                              {
-                                backgroundColor:
-                                  showSplitMap &&
-                                  activeMapEntry?.workspaceId === item.workspaceId
-                                    ? theme.colors.surface2
-                                    : "transparent",
-                                borderColor:
-                                  showSplitMap &&
-                                  activeMapEntry?.workspaceId === item.workspaceId
-                                    ? theme.colors.accent
-                                    : theme.colors.border,
-                              },
-                            ]}
+                            accessibilityState={{ expanded: reviewing }}
+                            onPress={() => setReviewWorkspaceId(reviewing ? null : item.workspaceId)}
+                            style={[styles.inlineActionBtn, { borderColor: theme.colors.border }]}
                           >
-                            <Text
-                              style={[
-                                styles.inlineActionText,
-                                { color: theme.colors.foregroundMuted },
-                              ]}
-                            >
-                              进展图
+                            <Text style={[styles.inlineActionText, { color: theme.colors.accent }]}>
+                              {reviewing ? "收起报告" : "验收报告"}
                             </Text>
                           </Pressable>
                         ) : null}
@@ -3891,7 +2582,7 @@ export function SecretaryScreen({ theme, navigation, variant = "screen", dockVis
                     ? currentModel.profileName
                     : activeModelObj?.label || currentModel.model || currentModel.provider
                   : "选择模型";
-                const composerPlaceholder = quoteTarget
+                const composerPlaceholder = targetUnavailable ? "等待 Leader 可用后发送…" : quoteTarget
                   ? isCompact
                     ? `回复「${quoteTarget.workspaceTitle}」…`
                     : `回复「${quoteTarget.workspaceTitle}」，按 Esc 切回秘书，支持 ⌘V 粘贴图片...`
@@ -4493,7 +3184,15 @@ export function SecretaryScreen({ theme, navigation, variant = "screen", dockVis
                         },
                       ]}
                     >
-                      {quoteTarget ? (
+                      {drafts.previous && !composerText && !pastedImages.length ? (
+                        <Pressable accessibilityRole="button" onPress={() => {
+                          loadDraft(drafts.restore());
+                          focusComposer();
+                        }} style={styles.flatToggleBtn}>
+                          <Text style={[styles.flatToggleText, { color: theme.colors.accent }]}>恢复上一份草稿</Text>
+                        </Pressable>
+                      ) : null}
+                      {quoteTargetWsId ? (
                         <View
                           testID="secretary-reply-target"
                           style={[
@@ -4509,7 +3208,7 @@ export function SecretaryScreen({ theme, navigation, variant = "screen", dockVis
                             numberOfLines={1}
                             style={[styles.replyTargetTitle, { color: theme.colors.foreground }]}
                           >
-                            {quoteTarget.workspaceTitle}
+                            {quoteTarget?.workspaceTitle ?? "Leader 暂不可用，等待连接或取消 @"}
                           </Text>
                           <Pressable
                             testID="secretary-reply-target-dismiss"
@@ -4586,7 +3285,7 @@ export function SecretaryScreen({ theme, navigation, variant = "screen", dockVis
                         testID="secretary-composer-input"
                         {...(Platform.OS === "web" ? { dataSet: { secretaryComposer: "true" } } : {})}
                         ref={composerInputRef}
-                        autoFocus={!useMobilePager && !isDock}
+                        autoFocus={!singlePane}
                         multiline
                         value={composerText}
                         onChangeText={(value) => {
@@ -4641,7 +3340,7 @@ export function SecretaryScreen({ theme, navigation, variant = "screen", dockVis
                               return;
                             }
                           }
-                          if (ne.key === "Escape" && !composerText && quoteTarget) {
+                          if (ne.key === "Escape" && !composerText && quoteTargetWsId) {
                             handleDismissReplyTarget();
                             return;
                           }
@@ -4785,7 +3484,7 @@ export function SecretaryScreen({ theme, navigation, variant = "screen", dockVis
                         <View style={styles.nativeToolbarRight}>
                           <Pressable
                             testID="secretary-composer-send"
-                            disabled={sending || (!composerText.trim() && pastedImages.length === 0)}
+                            disabled={targetUnavailable || sending || (!composerText.trim() && pastedImages.length === 0)}
                             onPress={() => void handleSend()}
                             accessibilityLabel="发送"
                             style={({ pressed }) => [
@@ -4793,7 +3492,7 @@ export function SecretaryScreen({ theme, navigation, variant = "screen", dockVis
                               {
                                 backgroundColor: theme.colors.accent,
                                 opacity:
-                                  sending || (!composerText.trim() && pastedImages.length === 0)
+                                  targetUnavailable || sending || (!composerText.trim() && pastedImages.length === 0)
                                     ? 0.32
                                     : pressed
                                       ? 0.75
@@ -4826,12 +3525,16 @@ export function SecretaryScreen({ theme, navigation, variant = "screen", dockVis
             </View>
           </View>
         </View>
-      )}
+        {showLeftAgenda && !singlePane && divider("left")}
+      </View>
 
       {lightbox ? (
         <ImageLightbox state={lightbox} onChange={setLightbox} onClose={() => setLightbox(null)} />
       ) : null}
-      <MemoryDrawer open={memoryOpen} theme={theme} onClose={() => setMemoryOpen(false)} />
+      <MemoryDrawer open={memoryOpen} theme={theme}
+        context={replyTargetState.mode === "leader_pinned" && replyTargetState.pinnedWorkspaceId
+          ? { workspaceId: replyTargetState.pinnedWorkspaceId }
+          : reviewWorkspaceId ? { workspaceId: reviewWorkspaceId } : undefined} onClose={() => setMemoryOpen(false)} />
     </View>
   );
 }
@@ -5363,25 +4066,6 @@ const styles = StyleSheet.create({
   hiddenPane: {
     display: "none",
   },
-  mobilePager: {
-    flex: 1,
-    minHeight: 0,
-    minWidth: 0,
-    ...(Platform.OS === "web" ? ({
-      scrollSnapType: "x mandatory",
-      overscrollBehaviorX: "contain",
-      WebkitOverflowScrolling: "touch",
-    } as object) : {}),
-  },
-  mobilePagerPage: {
-    height: "100%",
-    flexShrink: 0,
-    minHeight: 0,
-    ...(Platform.OS === "web" ? ({
-      scrollSnapAlign: "start",
-      scrollSnapStop: "always",
-    } as object) : {}),
-  },
   removeX: {
     fontSize: 16,
     lineHeight: 16,
@@ -5443,69 +4127,6 @@ const styles = StyleSheet.create({
   lightboxHint: {
     color: "rgba(255, 255, 255, 0.65)",
     fontSize: 11.5,
-  },
-  // ─── Right Dedicated Progress Map Split Pane ──────────────────────────────
-  rightPane: {
-    borderLeftWidth: 1,
-    minHeight: 0,
-  },
-  rightPaneHeader: {
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "space-between",
-    paddingHorizontal: 14,
-    paddingVertical: 10,
-    borderBottomWidth: StyleSheet.hairlineWidth,
-  },
-  rightPaneTitleRow: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 7,
-  },
-  rightPaneTitle: {
-    fontSize: 13,
-    fontWeight: "700",
-  },
-  rightPaneCount: {
-    fontSize: 11.5,
-  },
-  rightPaneHeaderActions: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 10,
-  },
-  rightPaneClose: {
-    fontSize: 17,
-    lineHeight: 17,
-    paddingHorizontal: 2,
-  },
-  rightPaneTabs: {
-    flexDirection: "row",
-    flexWrap: "wrap",
-    gap: 6,
-    paddingHorizontal: 12,
-    paddingVertical: 8,
-    borderBottomWidth: StyleSheet.hairlineWidth,
-  },
-  rightPaneTabPill: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 5,
-    paddingHorizontal: 8,
-    paddingVertical: 3.5,
-    borderRadius: 6,
-    borderWidth: 1,
-    maxWidth: 168,
-  },
-  rightPaneTabText: {
-    fontSize: 11,
-    fontWeight: "500",
-  },
-  rightPaneEmpty: {
-    flex: 1,
-    alignItems: "center",
-    justifyContent: "center",
-    padding: 24,
   },
   composerMetaRow: {
     flexDirection: "row",
@@ -6019,6 +4640,8 @@ const styles = StyleSheet.create({
     marginVertical: 3,
   },
   memoLibrarySlot: { flex: 1, minHeight: 0 },
+  plansSection: { flex: 0.85, minHeight: 0, borderTopWidth: 1 },
+  plansHeading: { paddingHorizontal: 14, paddingTop: 12, fontSize: 13, fontWeight: "600" },
   agendaMemoRef: {
     alignSelf: "flex-start",
     marginLeft: 25,
@@ -6245,228 +4868,6 @@ const styles = StyleSheet.create({
   },
   flatToggleText: {
     fontSize: 12,
-  },
-  centerMiniTopBar: {
-    height: 36,
-    paddingHorizontal: 14,
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "space-between",
-    gap: 8,
-  },
-  outerMemoryBar: {
-    justifyContent: "flex-end",
-    gap: 2,
-  },
-  memoryTrigger: {
-    width: 32,
-    height: 32,
-    borderRadius: 7,
-    flexShrink: 0,
-    alignItems: "center",
-    justifyContent: "center",
-  },
-  centerMiniLeft: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 8,
-  },
-  centerUnreadBadge: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 5,
-    paddingHorizontal: 8,
-    paddingVertical: 3,
-    borderRadius: 999,
-  },
-  centerUnreadDot: {
-    width: 6,
-    height: 6,
-    borderRadius: 999,
-    backgroundColor: "#d97706",
-  },
-  centerUnreadText: {
-    fontSize: 12,
-    fontWeight: "600",
-    color: "#b45309",
-  },
-  centerClearText: {
-    fontSize: 12,
-    fontWeight: "500",
-  },
-  centerMiniRight: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 2,
-    flexShrink: 0,
-  },
-  leaderShortcutHint: {
-    fontSize: 11,
-    paddingHorizontal: 6,
-  },
-  rosterIndicator: {
-    width: ORBIT_SIZE,
-    height: ORBIT_SIZE,
-    alignItems: "center",
-    justifyContent: "center",
-    flexShrink: 0,
-  },
-  orbitTrack: {
-    position: "absolute",
-    width: ORBIT_TRACK_RADIUS * 2,
-    height: ORBIT_TRACK_RADIUS * 2,
-    left: ORBIT_CENTER - ORBIT_TRACK_RADIUS,
-    top: ORBIT_CENTER - ORBIT_TRACK_RADIUS,
-    borderRadius: ORBIT_TRACK_RADIUS,
-    borderWidth: ORBIT_TRACK_WIDTH,
-    borderColor: "rgba(59, 130, 246, 0.22)",
-  },
-  orbitCore: {
-    width: 4,
-    height: 4,
-    borderRadius: 2,
-  },
-  orbitSatellite: {
-    position: "absolute",
-    width: ORBIT_SATELLITE_SIZE,
-    height: ORBIT_SATELLITE_SIZE,
-    borderRadius: ORBIT_SATELLITE_SIZE / 2,
-  },
-  rightLiveBadge: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 5,
-    paddingHorizontal: 7,
-    paddingVertical: 2,
-    borderRadius: 999,
-  },
-  rightLiveBadgeText: {
-    fontSize: 11,
-    fontWeight: "600",
-  },
-  rightRunningUnmapped: {
-    paddingHorizontal: 12,
-    paddingVertical: 8,
-    borderBottomWidth: 1,
-    gap: 6,
-  },
-  rightLiveTickerRow: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 8,
-    paddingHorizontal: 10,
-    paddingVertical: 7,
-    borderRadius: 8,
-    borderWidth: 1,
-  },
-  rightLiveTickerBody: {
-    flex: 1,
-    minWidth: 0,
-    gap: 1,
-  },
-  rightLiveTickerTitle: {
-    fontSize: 12,
-    fontWeight: "600",
-  },
-  rightLiveTickerMeta: {
-    fontSize: 11,
-  },
-  rosterScroll: {
-    flexGrow: 0,
-    maxHeight: "48%",
-    borderBottomWidth: 1,
-  },
-  rosterContent: {
-    paddingHorizontal: 8,
-    paddingVertical: 6,
-    gap: 3,
-  },
-  rosterRow: {
-    borderRadius: 7,
-    paddingHorizontal: 9,
-    paddingVertical: 6,
-    gap: 5,
-  },
-  rosterRowTop: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 7,
-  },
-  rosterRowMainBtn: {
-    flex: 1,
-    minWidth: 0,
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 7,
-  },
-  rosterStaticDot: {
-    width: 6,
-    height: 6,
-    borderRadius: 999,
-  },
-  rosterMeta: {
-    fontSize: 11,
-    flex: 1,
-    textAlign: "right",
-  },
-  rosterProgressText: {
-    fontSize: 11,
-    fontWeight: "600",
-    flexShrink: 0,
-    minWidth: 26,
-    textAlign: "right",
-  },
-  rosterGroupTitle: {
-    fontSize: 11,
-    fontWeight: "700",
-    paddingHorizontal: 9,
-    paddingTop: 2,
-    paddingBottom: 3,
-  },
-  rosterGroupDivider: {
-    height: 1,
-    marginVertical: 3,
-    marginHorizontal: 9,
-  },
-  rosterMenuBtn: {
-    flexShrink: 0,
-    paddingHorizontal: 2,
-  },
-  rosterJumpHover: {
-    fontSize: 11,
-    fontWeight: "500",
-    flexShrink: 0,
-  },
-  rosterJumpTouch: {
-    minWidth: 32,
-    minHeight: 32,
-    flexShrink: 0,
-    justifyContent: "center",
-    alignItems: "center",
-  },
-  rosterTrack: {
-    height: 2.5,
-    borderRadius: 999,
-    overflow: "hidden",
-    marginLeft: 23,
-  },
-  rosterTrackFill: {
-    height: "100%",
-    borderRadius: 999,
-    overflow: "hidden",
-  },
-  rosterShimmer: {
-    height: "100%",
-    borderRadius: 999,
-    backgroundColor: "rgba(219, 234, 254, 0.28)",
-    alignItems: "center",
-    justifyContent: "center",
-  },
-  rosterShimmerHighlight: {
-    height: "100%",
-    width: "52%",
-    borderRadius: 999,
-    backgroundColor: "rgba(255, 255, 255, 0.28)",
   },
   mentionScroll: {
     maxHeight: 220,

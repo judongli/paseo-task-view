@@ -1,5 +1,5 @@
 import type { PaseoAgent } from "@getpaseo/client";
-import { selectSecretaryLeaders } from "./secretary-directory";
+import { isSecretaryLeader } from "./secretary-directory";
 import { randomUUID } from "node:crypto";
 import { lstat, mkdir, open, unlink } from "node:fs/promises";
 import path from "node:path";
@@ -145,18 +145,19 @@ export async function withReviewAttachments<T>(
 }
 
 // The stored reason includes the user's comment followed by the server-generated paths.
-export function buildReviewFeedbackMessage(thing: Pick<Thing, "id" | "title" | "failureReason">) {
+export function buildReviewFeedbackMessage(thing: Pick<Thing, "id" | "title" | "failureReason" | "rejectionImagePaths">) {
   return [
-    `事「${thing.title}」（thingId: ${thing.id}）已被打回，请查看附图并继续修改。`,
+    `事「${thing.title}」（thingId: ${thing.id}）已被打回，请在原授权范围内根据以下反馈${thing.rejectionImagePaths?.length ? "和附图" : ""}继续修改。`,
     thing.failureReason,
   ].join("\n");
 }
 
-// Legacy submissions have no author. Never guess between conversations when sending images.
+// Legacy submissions have no author. Never guess between conversations when sending feedback.
 export function reviewRecipient(agents: PaseoAgent[], rootId: string, authorId?: string | null) {
   const matches = agents.filter((agent) =>
-    agent.workspaceId === rootId && (!authorId || authorId === agent.id) &&
-    selectSecretaryLeaders([agent]).has(rootId)
+    agent.id !== "secretary" && agent.workspaceId === rootId && (!authorId || authorId === agent.id) &&
+    isSecretaryLeader(agent) && !agent.archivedAt && agent.status !== "closed" &&
+    !("parentAgentId" in agent && agent.parentAgentId)
   );
   return matches.length === 1 ? matches[0].id : undefined;
 }

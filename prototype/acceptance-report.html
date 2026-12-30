@@ -1,0 +1,698 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Paseo · 验收报告阅读与验收 原型</title>
+<style>
+:root{
+  --bg:#e9eff2;--surface:#fff;--soft:#f5f8f9;--soft2:#eef3f5;--line:#e4e9ec;--text:#18232b;--mute:#6a7882;--faint:#98a4ac;
+  --accent:#0f7a5c;--accent-soft:#e3f3ed;--blue:#2f66e0;--blue-soft:#e8effd;
+  --amber:#b87a00;--amber-soft:#fff3d6;--amber-line:#f1dca0;--red:#d1403a;--red-soft:#fde8e6;--red-line:#f4c3bf;
+  --green:#1a8f5c;--green-soft:#e6f5ed;--green-line:#bfe5d1;
+  --font:Inter,-apple-system,"PingFang SC","Helvetica Neue",sans-serif;--mono:ui-monospace,Menlo,monospace;
+  --ease:cubic-bezier(.16,1,.3,1);--shadow:0 12px 40px rgba(30,50,60,.16);
+}
+[data-theme=dark]{
+  --bg:#12181c;--surface:#1a2227;--soft:#222c32;--soft2:#2a353c;--line:#2f3b43;--text:#e6edf0;--mute:#98a7b0;--faint:#6d7c85;
+  --accent:#43c59b;--accent-soft:#16352c;--blue:#7ea4ff;--blue-soft:#1d2a47;
+  --amber:#f0b73c;--amber-soft:#3a2f12;--amber-line:#5b4a1c;--red:#ff8079;--red-soft:#3d1f1d;--red-line:#6a3330;
+  --green:#4cc88d;--green-soft:#15352a;--green-line:#25573f;--shadow:0 12px 40px rgba(0,0,0,.5);
+}
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+html,body{margin:0;min-height:100%}
+body{font:13px/1.5 var(--font);color:var(--text);background:var(--bg);padding:14px}
+button{font:inherit;color:inherit;background:none;border:0;cursor:pointer;padding:0}
+button:focus-visible,textarea:focus-visible,[tabindex]:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
+code{font:12px var(--mono);background:var(--soft2);border-radius:4px;padding:1px 5px}
+
+/* ── prototype chrome ── */
+.proto{max-width:1180px;margin:0 auto;display:flex;flex-direction:column;gap:10px}
+.bar{display:flex;flex-wrap:wrap;gap:8px 18px;align-items:center;background:var(--surface);border:1px solid var(--line);border-radius:12px;padding:8px 12px}
+.bar .lab{font-size:11.5px;color:var(--faint);font-weight:650;margin-right:6px}
+.seg{display:inline-flex;background:var(--soft);border:1px solid var(--line);border-radius:9px;padding:2px;gap:2px}
+.seg button{padding:3px 11px;border-radius:7px;font-weight:600;color:var(--mute);font-size:12.5px}
+.seg button[aria-pressed=true]{background:var(--surface);color:var(--text);box-shadow:0 1px 3px rgba(0,0,0,.12)}
+.grow{flex:1}
+.note{background:var(--surface);border:1px solid var(--line);border-radius:12px}
+.note>button{width:100%;text-align:left;padding:9px 14px;font-weight:650;display:flex;gap:8px;align-items:center}
+.note>button i{font-style:normal;transition:transform .2s var(--ease);color:var(--faint)}
+.note>button[aria-expanded=true] i{transform:rotate(90deg)}
+.ba{display:grid;grid-template-columns:1fr 1fr;gap:12px;padding:2px 14px 14px}
+.ba h4{margin:0 0 6px;font-size:12px;letter-spacing:.04em}
+.ba .bef h4{color:var(--red)}.ba .aft h4{color:var(--green)}
+.ba ul{margin:0;padding-left:16px;color:var(--mute)}.ba li{margin:2px 0}
+.ba .aft ul{color:var(--text)}
+@media(max-width:760px){.ba{grid-template-columns:1fr}}
+
+/* ── window ── */
+.win{background:var(--surface);border-radius:14px;box-shadow:var(--shadow),0 0 0 1px rgba(0,0,0,.05);overflow:hidden}
+.win-head{height:44px;display:flex;align-items:center;gap:14px;padding:0 16px;border-bottom:1px solid var(--line)}
+.dots{display:flex;gap:7px}.dots i{width:11px;height:11px;border-radius:50%;background:#f06c62}.dots i:nth-child(2){background:#f4be4f}.dots i:nth-child(3){background:#5dc26a}
+.win-head .t{font-weight:650;font-size:14px}
+.win-head .t small{color:var(--faint);font-weight:500;margin-left:8px}
+.stage{padding:16px;background:var(--soft);display:flex;justify-content:center}
+.frame{width:100%;transition:width .3s var(--ease)}
+.frame.narrow{width:400px}
+
+/* ── detail card ── */
+.detail{container-type:inline-size;background:var(--surface);border:1px solid var(--line);border-radius:12px;overflow:hidden}
+.dh{display:flex;align-items:center;gap:10px;padding:11px 16px;border-bottom:1px solid var(--line);flex-wrap:wrap}
+.dh h2{margin:0;font-size:15px;flex:1;min-width:180px}
+.tag{display:inline-flex;align-items:center;gap:4px;font-size:11.5px;font-weight:650;padding:1px 8px;border-radius:99px;line-height:18px;white-space:nowrap}
+.tag.pass{background:var(--green-soft);color:var(--green)}
+.tag.wait{background:var(--amber-soft);color:var(--amber)}
+.tag.fail{background:var(--red-soft);color:var(--red)}
+.tag.info{background:var(--blue-soft);color:var(--blue)}
+.tag.mute{background:var(--soft2);color:var(--mute)}
+.branch{font:11.5px var(--mono);color:var(--mute)}
+.sec{padding:12px 16px;border-bottom:1px solid var(--line)}
+.sec:last-child{border-bottom:0}
+.sh{display:flex;align-items:center;gap:8px;margin-bottom:7px}
+.sh h3{margin:0;font-size:12px;letter-spacing:.05em;color:var(--mute);font-weight:700;flex:1}
+.sh .hint{font-size:12px;color:var(--faint)}
+.linkbtn{color:var(--accent);font-weight:600;font-size:12px;border-radius:6px;padding:1px 6px}
+.linkbtn:hover{background:var(--accent-soft)}
+.goal{font-size:15px;font-weight:650;line-height:1.45}
+.md{font-size:13.5px;line-height:1.6}
+.md ol,.md ul{margin:2px 0;padding-left:20px}.md li{margin:3px 0}.md li::marker{color:var(--accent);font-weight:700}
+.md p{margin:3px 0}
+.planbox{background:var(--soft);border:1px solid var(--line);border-radius:10px;padding:8px 14px 8px 8px}
+.planbox.clamp{max-height:96px;overflow:hidden;-webkit-mask-image:linear-gradient(#000 60%,transparent);mask-image:linear-gradient(#000 60%,transparent)}
+.notdo{margin-top:9px;border:1px dashed var(--amber-line);background:var(--amber-soft);border-radius:10px;padding:7px 12px;display:flex;gap:10px;align-items:baseline;flex-wrap:wrap}
+.notdo b{color:var(--amber);font-size:12px;white-space:nowrap}
+.notdo span{display:inline-flex;gap:5px;align-items:baseline}
+.notdo span::before{content:"✕";color:var(--amber);font-weight:800;font-size:11px}
+.chips{display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-top:9px}
+.chips .lbl{font-size:12px;color:var(--mute)}
+.chip{border:1px solid var(--line);background:var(--surface);border-radius:99px;padding:1px 10px;font-size:12px;color:var(--text);display:inline-flex;gap:5px;align-items:center}
+.chip::before{content:"✓";color:var(--green);font-weight:800;font-size:11px}
+.legacy-note{margin-top:8px;font-size:12px;color:var(--amber);background:var(--amber-soft);border-radius:8px;padding:4px 10px}
+
+/* verdict */
+.verdict{display:flex;gap:12px;align-items:flex-start;padding:12px 16px;border-bottom:1px solid var(--line)}
+.verdict .ico{width:30px;height:30px;border-radius:50%;display:grid;place-items:center;font-weight:800;flex:none;font-size:15px}
+.verdict.wait{background:var(--amber-soft)}.verdict.wait .ico{background:var(--amber);color:#fff}
+.verdict.ok{background:var(--green-soft)}.verdict.ok .ico{background:var(--green);color:#fff}
+.verdict.bad{background:var(--red-soft)}.verdict.bad .ico{background:var(--red);color:#fff}
+.verdict.plain{background:var(--soft)}.verdict.plain .ico{background:var(--faint);color:#fff}
+.verdict .hd{font-size:15px;font-weight:750;line-height:1.35}
+.verdict .stats{display:flex;gap:6px;flex-wrap:wrap;margin-top:5px}
+.verdict .sum{margin-top:6px;color:var(--mute);font-size:12.5px}
+.prog{height:4px;border-radius:2px;background:var(--line);overflow:hidden;margin-top:7px;max-width:260px;display:flex}
+.prog i{display:block;height:100%}.prog .g{background:var(--green)}.prog .a{background:var(--amber)}.prog .r{background:var(--red)}
+
+/* criteria table */
+.ctab{border:1px solid var(--line);border-radius:10px;overflow:hidden}
+.crow{display:grid;grid-template-columns:30px minmax(0,1fr) minmax(0,1.15fr) 150px;gap:0 12px;padding:9px 12px;border-top:1px solid var(--line);align-items:start;cursor:pointer;transition:background .15s}
+.crow:first-child{border-top:0}
+.crow.hd{background:var(--soft);cursor:default;font-size:11.5px;color:var(--faint);font-weight:700;letter-spacing:.04em;padding:5px 12px}
+.crow:not(.hd):hover{background:var(--soft)}
+.crow.sel{background:var(--blue-soft)}
+.crow .no{width:22px;height:22px;border-radius:50%;background:var(--soft2);display:grid;place-items:center;font-size:11.5px;font-weight:700;color:var(--mute)}
+.crow.s-pass .no{background:var(--green);color:#fff}.crow.s-wait .no{background:var(--amber);color:#fff}.crow.s-fail .no{background:var(--red);color:#fff}
+.crow .exp{font-weight:550}
+.crow .ev{color:var(--mute);font-size:12.5px}
+.crow .ev.none{color:var(--faint);font-style:italic}
+.crow .rs{display:flex;flex-direction:column;gap:5px;align-items:flex-start}
+.shotlinks{display:flex;gap:4px;flex-wrap:wrap}
+.shotlinks button{font-size:11.5px;color:var(--blue);background:var(--blue-soft);border-radius:6px;padding:0 6px;line-height:18px;font-weight:600}
+.shotlinks button:hover{filter:brightness(.95)}
+.mact{display:flex;gap:5px}
+.mact button{font-size:12px;font-weight:650;border-radius:7px;padding:1px 9px;line-height:20px;border:1px solid var(--line);background:var(--surface)}
+.mact .mok{color:var(--green);border-color:var(--green-line)}.mact .mok:hover{background:var(--green-soft)}
+.mact .mno{color:var(--red);border-color:var(--red-line)}.mact .mno:hover{background:var(--red-soft)}
+.lbl-m{font-size:11px;color:var(--faint)}
+@container (max-width:640px){
+  .crow{grid-template-columns:26px minmax(0,1fr);gap:4px 10px}
+  .crow.hd{display:none}
+  .crow .ev,.crow .rs{grid-column:2}
+  .crow .rs{flex-direction:row;flex-wrap:wrap;align-items:center}
+  .notdo{flex-direction:column;gap:3px}
+}
+
+/* shots */
+.filter{display:flex;gap:5px;flex-wrap:wrap;margin-bottom:8px}
+.filter button{border:1px solid var(--line);border-radius:99px;padding:0 10px;line-height:22px;font-size:12px;color:var(--mute);background:var(--surface)}
+.filter button[aria-pressed=true]{background:var(--text);color:var(--surface);border-color:var(--text)}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(190px,1fr));gap:10px}
+@container (max-width:640px){.grid{grid-template-columns:1fr 1fr}}
+.shot{border:1px solid var(--line);border-radius:10px;overflow:hidden;background:var(--surface);text-align:left;display:flex;flex-direction:column;transition:box-shadow .2s,opacity .2s,transform .2s var(--ease)}
+.shot:hover{box-shadow:0 6px 18px rgba(30,50,60,.15);transform:translateY(-1px)}
+.shot.dim{opacity:.35}
+.shot.hot{box-shadow:0 0 0 2px var(--blue)}
+.shot .im{position:relative;aspect-ratio:16/10;background:var(--soft2)}
+.shot .im img{width:100%;height:100%;object-fit:cover;object-position:top left;display:block}
+.shot .n{position:absolute;left:6px;top:6px;background:rgba(0,0,0,.62);color:#fff;font-size:11px;font-weight:700;border-radius:5px;padding:0 6px;line-height:18px}
+.shot .cap{padding:6px 9px 7px;font-size:12px;line-height:1.4}
+.shot .cap small{display:block;color:var(--blue);margin-top:2px;font-size:11px;font-weight:600}
+.shot .cap.empty{color:var(--faint);font-style:italic}
+.pvs{margin-top:10px;padding-top:8px;border-top:1px dashed var(--line)}
+.pvs .grid{grid-template-columns:repeat(auto-fill,minmax(130px,1fr))}
+.pvs .shot .im{aspect-ratio:16/10}
+.badge-pv{position:absolute;right:6px;top:6px;background:var(--surface);color:var(--mute);font-size:10.5px;border:1px dashed var(--faint);border-radius:5px;padding:0 5px;line-height:16px}
+
+.leftover{background:var(--red-soft);border:1px solid var(--red-line);border-radius:10px;padding:8px 12px}
+.leftover ul{margin:0;padding-left:18px}.leftover li{margin:2px 0}
+.noleft{display:flex;gap:7px;align-items:center;color:var(--green);font-weight:600}
+.attach{margin-top:7px;font-size:12px;color:var(--mute)}
+
+/* action bar */
+.actions{position:sticky;bottom:0;background:color-mix(in srgb,var(--surface) 92%,transparent);backdrop-filter:blur(8px);border-top:1px solid var(--line);padding:10px 16px;display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+.btn{border-radius:9px;padding:6px 14px;font-weight:650;border:1px solid var(--line);background:var(--surface)}
+.btn:hover{background:var(--soft)}
+.btn.primary{background:var(--green);border-color:var(--green);color:#fff}.btn.primary:hover{filter:brightness(1.08);background:var(--green)}
+.btn.warn{color:var(--red);border-color:var(--red-line)}.btn.warn:hover{background:var(--red-soft)}
+.btn.danger{background:var(--red);border-color:var(--red);color:#fff}.btn.danger:hover{background:var(--red);filter:brightness(1.08)}
+.btn.ghost{border-color:transparent;color:var(--mute)}
+.actions .tip{font-size:12px;color:var(--mute);flex:1;min-width:140px}
+.reject{padding:12px 16px;border-top:1px solid var(--line);background:var(--red-soft)}
+.reject textarea{width:100%;min-height:68px;border:1px solid var(--red-line);border-radius:9px;background:var(--surface);color:var(--text);font:inherit;padding:8px 10px;resize:vertical}
+.reject .row{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:8px}
+.thumbs{display:flex;gap:6px;flex-wrap:wrap;margin-top:8px}
+.thumbs .t{position:relative;width:58px;height:40px;border-radius:6px;overflow:hidden;border:1px solid var(--line)}
+.thumbs img{width:100%;height:100%;object-fit:cover}
+.thumbs .t button{position:absolute;right:1px;top:1px;background:rgba(0,0,0,.65);color:#fff;border-radius:50%;width:16px;height:16px;font-size:11px;line-height:16px;text-align:center}
+.banner{padding:9px 16px;display:flex;gap:10px;align-items:center;font-weight:650;flex-wrap:wrap}
+.banner.ok{background:var(--green-soft);color:var(--green)}
+.banner.bad{background:var(--red-soft);color:var(--red)}
+.banner .sub{font-weight:500;color:var(--mute);flex:1;min-width:160px}
+.banner .reason{flex-basis:100%;font-weight:500;color:var(--text)}
+
+/* old (before) */
+.old{padding:14px 16px;color:#8b8b8b;font-size:14px;line-height:1.7}
+.old p{margin:0 0 6px}
+.old .two{display:grid;grid-template-columns:1fr 1fr;gap:16px;margin-top:14px}
+.old .box{border:1px solid var(--line);background:var(--soft);border-radius:10px;padding:10px 14px;color:var(--text)}
+.old .lab{font-weight:650;color:var(--mute);margin-bottom:6px}
+.old img{width:100%;border-radius:8px;border:1px solid var(--line);margin-top:8px}
+@container (max-width:640px){.old .two{grid-template-columns:1fr}}
+
+/* lightbox */
+.lb{position:fixed;inset:0;z-index:100;background:rgba(8,12,15,.92);display:flex;flex-direction:column;color:#e9eef1}
+.lb.enter{animation:fade .18s}
+@keyframes fade{from{opacity:0}}
+.lb-top{display:flex;align-items:center;gap:12px;padding:10px 16px;flex-wrap:wrap}
+.lb-top .cnt{font-weight:700;font-variant-numeric:tabular-nums;background:rgba(255,255,255,.12);border-radius:7px;padding:0 9px;line-height:24px}
+.lb-top .sp{flex:1}
+.lb .seg{background:rgba(255,255,255,.1);border-color:rgba(255,255,255,.14)}
+.lb .seg button{color:#b7c3ca}.lb .seg button[aria-pressed=true]{background:#fff;color:#18232b}
+.lb .x{width:30px;height:30px;border-radius:8px;font-size:18px;color:#cfd8dd}.lb .x:hover{background:rgba(255,255,255,.14)}
+.lb-main{flex:1;min-height:0;display:flex;align-items:center;gap:8px;padding:0 10px}
+.lb .nav{width:44px;height:64px;border-radius:12px;font-size:24px;color:#dfe7eb;flex:none}
+.lb .nav:hover:not(:disabled){background:rgba(255,255,255,.14)}.lb .nav:disabled{opacity:.25;cursor:default}
+.lb-stage{flex:1;min-width:0;height:100%;display:flex;gap:14px;align-items:center;justify-content:center;padding:6px 0}
+.lb-pane{flex:1;min-width:0;max-height:100%;display:flex;flex-direction:column;align-items:center;gap:6px}
+.lb-pane img{max-width:100%;max-height:calc(100vh - 250px);object-fit:contain;border-radius:8px;background:#fff;box-shadow:0 10px 40px rgba(0,0,0,.5)}
+.lb-pane .tg{font-size:11.5px;font-weight:700;letter-spacing:.06em;color:#9fb0ba}
+.lb-pane .tg.act{color:#6fdcae}
+.lb-foot{padding:8px 16px 12px;display:flex;flex-direction:column;gap:8px;align-items:center}
+.lb-cap{font-size:14px;text-align:center;max-width:820px}
+.lb-link{display:inline-flex;gap:6px;align-items:center;background:rgba(255,255,255,.1);border-radius:8px;padding:2px 10px;font-size:12.5px;color:#cfe1ea;margin-top:4px}
+.lb-strip{display:flex;gap:7px;overflow:auto;max-width:100%}
+.lb-strip button{width:72px;height:46px;border-radius:6px;overflow:hidden;border:2px solid transparent;opacity:.55;flex:none}
+.lb-strip button[aria-current=true]{border-color:#6fdcae;opacity:1}
+.lb-strip img{width:100%;height:100%;object-fit:cover;object-position:top left}
+.lb-hint{font-size:11.5px;color:#7d8d96}
+.toast{position:fixed;left:50%;bottom:24px;transform:translateX(-50%);background:#18232b;color:#fff;padding:8px 16px;border-radius:10px;box-shadow:0 10px 30px rgba(0,0,0,.3);z-index:120;animation:fade .2s}
+@media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+</style>
+</head>
+<body>
+<div class="proto">
+  <div class="bar" role="toolbar" aria-label="原型控制">
+    <span><span class="lab">案例</span><span class="seg" id="segCase"></span></span>
+    <span><span class="lab">状态</span><span class="seg" id="segState"></span></span>
+    <span><span class="lab">版本</span><span class="seg" id="segMode"></span></span>
+    <span class="grow"></span>
+    <span><span class="lab">宽度</span><span class="seg" id="segW"></span></span>
+    <span><span class="lab">主题</span><span class="seg" id="segTheme"></span></span>
+  </div>
+  <section class="note" aria-label="改前改后对照">
+    <button id="noteBtn" aria-expanded="true"><i>▶</i>改前 / 改后：这次改了什么（点击折叠）</button>
+    <div class="ba" id="noteBody">
+      <div class="bef"><h4>改前（截图里的问题）</h4><ul>
+        <li>目标 / 方案 / 前置节点同一层灰字平铺；方案里字面 <code>\n2.</code> 不换行、不渲染 Markdown</li>
+        <li>「明确不做」埋在方案末尾，没有层级</li>
+        <li>方案预览 / 验收报告是两个灰框纯文本，没有结论、没有逐条对照、没有状态</li>
+        <li>截图在窄栏里单列竖铺，看不清、无图注；灯箱只有一张图，点哪都关闭</li>
+      </ul></div>
+      <div class="aft"><h4>改后</h4><ul>
+        <li>目标一句话 + 方案 Markdown 渲染 + 「明确不做」独立琥珀块 + 前置节点 chip</li>
+        <li><b>一句话结论置顶</b>：几条通过 / 几条待你确认 / 有无遗留，一眼拍板</li>
+        <li><b>逐条对照</b>：方案预期 ↔ 实际证据 ↔ 状态标签，点一条高亮对应截图</li>
+        <li>截图 2 列网格 + 图注 + 关联条目；灯箱 ← → / Esc、计数、图注、「方案预览 vs 实际」并排</li>
+        <li>通过一键（人工项一并确认）；打回需原因、可附图，提交后状态立刻可见</li>
+      </ul></div>
+    </div>
+  </section>
+  <div class="win">
+    <div class="win-head"><span class="dots"><i></i><i></i><i></i></span><span class="t">进展图<small id="crumb"></small></span></div>
+    <div class="stage"><div class="frame" id="frame"><div class="detail" id="detail"></div></div></div>
+  </div>
+</div>
+<div id="lbRoot"></div>
+
+<script>
+"use strict";
+/* ───────── helpers ───────── */
+const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+const $ = (s, r = document) => r.querySelector(s);
+
+/* 前端 Markdown 子集：有序/无序列表、**粗体**、`代码`、段落；先把字面 \n 规范化 */
+function normalizeText(t) {
+  return String(t || "").replace(/\\n/g, "\n").replace(/\r\n?/g, "\n")
+    // 行内串在一起的 "…。2. xxx" 也拆成列表
+    .replace(/([。；;！!？?])\s*(?=\d{1,2}[.、]\s)/g, "$1\n").trim();
+}
+function inline(s) { return esc(s).replace(/`([^`]+)`/g, "<code>$1</code>").replace(/\*\*([^*]+)\*\*/g, "<b>$1</b>"); }
+function mdToHtml(src) {
+  const lines = normalizeText(src).split("\n").map((l) => l.trim()).filter(Boolean);
+  let out = "", list = null;
+  const close = () => { if (list) { out += `</${list}>`; list = null; } };
+  for (const l of lines) {
+    const o = l.match(/^(\d{1,2})[.、]\s+(.*)$/), u = l.match(/^[-*•]\s+(.*)$/);
+    if (o) { if (list !== "ol") { close(); out += "<ol>"; list = "ol"; } out += `<li>${inline(o[2])}</li>`; }
+    else if (u) { if (list !== "ul") { close(); out += "<ul>"; list = "ul"; } out += `<li>${inline(u[1])}</li>`; }
+    else { close(); out += `<p>${inline(l)}</p>`; }
+  }
+  close(); return out;
+}
+/* 旧数据降级：方案末尾的「明确不做：…」用启发式抽出来；抽不出就保持原样 */
+function splitLegacyNotDoing(method) {
+  const m = normalizeText(method).match(/^([\s\S]*?)[。\s]*明确不做[:：]\s*([\s\S]+)$/);
+  if (!m) return { method, notDoing: [] };
+  const items = m[2].replace(/[。.]\s*$/, "").split(/[，,；;]\s*(?=不)/).map((s) => s.trim()).filter(Boolean);
+  return { method: m[1] + "。", notDoing: items };
+}
+
+/* ───────── mock screenshots (inline SVG) ───────── */
+const R = (x, y, w, h, f, r = 0, s = "", d = "") => `<rect x="${x}" y="${y}" width="${w}" height="${h}" rx="${r}" fill="${f}"${s ? ` stroke="${s}"` : ""}${d ? ` stroke-dasharray="${d}"` : ""}/>`;
+const T = (x, y, s, sz = 11, f = "#18232b", w = 400, a = "start") => `<text x="${x}" y="${y}" font-size="${sz}" fill="${f}" font-weight="${w}" text-anchor="${a}" font-family="-apple-system,PingFang SC,Helvetica,sans-serif">${esc(s)}</text>`;
+const ann = (x, y, w, h, label, lx, ly) => R(x, y, w, h, "none", 6, "#e5484d").replace("/>", ` stroke-width="2"/>`) + R(lx, ly - 13, label.length * 12 + 14, 19, "#e5484d", 9) + T(lx + 7, ly, label, 11, "#fff", 700);
+const sidebarItems = ["新建工作区", "历史", "搜索", "计划", "设计", "见闻", "秘书"];
+function chrome(inner, { side = true, sideEdit = false, rightTitle = "进展图" } = {}) {
+  let s = R(0, 0, 640, 400, "#fff") + R(0, 0, 640, 26, "#f4f6f7") + R(10, 9, 8, 8, "#f06c62", 4) + R(24, 9, 8, 8, "#f4be4f", 4) + R(38, 9, 8, 8, "#5dc26a", 4);
+  if (side) {
+    s += R(0, 26, 150, 374, "#f6f8f9") + R(150, 26, 1, 374, "#e4e9ec");
+    sidebarItems.forEach((n, i) => { s += (i === 6 ? R(8, 26 + 8 + i * 22 - 4, 134, 20, "#e6ecef", 5) : "") + T(22, 26 + 20 + i * 22, n, 10.5, i === 6 ? "#18232b" : "#6a7882", i === 6 ? 650 : 400); });
+    s += T(12, 232, "优先处理 · 3", 9.5, "#6a7882", 700);
+    const rows = sideEdit ? [] : ["修复重命名无反应", "E2E 需求验收补全", "优化备忘录导出"];
+    rows.forEach((n, i) => { s += R(8, 240 + i * 30, 134, 26, i === 0 ? "#fff7e0" : "#fff", 6, "#e4e9ec") + T(16, 257 + i * 30, n, 10, "#18232b", 600); });
+  }
+  s += R(side ? 151 : 0, 26, side ? 300 : 440, 374, "#fff");
+  return s + inner;
+}
+const taskRows = (y0, names, hi) => names.map((n, i) => `${R(466, y0 + i * 34, 164, 28, i === hi ? "#e8effd" : "#fff", 6, "#e4e9ec")}${T(476, y0 + 18 + i * 34, n, 10, "#18232b", 600)}${i === hi ? T(612, y0 + 18 + i * 34, "⋯", 14, "#6a7882", 700) : ""}`).join("");
+const rightPane = (rows, hi) => R(458, 26, 182, 374, "#fbfcfc") + R(458, 26, 1, 374, "#e4e9ec") + T(468, 48, "进展图", 11, "#18232b", 700) + R(530, 38, 44, 14, "#e8effd", 7) + T(536, 48, "3 运行中", 8, "#2f66e0", 600) + taskRows(62, rows, hi);
+const chat = () => [0, 1, 2].map((i) => R(170, 50 + i * 70, 22, 22, i % 2 ? "#e7ecf6" : "#e3f3ed", 7) + R(200, 52 + i * 70, 220 - i * 30, 8, "#dfe6ea", 4) + R(200, 68 + i * 70, 190, 8, "#e9eef0", 4) + R(200, 84 + i * 70, 150 + i * 20, 8, "#e9eef0", 4)).join("");
+const tasks = ["修复重命名无反应", "E2E 需求验收补全", "设计 infocode-e2e", "优化备忘录导出"];
+const SHOTS = {
+  menu: () => chrome(chat() + rightPane(tasks, 0) + R(486, 76, 148, 150, "#fff", 9, "#d8e0e4") + ["重命名", "进入任务工作区", "优先处理", "已暂停", "已完成", "归档任务"].map((n, i) => (i === 0 ? R(492, 82, 136, 22, "#e3f3ed", 6) : "") + T(502, 97 + i * 23, n, 10.5, i === 5 ? "#d1403a" : "#18232b", i === 0 ? 700 : 400)).join("") + ann(488, 78, 144, 28, "① 点击「重命名」", 330, 122)),
+  edit: () => chrome(chat() + R(458, 26, 182, 374, "#fbfcfc") + R(458, 26, 1, 374, "#e4e9ec") + T(468, 48, "进展图", 11, "#18232b", 700) +
+    R(466, 62, 164, 28, "#fff", 6, "#2f66e0").replace("/>", ' stroke-width="2"/>') + T(476, 80, "重命名无反应修复", 10.5, "#18232b", 600) + R(570, 70, 1.5, 12, "#2f66e0") + R(466, 96, 164, 28, "#fff", 6, "#e4e9ec") + T(476, 114, "E2E 需求验收补全", 10, "#18232b", 600) + R(466, 130, 164, 28, "#fff", 6, "#e4e9ec") + T(476, 148, "设计 infocode-e2e", 10, "#18232b", 600) +
+    ann(462, 58, 172, 36, "② 原地变输入框并聚焦", 288, 78) + T(468, 190, "Enter 保存 · Esc 取消", 9, "#98a4ac")),
+  sidebar: () => chrome(chat() + rightPane(tasks, -1) + T(12, 232, "优先处理 · 3", 9.5, "#6a7882", 700) +
+    R(8, 240, 134, 26, "#fff", 6, "#2f66e0").replace("/>", ' stroke-width="2"/>') + T(16, 257, "重命名无反应修复", 10, "#18232b", 600) + R(110, 246, 1.5, 14, "#2f66e0") +
+    [1, 2].map((i) => R(8, 240 + i * 30, 134, 26, "#fff", 6, "#e4e9ec") + T(16, 257 + i * 30, tasks[i], 10, "#18232b", 600)).join("") + ann(4, 236, 142, 34, "③ 侧边栏同样可用", 160, 262), { sideEdit: true }),
+  saved: () => chrome(chat() + rightPane(["重命名无反应修复", "E2E 需求验收补全", "设计 infocode-e2e", "优化备忘录导出"], -1) + R(180, 340, 170, 30, "#18232b", 9) + T(195, 359, "✓ 已重命名为「重命名无反应修复」", 10, "#fff", 600) + ann(462, 58, 172, 36, "④ 回车保存 / Esc 还原", 290, 78)),
+  "pv-edit": () => wire("方案预览：点「重命名」→ 原地输入框并聚焦", "edit"),
+  "pv-side": () => wire("方案预览：侧边栏任务条目同样原地编辑", "side"),
+  "memo-menu": () => memoBase(R(470, 60, 150, 108, "#fff", 9, "#d8e0e4") + ["导出 Markdown", "复制全文", "固定到顶部", "删除"].map((n, i) => (i === 0 ? R(476, 66, 138, 24, "#e3f3ed", 6) : "") + T(488, 83 + i * 24, n, 10.5, i === 3 ? "#d1403a" : "#18232b", i === 0 ? 700 : 400)).join("") + ann(472, 62, 146, 32, "① 标题栏菜单里的新入口", 270, 80)),
+  "memo-toast": () => memoBase(R(150, 330, 340, 34, "#18232b", 9) + T(166, 351, "✓ 已导出到 ~/Downloads/周会纪要-1223.md", 10.5, "#fff", 600) + ann(146, 326, 348, 42, "② 导出后给出路径", 160, 318)),
+  "memo-file": () => R(0, 0, 640, 400, "#10181d") + R(0, 0, 640, 26, "#1b252b") + T(14, 17, "周会纪要-1223.md", 10, "#9fb0ba", 600) +
+    ["# 周会纪要 12/23", "", "## 结论", "1. 秘书界面重命名已修复", "2. 验收报告改为逐条对照", "", "## 待办", "- [x] 修复 onBlur 取消", "- [ ] 补充遗留问题展示", "", "```ts", "setTimeout(() => onRename(id), 0)", "```"].map((l, i) => T(24, 56 + i * 24, l, 12, l.startsWith("#") ? "#6fdcae" : l.startsWith("```") || l.startsWith("set") ? "#f2c85b" : "#cfe1e8", 500)).join("") + ann(16, 40, 330, 128, "③ 标题 / 列表保留", 360, 62),
+  "pv-memo": () => wire("方案预览：标题栏菜单新增「导出 Markdown」", "memo"),
+};
+function memoBase(extra) {
+  return R(0, 0, 640, 400, "#fff") + R(0, 0, 640, 26, "#f4f6f7") + R(10, 9, 8, 8, "#f06c62", 4) + R(24, 9, 8, 8, "#f4be4f", 4) + R(38, 9, 8, 8, "#5dc26a", 4) +
+    T(20, 58, "周会纪要 12/23", 15, "#18232b", 700) + R(560, 42, 60, 24, "#f5f8f9", 7, "#e4e9ec") + T(580, 58, "⋯ 更多", 10, "#6a7882", 600) +
+    [0, 1, 2, 3, 4, 5].map((i) => R(20, 90 + i * 28, 300 - (i % 3) * 50, 9, "#e9eef0", 4)).join("") + extra;
+}
+function wire(title, kind) {
+  const g = "#b8c3c9", d = "5 4";
+  let s = R(0, 0, 640, 400, "#fbfcfc") + T(20, 34, title, 13, "#6a7882", 650) + R(20, 52, 600, 330, "#fff", 10, g, d);
+  if (kind === "memo") s += R(500, 66, 110, 26, "#f5f8f9", 6, g, d) + R(470, 100, 140, 80, "#fff", 8, g, d) + R(478, 108, 124, 20, "#e8effd", 5, g, d) + T(488, 122, "导出 Markdown", 10.5, "#6a7882") + [0, 1, 2].map((i) => R(40, 110 + i * 30, 300, 10, "#eef2f4", 5)).join("");
+  else if (kind === "edit") s += R(380, 66, 224, 34, "#fff", 8, "#2f66e0", d) + T(392, 88, "重命名后的标题▌", 11, "#6a7882") + [0, 1, 2].map((i) => R(380, 110 + i * 40, 224, 30, "#fff", 8, g, d)).join("") + [0, 1, 2].map((i) => R(40, 70 + i * 40, 280, 10, "#eef2f4", 5)).join("");
+  else s += R(30, 66, 160, 34, "#fff", 8, "#2f66e0", d) + T(42, 88, "重命名后的标题▌", 11, "#6a7882") + [1, 2, 3].map((i) => R(30, 66 + i * 42, 160, 32, "#fff", 8, g, d)).join("") + [0, 1, 2].map((i) => R(230, 70 + i * 40, 360, 10, "#eef2f4", 5)).join("");
+  return s;
+}
+const svgUri = (k) => "data:image/svg+xml;charset=utf-8," + encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 400" width="640" height="400">${SHOTS[k]()}</svg>`);
+const imgCache = {}; const imgOf = (k) => imgCache[k] ??= svgUri(k);
+
+/* ───────── data ───────── */
+const CASES = {
+  rename: {
+    label: "重命名无反应修复",
+    base: {
+      title: "修复「重命名」无反应并附真实截图", branch: "fix/rename-no-response",
+      goal: "修复 Paseo 秘书界面及侧边栏任务条目「…」菜单点击「重命名」无反应的问题，并提供真实截图证明",
+      method: "1. 在 `client/secretary-task-context-menu.tsx` 点击「重命名」时，先关闭 Modal 菜单，再延迟到下一宏任务触发 `onRename`，避开 react-native-web ModalFocusTrap 卸载恢复焦点导致输入框瞬间 onBlur。\n2. 在 `client/secretary-screen.tsx` 的 `RightProgressMapPane` 编辑态改用普通 View 替代包裹 `TaskRenameInput` 的 Pressable，并隐藏右侧 hover 操作按钮，避免挤压输入框。\n3. 补充单测、通过 typecheck，并在真实 Paseo Web 界面重载插件后截图验证。",
+      notDoing: ["不引入 react-dom 替换 Modal", "不改动服务端 RPC"],
+      deps: ["真实界面重载插件并截图验证重命名交互"],
+      criteria: [
+        { id: "c1", text: "秘书界面右侧任务「…」→「重命名」后，标题原地变为输入框并获得焦点", kind: "auto", passed: true, evidence: "Web 端实测连续 5 次点击均聚焦，不再出现 onBlur 瞬间取消。" },
+        { id: "c2", text: "左侧边栏任务条目同样的路径可用", kind: "auto", passed: true, evidence: "侧边栏实测 3/3 次进入编辑态；右侧 hover 按钮已隐藏，输入框未被挤压。" },
+        { id: "c3", text: "回车 / 失焦保存，Esc 取消", kind: "auto", passed: true, evidence: "回车保存、点空白失焦保存、Esc 还原原标题，三种操作均符合预期。" },
+        { id: "c4", text: "typecheck 与新增单测通过", kind: "auto", passed: true, evidence: "npm run typecheck 0 error；node --test secretary-task-context-menu 12 pass。" },
+        { id: "c5", text: "手感确认：进入编辑态时输入框不闪烁、不抖动", kind: "manual", passed: false, evidence: "自验连续 10 次未见闪烁，但手感类问题请你亲手点一遍。" },
+      ],
+      preview: [
+        { key: "pv-edit", caption: "点「重命名」后，标题原地变输入框并聚焦", cids: ["c1"] },
+        { key: "pv-side", caption: "侧边栏条目同样原地编辑", cids: ["c2"] },
+      ],
+      report: {
+        headline: "重命名已修复：秘书右侧栏与左侧边栏两处入口实测均可用",
+        summary: "已完成修复并在真实 Paseo Web 界面重载验证：点击「…」→「重命名」均可稳定切入聚焦的内联输入框，输入、保存、取消正常。改动未提交 git commit。",
+        leftovers: [],
+        shots: [
+          { key: "menu", caption: "秘书右侧任务「…」菜单点击「重命名」", cids: ["c1"] },
+          { key: "edit", caption: "标题原地变输入框，焦点在输入框内", cids: ["c1"] },
+          { key: "sidebar", caption: "左侧边栏条目同样进入编辑态", cids: ["c2"] },
+          { key: "saved", caption: "回车保存后 toast 提示，Esc 可还原", cids: ["c3"] },
+        ],
+      },
+    },
+    issues: {
+      patchCriteria: { c3: { passed: false, evidence: "回车保存、Esc 还原正常；但点击空白处失焦时偶发保留旧标题（复现 2/6）。" } },
+      leftovers: ["失焦保存偶发丢失：怀疑 onBlur 与菜单关闭的时序，建议单开任务跟进", "侧边栏窄宽度下输入框右侧被截断约 8px，不影响使用"],
+      headline: "主流程可用，但「失焦保存」有 1 条未通过、2 个遗留",
+      summary: "回车保存与 Esc 取消正常，失焦保存复现 2/6 失败。建议打回补修，或接受遗留后另开任务。",
+    },
+  },
+  memo: {
+    label: "备忘录一键导出 Markdown",
+    base: {
+      title: "备忘录支持一键导出 Markdown", branch: "feat/memo-export-md",
+      goal: "在备忘录标题栏菜单新增「导出 Markdown」，把当前备忘录保存为 .md 文件",
+      method: "1. 在 `memo-library-view.tsx` 标题栏菜单增加「导出 Markdown」入口。\n2. 复用 `memo-markdown.ts` 序列化，写入 ~/Downloads，文件名取标题 + 日期。\n3. 导出成功后用 toast 提示文件路径。",
+      notDoing: ["不做 PDF / HTML 导出", "不做批量导出"],
+      deps: ["memo-markdown 序列化稳定"],
+      criteria: [
+        { id: "m1", text: "标题栏菜单出现「导出 Markdown」入口", kind: "auto", passed: true, evidence: "菜单渲染断言通过，真实界面可见。" },
+        { id: "m2", text: "导出文件为 .md，保留标题 / 列表 / 代码块", kind: "auto", passed: true, evidence: "导出 3 份样例，与编辑器内容逐行 diff 一致。" },
+        { id: "m3", text: "导出后弹出 toast，含文件路径", kind: "auto", passed: true, evidence: "toast 文案：已导出到 ~/Downloads/周会纪要-1223.md" },
+        { id: "m4", text: "单测通过：memo-markdown 序列化与文件名转义", kind: "auto", passed: true, evidence: "node --test tests/memo-markdown.test.mjs 18 pass。" },
+        { id: "m5", text: "用 Obsidian 打开导出文件，格式显示正常", kind: "manual", passed: false, evidence: "本机无 Obsidian，未能自验，需你确认。" },
+      ],
+      preview: [{ key: "pv-memo", caption: "标题栏菜单新增「导出 Markdown」", cids: ["m1"] }],
+      report: {
+        headline: "导出功能可用：入口、文件内容、提示都已就位",
+        summary: "标题栏菜单已新增「导出 Markdown」，导出文件保留标题 / 列表 / 代码块，成功后 toast 提示路径。仅 Obsidian 兼容性需你确认。",
+        leftovers: [],
+        shots: [
+          { key: "memo-menu", caption: "标题栏「⋯ 更多」里的导出入口", cids: ["m1"] },
+          { key: "memo-toast", caption: "导出成功 toast，含文件路径", cids: ["m3"] },
+          { key: "memo-file", caption: "导出的 .md 文件内容（标题 / 列表 / 代码块完整）", cids: ["m2"] },
+        ],
+      },
+    },
+    issues: {
+      patchCriteria: { m2: { passed: false, evidence: "含 `/` 的标题导出时文件名被截断，内容正常。" } },
+      leftovers: ["标题含 `/` 时文件名转义为 `-`，同名文件会被覆盖（尚未做重名去重）"],
+      headline: "导出可用，但文件名转义有 1 条未通过、1 个遗留",
+      summary: "常规标题导出正常；标题含 / 时文件名异常，且同名文件会覆盖。",
+    },
+  },
+};
+const LEGACY = {
+  title: "修复「重命名」无反应（旧数据）", branch: null,
+  goal: "修复 Paseo 秘书界面及侧边栏任务条目「…」菜单点击「重命名」无反应的问题，并提供真实截图证明",
+  method: "1. 在 client/secretary-task-context-menu.tsx 点击「重命名」时，先关闭 Modal 菜单，再延迟到下一宏任务触发 onRename，避免输入框瞬间 onBlur。\\n2. 在 client/secretary-screen.tsx 的 RightProgressMapPane 编辑态改用普通 View 替代 Pressable。\\n3. 补充单测、通过 typecheck，并在真实 Paseo Web 界面重载插件后截图验证。明确不做：不引入 react-dom 替换 Modal，不改动服务端 RPC。",
+  notDoing: [], deps: ["真实界面重载插件并截图验证重命名交互"],
+  criteria: [
+    { id: "l1", text: "右侧任务「…」→「重命名」可进入输入框", kind: "auto", passed: true, evidence: null },
+    { id: "l2", text: "侧边栏任务条目同样可用", kind: "auto", passed: true, evidence: null },
+    { id: "l3", text: "手感确认", kind: "manual", passed: false, evidence: null },
+  ],
+  preview: [],
+  report: {
+    headline: "", legacy: true,
+    summary: "已完成修复并重载验证：秘书界面右侧与左侧边栏任务列表点击「…」→「重命名」均可稳定切入聚焦内联输入框并正常输入/取消。改动未提交 git commit，无遗留问题。",
+    leftovers: [],
+    shots: [{ key: "menu", caption: "", cids: [] }, { key: "saved", caption: "", cids: [] }],
+  },
+};
+
+/* ───────── state ───────── */
+const S = { case: "rename", state: "pending", mode: "after", narrow: false, theme: "light", sel: null, filter: null, planOpen: true,
+  rejecting: false, draftImgs: [], draftText: "", result: null, manual: {}, lb: null };
+const STATES = [["pending", "待验收"], ["issues", "有未通过 / 遗留"], ["passed", "已通过 · 归档"], ["legacy", "旧数据兼容"]];
+
+function buildNode() {
+  if (S.state === "legacy") { const l = structuredClone(LEGACY); l.status = S.result === "approved" ? "passed" : S.result === "rejected" ? "rework" : "pending_review"; return l; }
+  const c = CASES[S.case], n = structuredClone(c.base);
+  n.status = "pending_review";
+  if (S.state === "issues") {
+    n.criteria.forEach((cr) => Object.assign(cr, c.issues.patchCriteria[cr.id] || {}));
+    n.report.leftovers = c.issues.leftovers; n.report.headline = c.issues.headline; n.report.summary = c.issues.summary;
+  }
+  if (S.state === "passed") {
+    n.status = "passed"; n.criteria.forEach((cr) => { if (cr.kind === "manual") { cr.passed = true; cr.verifiedBy = "user"; cr.evidence += "（你已确认）"; } });
+  }
+  for (const [id, v] of Object.entries(S.manual)) { const cr = n.criteria.find((x) => x.id === id); if (cr) { cr.passed = v === "ok"; cr.userFail = v === "fail"; if (v === "ok") cr.verifiedBy = "user"; } }
+  if (S.result === "approved") { n.status = "passed"; n.criteria.forEach((cr) => { if (!cr.passed && cr.kind === "manual") { cr.passed = true; cr.verifiedBy = "user"; } }); }
+  if (S.result === "rejected") n.status = "rework";
+  return n;
+}
+const critStatus = (cr) => cr.passed ? "pass" : cr.userFail ? "fail" : cr.kind === "manual" ? "wait" : cr.evidence ? "fail" : "wait";
+const critLabel = (cr, s) => s === "pass" ? (cr.verifiedBy === "user" ? "你已确认通过" : "通过") : s === "fail" ? "未通过" : cr.kind === "manual" ? "待人工确认" : "未验证";
+
+/* ───────── render ───────── */
+function tagHtml(cls, text) { return `<span class="tag ${cls}">${text}</span>`; }
+function statusTag(n) {
+  return { pending_review: tagHtml("wait", "● 待验收"), passed: tagHtml("pass", "✓ 已通过 · 已归档"), rework: tagHtml("info", "↻ 返工中") }[n.status];
+}
+function shotList(n, kind) {
+  const src = kind === "pv" ? n.preview : n.report.shots;
+  return src.map((s, i) => ({ ...s, kind, idx: i, cap: s.caption }));
+}
+function render() {
+  document.documentElement.dataset.theme = S.theme;
+  $("#frame").classList.toggle("narrow", S.narrow);
+  $("#crumb").textContent = S.state === "legacy" ? "· 旧数据样例" : `· ${CASES[S.case].label}`;
+  const n = buildNode();
+  $("#detail").innerHTML = S.mode === "before" ? renderBefore(n) : renderAfter(n);
+  bind(n);
+}
+function renderBefore(n) {
+  const legacyMethod = n.method;
+  const reviewable = n.status === "pending_review";
+  return `<div class="old">
+    <p>目标：${esc(n.goal)}</p>
+    <p>方案：${esc(legacyMethod.replace(/\n/g, "\\n") + (n.notDoing.length ? " 明确不做：" + n.notDoing.join("，") + "。" : ""))}</p>
+    <p>前置节点：${esc(n.deps.join("、"))}</p>
+    <div class="two">
+      <div><div class="lab">方案预览</div><div class="box">${n.preview.length ? esc(n.preview.map((p) => p.caption).join("；")) : "（无）"}</div></div>
+      <div><div class="lab">验收报告 <small style="float:right;font-weight:400">${n.report.shots.length} 张截图 · 点击放大</small></div><div class="box">${esc(n.report.summary)}</div>
+        ${n.report.shots.map((s) => `<img alt="" src="${imgOf(s.key)}">`).join("")}</div>
+    </div>
+    <p style="margin-top:14px;color:var(--text)">验收条件 ${n.criteria.filter((c) => c.passed).length}/${n.criteria.length}<br>${n.criteria.map((c) => (c.passed ? "☑ " : "☐ ") + esc(c.text) + (c.evidence ? `<br><small style="color:var(--mute)">${esc(c.evidence)}</small>` : "")).join("<br>")}</p>
+    ${reviewable ? `<p><button class="btn primary" disabled>✓ 验收通过</button> <button class="btn warn" disabled>打回修改</button></p>` : ""}
+  </div>`;
+}
+function renderAfter(n) {
+  const legacy = Boolean(n.report.legacy);
+  let method = n.method, notDoing = n.notDoing, degraded = false;
+  if (legacy && !notDoing.length) { const r = splitLegacyNotDoing(method); if (r.notDoing.length) { method = r.method; notDoing = r.notDoing; degraded = true; } }
+  const cs = n.criteria, st = cs.map(critStatus);
+  const cnt = { pass: st.filter((x) => x === "pass").length, wait: st.filter((x) => x === "wait").length, fail: st.filter((x) => x === "fail").length };
+  const left = n.report.leftovers;
+  const archived = n.status === "passed", rework = n.status === "rework";
+  const reviewable = n.status === "pending_review";
+
+  /* verdict */
+  let vcls = "wait", ico = "!", head = n.report.headline;
+  if (archived) { vcls = "ok"; ico = "✓"; head = head || "已通过验收"; }
+  else if (rework) { vcls = "plain"; ico = "↻"; head = "已打回，Leader 正在按你的意见返工"; }
+  else if (cnt.fail) { vcls = "bad"; ico = "✕"; }
+  else if (cnt.wait) { vcls = "wait"; ico = "!"; }
+  else { vcls = "ok"; ico = "✓"; }
+  if (!head) head = cnt.fail ? `${cnt.fail} 条未通过` : cnt.wait ? `${cnt.pass}/${cs.length} 条通过，还有 ${cnt.wait} 条待你确认` : "全部验收条件已通过";
+  const stats = `${tagHtml("pass", `✓ ${cnt.pass} 通过`)}${cnt.wait ? tagHtml("wait", `● ${cnt.wait} 待人工确认`) : ""}${cnt.fail ? tagHtml("fail", `✕ ${cnt.fail} 未通过`) : ""}${left.length ? tagHtml("fail", `${left.length} 个遗留`) : tagHtml("mute", "无遗留")}`;
+  const pct = (k) => (cs.length ? (cnt[k] / cs.length) * 100 : 0);
+  const verdict = `<div class="verdict ${vcls}"><div class="ico">${ico}</div><div><div class="hd">${esc(head)}</div>
+    <div class="stats">${stats}</div><div class="prog"><i class="g" style="width:${pct("pass")}%"></i><i class="a" style="width:${pct("wait")}%"></i><i class="r" style="width:${pct("fail")}%"></i></div>
+    ${n.report.summary ? `<div class="sum">${esc(n.report.summary)}</div>` : ""}</div></div>`;
+
+  /* criteria rows */
+  const shots = shotList(n, "act"), pvs = shotList(n, "pv");
+  const rows = cs.map((cr, i) => {
+    const s = st[i], mine = shots.filter((x) => x.cids.includes(cr.id));
+    const canAct = cr.kind === "manual" && !cr.passed && reviewable;
+    return `<div class="crow s-${s}${S.sel === cr.id ? " sel" : ""}" data-crit="${cr.id}" tabindex="0">
+      <div class="no">${i + 1}</div>
+      <div class="exp">${esc(cr.text)}${cr.kind === "manual" ? ` <span class="lbl-m">· 人工项</span>` : ""}</div>
+      <div class="ev${cr.evidence ? "" : " none"}">${cr.evidence ? esc(cr.evidence) : legacy ? "未提供证据（旧数据）" : "暂无证据"}</div>
+      <div class="rs">${tagHtml(s, `${s === "pass" ? "✓" : s === "fail" ? "✕" : "●"} ${critLabel(cr, s)}`)}
+        ${mine.length ? `<span class="shotlinks">${mine.map((m) => `<button data-open="act:${m.idx}" aria-label="查看截图 ${m.idx + 1}">📷 图${m.idx + 1}</button>`).join("")}</span>` : ""}
+        ${canAct ? `<span class="mact"><button class="mok" data-mark="${cr.id}:ok">确认通过</button><button class="mno" data-mark="${cr.id}:fail">未通过</button></span>` : ""}
+      </div></div>`;
+  }).join("");
+
+  /* shots */
+  const selCrit = S.filter || S.sel;
+  const shotCard = (x, kind) => {
+    const links = x.cids.map((id) => cs.findIndex((c) => c.id === id) + 1).filter(Boolean);
+    const dim = selCrit && x.cids.length && !x.cids.includes(selCrit), hot = selCrit && x.cids.includes(selCrit);
+    return `<button class="shot${dim ? " dim" : ""}${hot ? " hot" : ""}" data-open="${kind}:${x.idx}" aria-label="放大${kind === "pv" ? "预览图" : "截图"} ${x.idx + 1}">
+      <div class="im"><img alt="" src="${imgOf(x.key)}"><span class="n">${kind === "pv" ? "预览" : "图"}${x.idx + 1}</span>${kind === "pv" ? `<span class="badge-pv">方案预览</span>` : ""}</div>
+      <div class="cap${x.cap ? "" : " empty"}">${x.cap ? esc(x.cap) : "（未写图注）"}${links.length ? `<small>↔ 验收条件 ${links.join("、")}</small>` : ""}</div></button>`;
+  };
+  const filterBar = !legacy && shots.some((x) => x.cids.length) ? `<div class="filter" role="group" aria-label="按验收条件筛选截图">
+    <button data-filter="" aria-pressed="${!S.filter}">全部 ${shots.length}</button>
+    ${cs.map((c, i) => shots.some((x) => x.cids.includes(c.id)) ? `<button data-filter="${c.id}" aria-pressed="${S.filter === c.id}">条件 ${i + 1}</button>` : "").join("")}</div>` : "";
+
+  return `
+    <div class="dh"><h2>${esc(n.title)}</h2>${statusTag(n)}${n.branch ? `<span class="branch">⎇ ${esc(n.branch)}</span>` : ""}</div>
+    ${archived && S.result !== "approved" ? `<div class="banner ok">✓ 已验收通过 · 已归档（只读）<span class="sub">报告与截图仅供回看，不可再改。</span></div>` : ""}
+    ${S.result === "approved" ? `<div class="banner ok">✓ 已验收通过<span class="sub">已通知 Leader，节点已归档。</span><button class="linkbtn" data-reset>撤销（演示）</button></div>` : ""}
+    ${rework ? `<div class="banner bad">↻ 已打回修改<span class="sub">已发给 Leader${S.sentImgs ? `，附 ${S.sentImgs} 张图` : ""}。</span><span class="reason">打回原因：${esc(S.sentText || "（未填写）")}</span><button class="linkbtn" data-reset>撤销（演示）</button></div>` : ""}
+
+    <div class="sec">
+      <div class="sh"><h3>目标</h3></div>
+      <div class="goal">${esc(normalizeText(n.goal))}</div>
+      <div class="sh" style="margin-top:12px"><h3>方案</h3><button class="linkbtn" data-plan>${S.planOpen ? "收起" : "展开"}</button></div>
+      <div class="planbox md${S.planOpen ? "" : " clamp"}">${mdToHtml(method)}</div>
+      ${notDoing.length ? `<div class="notdo"><b>明确不做</b>${notDoing.map((x) => `<span>${esc(x)}</span>`).join("")}</div>` : ""}
+      ${n.deps.length ? `<div class="chips"><span class="lbl">前置节点</span>${n.deps.map((d) => `<span class="chip">${esc(d)}</span>`).join("")}</div>` : ""}
+      ${legacy ? `<div class="legacy-note">旧数据降级：字面 <code>\\n</code> 已规范成换行；「明确不做」由前端按关键词${degraded ? "抽出" : "尝试抽出"}（启发式，抽不出则保持原文）。无图注 / 无条目关联 / 无遗留字段。</div>` : ""}
+    </div>
+
+    ${verdict}
+
+    <div class="sec">
+      <div class="sh"><h3>验收对照 · 方案预期 ↔ 实际证据</h3><span class="hint">${cnt.pass}/${cs.length} 通过 · 点一条定位截图</span></div>
+      <div class="ctab"><div class="crow hd"><span></span><span>方案预期（验收条件）</span><span>实际证据</span><span>结果</span></div>${rows}</div>
+    </div>
+
+    <div class="sec">
+      <div class="sh"><h3>遗留问题</h3></div>
+      ${left.length ? `<div class="leftover"><ul>${left.map((x) => `<li>${inline(x)}</li>`).join("")}</ul></div>` : `<div class="noleft">✓ 无遗留${legacy ? ` <span class="hint" style="font-weight:400;color:var(--faint)">（旧数据按摘要末句「无遗留问题」推断，未结构化）</span>` : ""}</div>`}
+    </div>
+
+    <div class="sec">
+      <div class="sh"><h3>截图证据 · ${shots.length} 张</h3><span class="hint">点击放大 · 灯箱可 ← → 切换</span></div>
+      ${filterBar}
+      <div class="grid">${shots.map((x) => shotCard(x, "act")).join("")}</div>
+      ${pvs.length ? `<div class="pvs"><div class="sh"><h3>方案预览图 · ${pvs.length} 张</h3><span class="hint">灯箱里可与实际截图并排对照</span></div><div class="grid">${pvs.map((x) => shotCard(x, "pv")).join("")}</div></div>` : ""}
+    </div>
+
+    ${S.rejecting && reviewable ? `<div class="reject">
+        <b>打回原因</b>
+        <textarea id="rejText" placeholder="说清楚哪里不对（必填，支持 ⌘V 粘贴图片）">${esc(S.draftText || preReject(cs, st))}</textarea>
+        <div class="thumbs">${S.draftImgs.map((k, i) => `<span class="t"><img alt="" src="${imgOf(k)}"><button data-rmimg="${i}" aria-label="移除">×</button></span>`).join("")}</div>
+        <div class="row"><button class="btn danger" data-confirm-reject>确认打回</button><button class="btn ghost" data-cancel-reject>取消</button>
+          <span class="grow"></span><label class="btn" style="cursor:pointer">＋ 附图<input id="file" type="file" accept="image/*" multiple hidden></label>
+          <button class="btn" data-fake-img>＋ 模拟粘贴截图</button><span class="lbl-m">${S.draftImgs.length}/4</span></div></div>` : ""}
+
+    ${reviewable && !S.rejecting ? `<div class="actions">
+        <button class="btn primary" data-approve>${cnt.wait ? `✓ 确认并通过（含 ${cnt.wait} 条人工项）` : cnt.fail ? "仍然验收通过" : "✓ 验收通过"}</button>
+        <button class="btn warn" data-reject>打回修改</button>
+        <span class="tip">${cnt.fail || left.length ? "有未通过 / 遗留，建议先打回" : cnt.wait ? "一键通过会把人工项一并记为「你已确认」" : "全部条件已通过"}</span></div>` : ""}
+  `;
+}
+function preReject(cs, st) {
+  const bad = cs.filter((c, i) => st[i] === "fail");
+  return bad.length ? bad.map((c) => `未通过：${c.text}\n`).join("") : "";
+}
+
+/* ───────── interactions ───────── */
+function bind(n) {
+  const d = $("#detail");
+  d.querySelectorAll("[data-crit]").forEach((el) => {
+    const go = () => { S.sel = S.sel === el.dataset.crit ? null : el.dataset.crit; S.filter = null; render(); };
+    el.addEventListener("click", (e) => { if (e.target.closest("button")) return; go(); });
+    el.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); go(); } });
+  });
+  d.querySelectorAll("[data-open]").forEach((b) => b.addEventListener("click", (e) => { e.stopPropagation(); const [k, i] = b.dataset.open.split(":"); openLb(k, +i); }));
+  d.querySelectorAll("[data-filter]").forEach((b) => b.addEventListener("click", () => { S.filter = b.dataset.filter || null; S.sel = null; render(); }));
+  d.querySelectorAll("[data-mark]").forEach((b) => b.addEventListener("click", () => {
+    const [id, v] = b.dataset.mark.split(":"); S.manual[id] = v;
+    if (v === "fail") { S.rejecting = true; S.draftText = ""; }
+    render();
+  }));
+  on("[data-plan]", () => { S.planOpen = !S.planOpen; render(); });
+  on("[data-approve]", () => { S.result = "approved"; S.rejecting = false; render(); toast("已验收通过"); });
+  on("[data-reject]", () => { S.rejecting = true; S.draftText = ""; render(); $("#rejText")?.focus(); });
+  on("[data-cancel-reject]", () => { Object.keys(S.manual).forEach((k) => S.manual[k] === "fail" && delete S.manual[k]); S.rejecting = false; S.draftText = ""; S.draftImgs = []; render(); });
+  on("[data-confirm-reject]", () => {
+    const t = $("#rejText").value.trim();
+    if (!t) { $("#rejText").style.borderColor = "var(--red)"; $("#rejText").placeholder = "请先写打回原因"; toast("打回需要填写原因"); return; }
+    S.sentText = t; S.sentImgs = S.draftImgs.length; S.result = "rejected"; S.rejecting = false; render(); toast("已打回，已发给 Leader");
+  });
+  on("[data-fake-img]", () => { if (S.draftImgs.length < 4) { S.draftText = $("#rejText").value; S.draftImgs.push(["saved", "edit", "sidebar", "menu"][S.draftImgs.length % 4]); render(); } });
+  d.querySelectorAll("[data-rmimg]").forEach((b) => b.addEventListener("click", () => { S.draftText = $("#rejText").value; S.draftImgs.splice(+b.dataset.rmimg, 1); render(); }));
+  on("[data-reset]", () => { S.result = null; S.manual = {}; S.draftImgs = []; S.draftText = ""; render(); });
+  const f = $("#file");
+  if (f) f.addEventListener("change", () => {
+    S.draftText = $("#rejText").value;
+    [...f.files].slice(0, 4 - S.draftImgs.length).forEach((file) => { const r = new FileReader(); r.onload = () => { imgCache["u" + S.draftImgs.length + file.name] = r.result; SHOTS["u" + S.draftImgs.length + file.name] = null; S.draftImgs.push("u" + S.draftImgs.length + file.name); render(); }; r.readAsDataURL(file); });
+  });
+  function on(sel, fn) { d.querySelectorAll(sel).forEach((b) => b.addEventListener("click", fn)); }
+}
+let toastTimer;
+function toast(t) { document.querySelectorAll(".toast").forEach((x) => x.remove()); const e = document.createElement("div"); e.className = "toast"; e.textContent = t; document.body.append(e); clearTimeout(toastTimer); toastTimer = setTimeout(() => e.remove(), 2200); }
+
+/* ───────── lightbox ───────── */
+function openLb(kind, idx) { S.lb = { kind, idx, compare: false }; drawLb(true); }
+function closeLb() { S.lb = null; $("#lbRoot").innerHTML = ""; }
+function lbList() { const n = buildNode(); return shotList(n, S.lb.kind === "pv" ? "pv" : "act"); }
+function drawLb(first) {
+  if (!S.lb) return;
+  const n = buildNode(), list = lbList(), cur = list[S.lb.idx], cs = n.criteria;
+  const links = cur.cids.map((id) => ({ i: cs.findIndex((c) => c.id === id) + 1, c: cs.find((c) => c.id === id) })).filter((x) => x.c);
+  const pair = S.lb.kind === "act" ? shotList(n, "pv").find((p) => p.cids.some((id) => cur.cids.includes(id))) : null;
+  const compare = S.lb.compare && pair;
+  const pane = (k, tag, act) => `<div class="lb-pane"><span class="tg${act ? " act" : ""}">${tag}</span><img alt="${esc(tag)}" src="${imgOf(k)}"></div>`;
+  $("#lbRoot").innerHTML = `<div class="lb${first ? " enter" : ""}" role="dialog" aria-modal="true" aria-label="截图查看">
+    <div class="lb-top"><span class="cnt" aria-live="polite">${S.lb.idx + 1} / ${list.length}</span>
+      <span>${S.lb.kind === "pv" ? "方案预览图" : "实际截图"}</span><span class="sp"></span>
+      ${S.lb.kind === "act" ? `<span class="seg"><button data-lbm="0" aria-pressed="${!compare}">仅实际</button><button data-lbm="1" aria-pressed="${!!compare}" ${pair ? "" : "disabled title=\"这张图没有对应的方案预览\""}>对照方案预览</button></span>` : ""}
+      <button class="x" data-lbx aria-label="关闭">✕</button></div>
+    <div class="lb-main"><button class="nav" data-lbn="-1" aria-label="上一张" ${S.lb.idx === 0 ? "disabled" : ""}>‹</button>
+      <div class="lb-stage" data-stage>${compare ? pane(pair.key, "方案预览（预期）", false) + pane(cur.key, "实际截图", true) : pane(cur.key, "", false)}</div>
+      <button class="nav" data-lbn="1" aria-label="下一张" ${S.lb.idx === list.length - 1 ? "disabled" : ""}>›</button></div>
+    <div class="lb-foot"><div class="lb-cap">${cur.cap ? esc(cur.cap) : "（未写图注）"}</div>
+      ${links.map((l) => `<span class="lb-link">↔ 验收条件 ${l.i}：${esc(l.c.text)} ${tagHtml(critStatus(l.c), critLabel(l.c, critStatus(l.c)))}</span>`).join("")}
+      <div class="lb-strip">${list.map((x, i) => `<button data-lbg="${i}" aria-label="第 ${i + 1} 张" ${i === S.lb.idx ? 'aria-current="true"' : ""}><img alt="" src="${imgOf(x.key)}"></button>`).join("")}</div>
+      <div class="lb-hint">← → 切换 · Esc 关闭${pair ? " · C 切换对照" : ""}</div></div></div>`;
+  const root = $("#lbRoot");
+  root.querySelector("[data-lbx]").onclick = closeLb;
+  root.querySelector(".lb").onclick = (e) => { if (e.target.classList.contains("lb") || e.target.dataset.stage !== undefined || e.target.classList.contains("lb-main")) closeLb(); };
+  root.querySelectorAll("[data-lbn]").forEach((b) => b.onclick = () => lbGo(+b.dataset.lbn));
+  root.querySelectorAll("[data-lbg]").forEach((b) => b.onclick = () => { S.lb.idx = +b.dataset.lbg; drawLb(); });
+  root.querySelectorAll("[data-lbm]").forEach((b) => b.onclick = () => { S.lb.compare = b.dataset.lbm === "1"; drawLb(); });
+  root.querySelector("[data-lbx]").focus();
+}
+function lbGo(d) { const len = lbList().length, i = S.lb.idx + d; if (i >= 0 && i < len) { S.lb.idx = i; drawLb(); } }
+document.addEventListener("keydown", (e) => {
+  if (!S.lb) return;
+  if (e.key === "Escape") closeLb(); else if (e.key === "ArrowRight") lbGo(1); else if (e.key === "ArrowLeft") lbGo(-1);
+  else if (e.key.toLowerCase() === "c") { S.lb.compare = !S.lb.compare; drawLb(); }
+});
+
+/* ───────── toolbar ───────── */
+function seg(id, items, key, after) {
+  const el = $(id); el.innerHTML = items.map(([v, l]) => `<button data-v="${v}" aria-pressed="${String(S[key]) === String(v)}">${l}</button>`).join("");
+  el.onclick = (e) => { const b = e.target.closest("button"); if (!b) return; S[key] = typeof S[key] === "boolean" ? b.dataset.v === "true" : b.dataset.v; after?.(); drawBar(); render(); };
+}
+function resetInteraction() { S.sel = null; S.filter = null; S.rejecting = false; S.draftImgs = []; S.draftText = ""; S.result = null; S.manual = {}; }
+function drawBar() {
+  seg("#segCase", Object.entries(CASES).map(([k, c]) => [k, c.label]), "case", resetInteraction);
+  seg("#segState", STATES, "state", resetInteraction);
+  seg("#segMode", [["before", "改前"], ["after", "改后"]], "mode");
+  seg("#segW", [[false, "宽栏"], [true, "窄栏 400"]], "narrow");
+  seg("#segTheme", [["light", "亮"], ["dark", "暗"]], "theme");
+  $("#segCase").style.opacity = S.state === "legacy" ? ".45" : 1;
+}
+$("#noteBtn").onclick = () => { const b = $("#noteBtn"), o = b.getAttribute("aria-expanded") !== "true"; b.setAttribute("aria-expanded", o); $("#noteBody").hidden = !o; };
+const q = new URLSearchParams(location.search);
+for (const k of ["case", "state", "mode", "theme"]) if (q.get(k)) S[k] = q.get(k);
+if (q.get("narrow")) S.narrow = true;
+drawBar(); render();
+if (q.get("lb")) openLb("act", +q.get("lb") - 1);
+</script>
+</body>
+</html>

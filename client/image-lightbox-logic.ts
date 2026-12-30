@@ -45,3 +45,44 @@ export function galleryFromSources(sources: readonly { src: string; alt: string 
   if (index < 0) return singleImage(clickedSrc, "");
   return { images, index };
 }
+
+type PointerPoint = { pointerId: number; clientX: number; clientY: number };
+
+// Browsers can still send click after a captured drag. Remember the entire
+// gesture, including excursions that end back at the starting point.
+export function createLightboxGesture() {
+  let start: PointerPoint | null = null;
+  let blocked = false;
+
+  function interrupt() {
+    start = null;
+    blocked = true;
+  }
+
+  function move({ pointerId, clientX, clientY }: PointerPoint) {
+    if (!start || start.pointerId !== pointerId) return null;
+    const x = clientX - start.clientX;
+    const y = clientY - start.clientY;
+    if (Math.hypot(x, y) > 6) blocked = true;
+    return blocked ? { x, y } : null;
+  }
+
+  return {
+    down({ pointerId, clientX, clientY }: PointerPoint) {
+      if (start && start.pointerId !== pointerId) return interrupt();
+      start = { pointerId, clientX, clientY };
+      blocked = false;
+    },
+    move,
+    up(point: PointerPoint) {
+      if (start?.pointerId !== point.pointerId) return;
+      move(point);
+      start = null;
+    },
+    cancel(pointerId: number) {
+      if (start?.pointerId === pointerId) interrupt();
+    },
+    interrupt,
+    canClick: () => !blocked && !start,
+  };
+}

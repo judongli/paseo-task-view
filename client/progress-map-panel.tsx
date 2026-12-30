@@ -1,9 +1,8 @@
-import React, { useCallback, useMemo, useState } from "react";
+import React, { useMemo } from "react";
 import { ActivityIndicator, Pressable, StyleSheet, Text, View } from "react-native";
 import type { PluginAgentSnapshot, PluginTheme, PluginWorkspaceSnapshot } from "@getpaseo/plugin";
 import {
   useAgents,
-  useComposers,
   usePaseo,
   useWorkspace,
   useWorkspaces,
@@ -13,9 +12,6 @@ import {
 import { useQuery } from "@tanstack/react-query";
 import type { RouteBook } from "../shared/route-contracts";
 import { SECRETARY_ROLE_LABEL, SECRETARY_ROLE_VALUE } from "../shared/secretary-contracts";
-import {
-  useSafeWorkspaceLayout,
-} from "./layout-bridge";
 import { readTaskParentId } from "./task-tree";
 import { RoutePanel, type RoutePanelProps } from "./route-panel";
 import { useRouteBook } from "./use-route-book";
@@ -134,48 +130,18 @@ export function ProgressMapPanel(props: PluginWorkspacePanelProps) {
 }
 
 function WorkspaceProgressMap({ workspaceId, theme, host }: PluginWorkspacePanelProps) {
-  const layout = useSafeWorkspaceLayout(workspaceId);
-  const composerSelector = useMemo(() => ({ focused: true as const }), []);
-  const composers = useComposers(composerSelector);
-  const { book, loading, error, refresh, accept } = useRouteBook(workspaceId);
-  const [actionError, setActionError] = useState<string | null>(null);
-
-  const openBeside = useCallback(() => {
-    if (!layout) return;
-    setActionError(null);
-    try {
-      layout.open(
-        { panelId: "paseo-task-view/task-map", params: {} },
-        { placement: { type: "beside" }, intent: "reveal" },
-      );
-    } catch (error) {
-      setActionError(error instanceof Error ? error.message : String(error));
-    }
-  }, [layout]);
-
-  const sendToLeader = useCallback((prompt: string) => {
-    const composer = composers[0];
-    if (!composer) {
-      setActionError("未找到当前对话输入框");
-      return;
-    }
-    setActionError(null);
-    composer.insertText(prompt);
-    void composer.focus().catch(() => {});
-  }, [composers]);
-
+  const { book, loading, error, refresh } = useRouteBook(workspaceId);
   const headerActions = (
     <View style={styles.actions}>
-      {layout ? <HeaderAction title="分屏" theme={theme} onPress={openBeside} /> : null}
       <HeaderAction title="刷新" theme={theme} onPress={() => void refresh()} />
     </View>
   );
 
   return (
     <View style={[styles.container, { backgroundColor: theme.colors.surface0 }]}>
-      {book && (actionError || error) ? (
+      {book && error ? (
         <Text accessibilityLiveRegion="polite" style={[styles.errorText, { color: theme.colors.statusDanger }]}>
-          {actionError || error}
+          {error}
         </Text>
       ) : null}
       {book ? (
@@ -184,8 +150,6 @@ function WorkspaceProgressMap({ workspaceId, theme, host }: PluginWorkspacePanel
           book={book}
           theme={theme}
           headerActions={headerActions}
-          onBookChange={accept}
-          onSendToLeader={sendToLeader}
         />
       ) : (
         <View style={styles.empty}>
@@ -201,7 +165,7 @@ function WorkspaceProgressMap({ workspaceId, theme, host }: PluginWorkspacePanel
   );
 }
 
-type LoadedMapProps = Pick<RoutePanelProps, "book" | "theme" | "headerActions" | "onBookChange" | "onSendToLeader"> & {
+type LoadedMapProps = Pick<RoutePanelProps, "book" | "theme" | "headerActions"> & {
   hostId: string;
 };
 

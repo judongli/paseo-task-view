@@ -2,7 +2,7 @@ import type { PluginOpenScreenInput } from "@getpaseo/plugin/client";
 
 type Listener = () => void;
 
-export const OVERVIEW_SCREEN_ID = "overview";
+export const SECRETARY_SCREEN_ID = "secretary";
 
 let openScreenFn: ((input: PluginOpenScreenInput) => void) | null = null;
 let returnToLastWorkspaceFn: (() => boolean) | null = null;
@@ -10,9 +10,7 @@ let lastWorkspaceId: string | null = null;
 let isSecretaryActive = false;
 let focusRequestSeq = 0;
 let agendaFocusSeq = 0;
-let isOverviewActive = false;
-let dockTargetSeq = 0;
-let dockTargetWorkspaceId: string | null = null;
+let pendingTarget: string | null = null;
 const listeners = new Set<Listener>();
 
 function emit() {
@@ -29,6 +27,13 @@ export function registerSecretaryScreenOpener(
   fn: ((input: PluginOpenScreenInput) => void) | null,
 ) {
   openScreenFn = fn;
+  if (!fn) {
+    pendingTarget = null;
+    lastWorkspaceId = null;
+    returnToLastWorkspaceFn = null;
+    isSecretaryActive = false;
+    listeners.clear();
+  }
 }
 
 export function registerReturnToWorkspaceHandler(fn: (() => boolean) | null) {
@@ -64,61 +69,46 @@ export function getSecretaryAgendaFocusSeq(): number {
   return agendaFocusSeq;
 }
 
-export function openSecretaryScreen(): boolean {
+function showSecretary(target: string | null, agenda = false): boolean {
   if (!openScreenFn) return false;
-  focusRequestSeq++;
-  openScreenFn({ screenId: "secretary" });
+  // Publish before navigation so a synchronous mount can consume the request.
+  pendingTarget = target;
+  if (agenda) agendaFocusSeq++;
+  else focusRequestSeq++;
+  if (!isSecretaryActive) {
+    try {
+      openScreenFn({ screenId: SECRETARY_SCREEN_ID });
+    } catch (error) {
+      pendingTarget = null;
+      throw error;
+    }
+  }
   emit();
   return true;
+}
+
+export function openSecretaryScreen(): boolean {
+  return showSecretary(null);
 }
 
 export function openSecretaryAgenda(): boolean {
-  if (!openScreenFn) return false;
-  agendaFocusSeq++;
-  if (!isSecretaryActive) {
-    openScreenFn({ screenId: "secretary" });
-  }
-  emit();
-  return true;
+  return showSecretary(null, true);
 }
 
-export function setOverviewScreenActive(active: boolean) {
-  if (isOverviewActive === active) return;
-  isOverviewActive = active;
-  emit();
+export function requestDockTarget(workspaceId: string): boolean {
+  if (!workspaceId.trim() || !openScreenFn) return false;
+  return showSecretary(workspaceId);
 }
 
-export function getOverviewScreenActive(): boolean {
-  return isOverviewActive;
+/** Read on screen mount and on navigation notifications. Never persisted in the URL. */
+export function consumeSecretaryTarget(): string | null {
+  const target = pendingTarget;
+  pendingTarget = null;
+  return target;
 }
 
-/** ⌘M: open the Leader overview, or return to the last workspace when it is already open. */
-export function toggleOverviewScreen(): boolean {
-  if (isOverviewActive) return returnToLastWorkspaceFn ? returnToLastWorkspaceFn() : false;
-  if (!openScreenFn) return false;
-  openScreenFn({ screenId: OVERVIEW_SCREEN_ID });
-  return true;
-}
-
-/** Ask the sidebar Secretary dock to aim its composer at a Leader (like typing "@Leader"). */
-export function requestDockTarget(workspaceId: string) {
-  dockTargetWorkspaceId = workspaceId;
-  dockTargetSeq++;
-  emit();
-}
-
-export function getDockTargetRequest(): { seq: number; workspaceId: string | null } {
-  return { seq: dockTargetSeq, workspaceId: dockTargetWorkspaceId };
-}
-
-export function toggleSecretaryScreen(): boolean {
-  if (isSecretaryActive) {
-    if (returnToLastWorkspaceFn && returnToLastWorkspaceFn()) {
-      return true;
-    }
-    return false;
-  }
-  return openSecretaryScreen();
+export function returnToWorkspace(): boolean {
+  return returnToLastWorkspaceFn?.() ?? false;
 }
 
 export function subscribeSecretaryNav(listener: Listener): () => void {

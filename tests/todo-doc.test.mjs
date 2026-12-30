@@ -1,3 +1,4 @@
+import { secretaryContext } from "./secretary-tool-context.mjs";
 import assert from "node:assert/strict";
 import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
@@ -99,12 +100,13 @@ test("Secretary agent tools expose secretary_todo_read/write and remove legacy a
     const todoRead = tools.find((t) => t.name === "secretary_todo_read");
     const todoWrite = tools.find((t) => t.name === "secretary_todo_write");
 
-    const r1 = JSON.parse((await todoRead.execute({})).text);
+    const context = secretaryContext();
+    const r1 = JSON.parse((await todoRead.execute({}, context)).text);
     assert.equal(r1.doc.id, TODO_DOC_ID);
 
     // Append mode
     const wAppend = JSON.parse(
-      (await todoWrite.execute({ mode: "append", content: "- [ ] 找设计对稿" })).text,
+      (await todoWrite.execute({ mode: "append", content: "- [ ] 找设计对稿" }, context)).text,
     );
     assert.equal(wAppend.ok, true);
     assert.ok(wAppend.doc.content.includes("找设计对稿"));
@@ -114,7 +116,7 @@ test("Secretary agent tools expose secretary_todo_read/write and remove legacy a
       mode: "replace",
       content: "# 待办\n\n覆盖",
       expectedVersion: r1.doc.revision,
-    });
+    }, context);
     assert.equal(wConflict.isError, true);
 
     // Fresh replace with expectedVersion succeeds
@@ -124,7 +126,7 @@ test("Secretary agent tools expose secretary_todo_read/write and remove legacy a
           mode: "replace",
           content: "# 待办\n\n- [x] 找设计对稿\n",
           expectedVersion: wAppend.doc.revision,
-        })
+        }, context)
       ).text,
     );
     assert.equal(wReplace.ok, true);

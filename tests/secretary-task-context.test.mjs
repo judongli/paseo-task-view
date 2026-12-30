@@ -1,3 +1,4 @@
+import { secretaryContext } from "./secretary-tool-context.mjs";
 import assert from "node:assert/strict";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
@@ -48,7 +49,7 @@ function setup({ workspaces, agents = [], planStore, summaries = [] }) {
     async call(name, input) {
       const tool = tools.find((candidate) => candidate.name === name);
       assert.ok(tool, `Missing registered tool: ${name}`);
-      const result = await tool.execute(tool.input.parse(input), { paseo, signal: new AbortController().signal });
+      const result = await tool.execute(tool.input.parse(input), secretaryContext(paseo));
       assert.notEqual(result.isError, true, result.text);
       return JSON.parse(result.text);
     },

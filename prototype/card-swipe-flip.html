@@ -1,0 +1,229 @@
+<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Leader 卡片横滑看进展图 · 原型</title>
+<style>
+  :root {
+    --bg: #f6f5f2; --card: #fff; --fg: #1d1d1b; --muted: #77746d; --border: #e3e0d9;
+    --rail: #6b7a8f; --accent: #2f6fde; --ok: #2e9d6a; --warn: #d48a1e;
+    --ease: cubic-bezier(0.22, 1, 0.36, 1); --dur: 300ms;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg);
+    font: 14px/1.55 -apple-system, "PingFang SC", system-ui, sans-serif; }
+  /* Feed is the vertical scroller; contain stops trackpad back/forward navigation. */
+  #feed { height: 100%; overflow-y: auto; overscroll-behavior-x: contain; padding: 20px 12px 120px; }
+  .col { max-width: 640px; margin: 0 auto; display: flex; flex-direction: column; gap: 14px; }
+  .bubble { align-self: flex-end; background: #ebe8e1; border-radius: 12px; padding: 8px 12px; max-width: 80%; }
+  .tip { font-size: 12px; color: var(--muted); text-align: center; }
+
+  .card { background: var(--card); border: 1px solid var(--border); border-left: 3px solid var(--rail);
+    border-radius: 10px; overflow: hidden; touch-action: pan-y; transition: height var(--dur) var(--ease); }
+  .head { display: flex; align-items: center; gap: 8px; padding: 8px 12px; background: #f1f0ec;
+    border-bottom: 1px solid var(--border); font-size: 12px; }
+  .head b { font-size: 13px; }
+  .head .sp { flex: 1; }
+  .dots { display: flex; gap: 4px; align-items: center; }
+  .dots i { width: 6px; height: 6px; border-radius: 3px; background: #cfcbc2; transition: all var(--dur) var(--ease); }
+  .dots i.on { width: 14px; background: var(--rail); }
+  .face-label { color: var(--muted); min-width: 4em; text-align: right; }
+
+  .viewport { overflow: hidden; }
+  .track { display: flex; width: 200%; transform: translateX(0); transition: transform var(--dur) var(--ease); will-change: transform; }
+  .track.dragging { transition: none; }
+  .face { width: 50%; padding: 12px 14px; align-self: flex-start; }
+  .face p { margin: 0 0 8px; }
+  /* Settled hidden face must not stretch the track; un-idled before every flip so it can be measured. */
+  .face.idle { max-height: 0; overflow: hidden; padding-top: 0; padding-bottom: 0; }
+
+  .wide { overflow-x: auto; border: 1px solid var(--border); border-radius: 6px; margin: 8px 0; }
+  .wide table { border-collapse: collapse; min-width: 900px; font-size: 12px; }
+  .wide td, .wide th { padding: 6px 10px; border-bottom: 1px solid var(--border); white-space: nowrap; text-align: left; }
+  pre { overflow-x: auto; background: #f4f3ef; padding: 8px 10px; border-radius: 6px; font-size: 12px; margin: 8px 0; }
+
+  /* Map face: stand-in for the real RoutePanel in embedded mode. */
+  .goal { font-weight: 600; margin-bottom: 6px; }
+  .steps { list-style: none; margin: 0; padding: 0; }
+  .step { border-left: 2px solid var(--border); padding: 0 0 12px 14px; position: relative; }
+  .step::before { content: ""; position: absolute; left: -6px; top: 4px; width: 10px; height: 10px; border-radius: 5px;
+    background: var(--card); border: 2px solid var(--border); }
+  .step.done::before { background: var(--ok); border-color: var(--ok); }
+  .step.now::before { background: var(--warn); border-color: var(--warn); }
+  .step summary { cursor: pointer; }
+  .step .detail { color: var(--muted); font-size: 12px; margin-top: 4px; }
+  .btn { display: inline-block; margin-top: 8px; padding: 5px 12px; border-radius: 6px; border: 1px solid var(--accent);
+    background: var(--accent); color: #fff; font-size: 12px; cursor: pointer; }
+  .btn:hover { filter: brightness(1.08); }
+  .btn:active { transform: translateY(1px); }
+  .loading { color: var(--muted); padding: 28px 0; text-align: center; }
+
+  #log { position: fixed; right: 10px; bottom: 10px; font: 11px/1.4 ui-monospace, monospace; background: #1d1d1bdd;
+    color: #e9e6df; padding: 6px 8px; border-radius: 6px; pointer-events: none; max-width: 60vw; }
+</style>
+</head>
+<body>
+<div id="feed"><div class="col" id="col">
+  <div class="tip">触控板两指左右滑 / 手机单指左右滑 Leader 卡片：向左滑看进展图，向右滑回到消息</div>
+  <div class="bubble">首页改版进度怎样了？</div>
+</div></div>
+<div id="log">gesture: idle</div>
+
+<template id="card-tpl">
+  <article class="card">
+    <header class="head">
+      <b class="title"></b><span class="sp"></span>
+      <span class="face-label">消息</span>
+      <span class="dots" aria-hidden="true"><i class="on"></i><i></i></span>
+    </header>
+    <div class="viewport"><div class="track">
+      <section class="face msg"></section>
+      <section class="face map idle" aria-label="进展图"></section>
+    </div></div>
+  </article>
+</template>
+
+<script>
+const CARDS = [
+  { title: "首页改版", body: `<p>第 2 步「组件替换」做完了，截图已挂在进展图上。下面是对比表（这张表可以横向滚，横滑表格不会翻卡片）：</p>
+    <div class="wide"><table><tr><th>页面</th><th>旧 LCP</th><th>新 LCP</th><th>CLS</th><th>JS 体积</th><th>备注</th><th>负责人</th><th>状态</th></tr>
+    <tr><td>首页</td><td>3.1s</td><td>1.9s</td><td>0.02</td><td>142kb</td><td>换了首图格式</td><td>Worker A</td><td>完成</td></tr>
+    <tr><td>列表页</td><td>2.7s</td><td>2.2s</td><td>0.05</td><td>188kb</td><td>虚拟列表待接入</td><td>Worker B</td><td>进行中</td></tr></table></div>
+    <p>需要你确认首图配色，确认后进入第 3 步。</p>`, steps: 4, now: 2 },
+  { title: "登录重构", body: `<p>代码块同理，横滑代码不会翻卡片：</p>
+    <pre>export async function signIn(email: string, password: string): Promise&lt;Session&gt; { const res = await api.post("/auth", { email, password }); return parseSession(res); }</pre>
+    <p>测试全绿，准备提审。</p>`, steps: 3, now: 3 },
+  { title: "周报自动化", body: `<p>短消息：已开工，Worker 正在拉数据。</p>`, steps: 5, now: 1 },
+];
+const STEP_NAMES = ["方案定稿，交出预览图", "组件替换完成，截图对比", "首图配色确认", "上线并回归", "交周报模板"];
+
+const log = (s) => { document.getElementById("log").textContent = "gesture: " + s; };
+const feed = document.getElementById("feed");
+
+function renderMap(c) {
+  const items = Array.from({ length: c.steps }, (_, i) => {
+    const cls = i + 1 < c.now ? "done" : i + 1 === c.now ? "now" : "";
+    return `<li class="step ${cls}"><details ${i + 1 === c.now ? "open" : ""}><summary>${i + 1}. ${STEP_NAMES[i]}</summary>
+      <div class="detail">交出：${STEP_NAMES[i]}。验收点：截图与预览一致。</div>
+      ${i + 1 === c.now ? '<button class="btn" onclick="alert(\'真实实现里会走现有的验收流程\')">去验收</button>' : ""}</details></li>`;
+  }).join("");
+  return `<div class="goal">目标：${c.title}上线，指标达标</div><ul class="steps">${items}</ul>`;
+}
+
+// Is there a horizontally scrollable ancestor (inside the card) that can still move in this direction?
+function innerScrollerCanTake(target, card, dx) {
+  for (let el = target; el && el !== card; el = el.parentElement) {
+    if (el.scrollWidth > el.clientWidth + 1 && getComputedStyle(el).overflowX !== "hidden") {
+      if (dx > 0 && el.scrollLeft + el.clientWidth < el.scrollWidth - 1) return true;
+      if (dx < 0 && el.scrollLeft > 0) return true;
+      return "edge"; // at the edge: still owned by the scroller for this gesture
+    }
+  }
+  return false;
+}
+
+function mountCard(c) {
+  const node = document.getElementById("card-tpl").content.firstElementChild.cloneNode(true);
+  node.querySelector(".title").textContent = c.title;
+  const msg = node.querySelector(".msg"), map = node.querySelector(".map");
+  const track = node.querySelector(".track"), label = node.querySelector(".face-label");
+  const dots = node.querySelectorAll(".dots i");
+  msg.innerHTML = c.body;
+  let face = "msg", mapLoaded = false, savedScroll = 0;
+
+  const faceHeight = (f) => (f === "msg" ? msg : map).offsetHeight + node.querySelector(".head").offsetHeight + 2;
+  const lockHeight = () => { node.style.height = node.offsetHeight + "px"; };
+
+  function ensureMap() {
+    if (mapLoaded) return;
+    mapLoaded = true;
+    map.innerHTML = '<div class="loading">加载进展图…</div>';
+    setTimeout(() => { map.innerHTML = renderMap(c); if (face === "map") node.style.height = faceHeight("map") + "px"; }, 250);
+  }
+
+  function setFace(next) {
+    if (next === face) { // snap back after a short drag
+      track.style.transform = `translateX(${face === "map" ? -50 : 0}%)`;
+      setTimeout(() => (face === "map" ? msg : map).classList.add("idle"), 320);
+      return;
+    }
+    if (next === "map") { savedScroll = feed.scrollTop; ensureMap(); }
+    lockHeight();
+    msg.classList.remove("idle"); map.classList.remove("idle");
+    face = next;
+    track.style.transform = `translateX(${next === "map" ? -50 : 0}%)`;
+    requestAnimationFrame(() => { node.style.height = faceHeight(next) + "px"; });
+    label.textContent = next === "map" ? "进展图" : "消息";
+    dots[0].classList.toggle("on", next === "msg"); dots[1].classList.toggle("on", next === "map");
+    if (next === "msg") feed.scrollTo({ top: savedScroll, behavior: "smooth" });
+  }
+  // After the height transition, release to auto so the map can grow (expanding a step) naturally.
+  node.addEventListener("transitionend", (e) => { if (e.target !== node || e.propertyName !== "height") return;
+    (face === "map" ? msg : map).classList.add("idle");
+    node.style.height = "";
+  });
+
+  // ---- Trackpad: horizontal wheel, one flip per gesture, momentum ignored. ----
+  const WHEEL_THRESHOLD = 50, GESTURE_GAP_MS = 140, AXIS_RATIO = 1.5;
+  let w = null; // { axis, acc, fired, owner, last }
+  node.addEventListener("wheel", (e) => {
+    const now = performance.now();
+    if (!w || now - w.last > GESTURE_GAP_MS) {
+      const axis = Math.abs(e.deltaX) > Math.abs(e.deltaY) * AXIS_RATIO ? "x" : "y";
+      w = { axis, acc: 0, fired: false, owner: axis === "x" ? innerScrollerCanTake(e.target, node, e.deltaX) : false };
+    }
+    w.last = now;
+    if (w.axis !== "x") return log("vertical → feed scrolls");
+    if (w.owner) return log("inner scroller owns this swipe");
+    e.preventDefault(); // blocks browser back/forward swipe while we own it
+    if (w.fired) return log("momentum ignored");
+    w.acc += e.deltaX;
+    const want = w.acc > 0 ? "map" : "msg";
+    if (Math.abs(w.acc) >= WHEEL_THRESHOLD && want !== face) { w.fired = true; setFace(want); log("flip → " + want); }
+    else log("accumulating " + Math.round(w.acc));
+  }, { passive: false });
+
+  // ---- Touch: finger-following drag, axis decided after 10px. ----
+  const EDGE_PX = 24, AXIS_PX = 10, FLIP_RATIO = 0.25, FLIP_VELOCITY = 0.4;
+  let t = null;
+  node.addEventListener("touchstart", (e) => {
+    const p = e.touches[0];
+    if (e.touches.length > 1 || p.clientX < EDGE_PX || p.clientX > innerWidth - EDGE_PX) { t = null; return log("screen edge → system back"); }
+    t = { x: p.clientX, y: p.clientY, t0: performance.now(), axis: null, target: e.target };
+  }, { passive: true });
+  node.addEventListener("touchmove", (e) => {
+    if (!t) return;
+    const p = e.touches[0], dx = p.clientX - t.x, dy = p.clientY - t.y;
+    if (!t.axis) {
+      if (Math.hypot(dx, dy) < AXIS_PX) return;
+      t.axis = Math.abs(dx) > Math.abs(dy) * AXIS_RATIO && !innerScrollerCanTake(t.target, node, -dx) ? "x" : "y";
+      if (t.axis === "x") ensureMap();
+    }
+    if (t.axis !== "x") return;
+    e.preventDefault();
+    msg.classList.remove("idle"); map.classList.remove("idle");
+    const width = node.offsetWidth, base = face === "map" ? -width : 0;
+    let off = base + dx;
+    if (off > 0 || off < -width) off = base + dx * 0.25; // rubber band past either face
+    track.classList.add("dragging");
+    track.style.transform = `translateX(${(off / (width * 2)) * 100}%)`;
+    log("dragging " + Math.round(dx));
+  }, { passive: false });
+  node.addEventListener("touchend", (e) => {
+    if (!t || t.axis !== "x") { t = null; return; }
+    const dx = e.changedTouches[0].clientX - t.x, v = Math.abs(dx) / (performance.now() - t.t0);
+    track.classList.remove("dragging");
+    const passed = Math.abs(dx) > node.offsetWidth * FLIP_RATIO || v > FLIP_VELOCITY;
+    const want = dx < 0 ? "map" : "msg";
+    setFace(passed ? want : face);
+    log(passed ? "flip → " + want : "snap back");
+    t = null;
+  });
+
+  document.getElementById("col").appendChild(node);
+}
+CARDS.forEach(mountCard);
+</script>
+</body>
+</html>

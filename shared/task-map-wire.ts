@@ -56,6 +56,8 @@ export const stepWireSchema = z.object({
 });
 
 export const decideWireSchema = z.object({
+  reason: z.string().trim().min(1).optional(),
+  supersedesAt: z.string().optional(),
   thingId,
   text: z.string(),
   stepId: z.string().optional(),

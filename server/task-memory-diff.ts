@@ -1,3 +1,4 @@
+import { redact } from "./memory-redaction";
 import type { ReflowEvent } from "./task-reflow";
 import type { PaseoWorkspace } from "@getpaseo/client";
 import { createHash } from "node:crypto";
@@ -27,6 +28,7 @@ const snapshotTaskSchema = z.object({
   workspaceId: z.string(),
   title: snapshotTextSchema,
   project: z.string(),
+  projectId: z.string().optional(),
   branch: z.string(),
   bucket: taskBucketSchema,
   completedAt: z.string().nullable(),
@@ -36,6 +38,7 @@ const snapshotTaskSchema = z.object({
 });
 export const taskMemorySnapshotSchema = z.object({
   version: z.literal(2),
+  reflowAcknowledged: z.array(z.string()).optional(),
   reflowCheckpoint: z.string().datetime().optional(),
   tasks: z.array(snapshotTaskSchema),
   pendingBaseline: z.array(z.string()).optional(),
@@ -67,6 +70,7 @@ type TaskMemoryTaskDelta = {
   title: string;
   previousTitle?: string;
   project: string;
+  projectId?: string;
   branch: string;
   oldBucket: TaskBucket | null;
   newBucket: TaskBucket | null;
@@ -78,6 +82,7 @@ type TaskMemoryTaskDelta = {
 
 export type TaskMemoryDelta = {
   hasChanges: boolean;
+  hasMore?: boolean;
   baseline: boolean;
   tasks: TaskMemoryTaskDelta[];
   // Commit only after a successful worker. Baselines acknowledge complete root
@@ -96,7 +101,7 @@ function compareIds(a: string, b: string): number {
 }
 
 function briefText(value: string, max: number): string {
-  return truncateTimelineText(value.replace(/\s+/g, " ").trim(), max);
+  return truncateTimelineText(redact(value).replace(/\s+/g, " ").trim(), max);
 }
 
 function summaryExcerpt(value: string, max: number): string {
@@ -121,7 +126,7 @@ function summaryExcerpt(value: string, max: number): string {
 }
 
 function snapshotText(value: string | null | undefined, max: number, sanitize = briefText) {
-  const text = value ?? "";
+  const text = redact(value ?? "");
   return { digest: createHash("sha256").update(text).digest("hex"), excerpt: sanitize(text, max) };
 }
 
@@ -161,6 +166,7 @@ export function buildTaskMemorySnapshot(
       return {
         workspaceId: workspace.id,
         title: snapshotText(workspace.title?.trim() || workspace.name, 120),
+        ...(workspace.projectId ? { projectId: redact(workspace.projectId) } : {}),
         project: briefText(workspace.projectCustomName?.trim() || workspace.projectDisplayName || "", 80),
         branch: briefText(workspace.gitRuntime?.currentBranch ?? "", 90),
         bucket,
@@ -238,6 +244,7 @@ function baselineOverview(current: TaskMemorySnapshot, previous?: TaskMemorySnap
       change: "baseline",
       title: entry.title.excerpt,
       project: entry.project,
+      ...(entry.projectId ? { projectId: entry.projectId } : {}),
       branch: entry.branch,
       oldBucket: null,
       newBucket: entry.bucket,
@@ -300,13 +307,20 @@ function baselineOverview(current: TaskMemorySnapshot, previous?: TaskMemorySnap
   };
 }
 
-export function diffTaskMemory(previous: TaskMemorySnapshot | null, current: TaskMemorySnapshot): TaskMemoryDelta {
+export function diffTaskMemory(previous: TaskMemorySnapshot | null, current: TaskMemorySnapshot, maxTasks?: number): TaskMemoryDelta {
+  // Sync workers must account for every delivery, including unsampled nodes.
+  // Only historical completions are pre-acknowledged on a fresh installation.
+  const baseline = !previous;
+  if (maxTasks !== undefined) {
+    previous ??= { version: 2, tasks: current.tasks.filter(t => !t.includeInBaseline) };
+    if (previous.pendingBaseline?.length) previous = { ...previous, pendingBaseline: undefined };
+  }
   if (!previous) return baselineOverview(current);
   if (previous.pendingBaseline?.length) {
     const continuation = baselineOverview(current, previous);
     if (continuation.hasChanges) return continuation;
   }
-  const baseline = false;
+  let hasMore = false;
   const beforeById = new Map(previous.tasks.map((task) => [task.workspaceId, task]));
   const afterById = new Map(current.tasks.map((task) => [task.workspaceId, task]));
   const nextById = new Map(beforeById);
@@ -318,7 +332,7 @@ export function diffTaskMemory(previous: TaskMemorySnapshot | null, current: Tas
     const after = afterById.get(id);
     const shown = after ?? before!;
     const renamed = !!before && !!after && before.title.digest !== after.title.digest;
-    const taskChanged = !before || !after || renamed || before.bucket !== after.bucket;
+    const taskChanged = !before || !after || renamed || before.projectId !== after.projectId || before.bucket !== after.bucket;
     // A missing root is one task removal, not an individual removal of every archived node.
     const changes = after ? diffNodes(before?.nodes ?? [], after.nodes) : [];
     if (!taskChanged && changes.length === 0) continue;
@@ -329,6 +343,7 @@ export function diffTaskMemory(previous: TaskMemorySnapshot | null, current: Tas
       title: shown.title.excerpt,
       ...(renamed ? { previousTitle: before!.title.excerpt } : {}),
       project: shown.project,
+      ...(shown.projectId ? { projectId: shown.projectId } : {}),
       branch: shown.branch,
       oldBucket: before?.bucket ?? null,
       newBucket: after?.bucket ?? null,
@@ -337,7 +352,12 @@ export function diffTaskMemory(previous: TaskMemorySnapshot | null, current: Tas
     };
     const taskCost = JSON.stringify(task).length + Number(tasks.length > 0);
     const firstNodeCost = changes.length ? JSON.stringify(changes[0].delta).length : 0;
-    if (taskCost + (taskChanged ? 0 : firstNodeCost) > remaining) break;
+    if (tasks.length >= (maxTasks ?? Infinity) || taskCost + (taskChanged ? 0 : firstNodeCost) > remaining) {
+      if (!tasks.length) throw new Error("Task delta exceeds budget");
+      hasMore = true;
+      break;
+    }
+    if (baseline) task.change = "baseline";
     remaining -= taskCost;
     tasks.push(task);
     if (!after) {
@@ -355,11 +375,15 @@ export function diffTaskMemory(previous: TaskMemorySnapshot | null, current: Tas
       else nextNodes.delete(nodeId);
     }
     nextById.set(id, { ...after, nodes: [...nextNodes.values()].sort((a, b) => compareIds(nodeKey(a), nodeKey(b))) });
-    if (task.nodes.length < changes.length) break;
+    if (task.nodes.length < changes.length) {
+      hasMore = true;
+      break;
+    }
   }
   return {
     hasChanges: tasks.length > 0,
     baseline,
+    ...(hasMore ? { hasMore } : {}),
     tasks,
     nextSnapshot: { version: 2, tasks: [...nextById.values()].sort((a, b) => compareIds(a.workspaceId, b.workspaceId)) },
   };

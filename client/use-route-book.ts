@@ -31,5 +31,5 @@ export function useRouteBook(workspaceId: string) {
   const watchInput = useMemo(() => ({ workspaceId }), [workspaceId]);
   useSubscription(watchRouteSubscription, watchInput, useCallback((event: { book: RouteBook }) => accept(event.book), [accept]));
 
-  return { book, loading, error, refresh, accept };
+  return { book, loading, error, refresh };
 }

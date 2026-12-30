@@ -1,3 +1,4 @@
+import { secretaryContext } from "./secretary-tool-context.mjs";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { buildLeaderSystemPrompt, leaderMessageSecretaryTool } from "../server/plan-agent-tools.ts";
@@ -62,7 +63,7 @@ test("a Leader sends a queued, attributed collaboration request to the Secretary
     secretaryAgentId: "task-secretary",
     workspaceId: "root-task",
     workspaceTitle: "Documentation review",
-    note: "消息已异步发送给 ✦ 秘书，秘书处理后会通过回复回传给你。",
+    note: "消息已异步发送给 ✦ 秘书，无需重复发送。",
   });
   assert.deepEqual(JSON.parse(result.text), result.structuredContent);
 
@@ -122,25 +123,145 @@ test("the message schema rejects blank and oversized requests", () => {
   assert.equal(input.parse({ message: ` ${"a".repeat(4000)} ` }).message.length, 4000);
 });
 
-test("Secretary can handle inbound requests without prompting Leaders to send them", () => {
-  assert.doesNotMatch(buildLeaderSystemPrompt(), /leader_message_secretary/);
+test("Leaders escalate selectively and Secretary replies in scope without a message loop", () => {
+  const leaderPrompt = buildLeaderSystemPrompt();
+  assert.match(leaderPrompt, /需要背景或协调.*leader_message_secretary.*联系秘书/);
+  assert.match(leaderPrompt, /核查请求据实回答.*不回执/);
+  assert.doesNotMatch(SECRETARY_SYSTEM_PROMPT, /office:.*不调用工具/);
+  assert.match(SECRETARY_SYSTEM_PROMPT, /授权范围内.*不回执.*决定、答复或交代负责人.*同回合.*老板可见.*联系了谁.*依据.*已发出.*核实/);
   assert.match(SECRETARY_SYSTEM_PROMPT, /来自任务 Leader.*secretary_reply_leader.*leaderAgentId.*workspaceId.*queue: true/);
 });
 
-test("Secretary can queue its collaboration reply while ordinary relays keep their existing delivery", async () => {
+test("Secretary schedules concrete follow-ups and avoids idle wakeups", () => {
+  assert.match(SECRETARY_SYSTEM_PROMPT, /接手委托后持续负责.*派给 Leader 不算交差.*每件接手的未交差事项.*稳定的 key 独立安排/);
+  assert.match(SECRETARY_SYSTEM_PROMPT, /secretary_followup.*action=schedule.*带时区.*ISO.*at.*reason.*同 key 改期.*action=cancel.*撤销/);
+  assert.match(SECRETARY_SYSTEM_PROMPT, /每次接到交办.*作出承诺.*action=list.*plans 和 pending/);
+  assert.match(SECRETARY_SYSTEM_PROMPT, /老板可见.*不写隐私密钥或内部推理/);
+  assert.match(SECRETARY_SYSTEM_PROMPT, /正常推进不用催.*无新依据不催.*暂缓/);
+  assert.match(SECRETARY_SYSTEM_PROMPT, /提醒本身不构成授权.*没事不设唤醒.*不做每日软件巡查.*不用原生 heartbeat/);
+  assert.doesNotMatch(SECRETARY_SYSTEM_PROMPT, /秘书只管派活|默认不互发消息/);
+});
+
+function replyFixture(agents = [leader], workspaces = [workspace]) {
   const { paseo, sent } = fixture();
   const markers = [];
   const agendaStore = { setReadMarker: async (id) => { markers.push(id); } };
   const tools = createSecretaryAgentTools(agendaStore, {}, {}, {});
   const reply = tools.find(({ name }) => name === "secretary_reply_leader");
-  const context = { paseo, agent: { id: "task-secretary" }, signal: new AbortController().signal };
+
+  paseo.agents.list = async () => ({ entries: agents.map(agent => ({ agent })) });
+  paseo.workspaces.list = async () => ({ entries: workspaces });
+  const context = secretaryContext(paseo);
+  const call = (input) => reply.execute(reply.input.parse({ agentId: leader.id, message: "Reply", ...input }), context);
+  return { paseo, sent, markers, call };
+}
+
+test("Secretary can queue its collaboration reply while ordinary relays keep their existing delivery", async () => {
+  const { paseo, sent, markers, call } = replyFixture();
   const route = { agentId: leader.id, workspaceId: workspace.id };
-  const result = await reply.execute(reply.input.parse({ ...route, message: "Recorded.", queue: true }), context);
+  const result = await call({ ...route, message: "Recorded.", queue: true });
   assert.deepEqual(JSON.parse(result.text), { ...route, ok: true, sent: true });
-  await reply.execute(reply.input.parse({ ...route, message: "User relay." }), context);
+  paseo.agents.list = paseo.workspaces.list = async () => assert.fail("ordinary relay needs no lookup");
+  await call({ ...route, message: "User relay." });
   assert.deepEqual(sent, [
     { id: leader.id, text: "Recorded.", options: { sourceAgentId: "task-secretary", activeTurnBehavior: "queue" } },
     { id: leader.id, text: "User relay.", options: undefined },
   ]);
   assert.deepEqual(markers, [workspace.id, workspace.id]);
+});
+
+test("Secretary rejects self delivery before lookup in either mode", async () => {
+  const { paseo, sent, markers, call } = replyFixture();
+  let lookups = 0;
+  paseo.agents.list = paseo.workspaces.list = async () => { lookups++; return { entries: [] }; };
+  for (const queue of [true, false]) {
+    const result = await call({ agentId: " task-secretary ", workspaceId: workspace.id, queue });
+    assert.equal(result.isError, true);
+  }
+  assert.equal(lookups, 0);
+  assert.deepEqual(sent, []);
+  assert.deepEqual(markers, []);
+});
+
+test("legacy replies without workspaceId resolve the actual workspace", async () => {
+  for (const queue of [true, undefined]) {
+    const { sent, markers, call } = replyFixture();
+    const result = await call({ queue });
+    assert.equal(JSON.parse(result.text).workspaceId, workspace.id);
+    assert.equal(sent.length, 1);
+    assert.deepEqual(markers, [workspace.id]);
+  }
+});
+
+test("queued replies never send or mark read on an unverified route", async () => {
+  for (const [agents, workspaces, workspaceId] of [
+    [[], [workspace]],
+    [[leader], []],
+    [[leader], [workspace, { id: "other" }], "other"],
+    [[leader, { ...leader, id: "replacement", updatedAt: "2026-12-01" }], [workspace]],
+    ...[{ background: true }, { internal: true }, { labels: secretaryLabels },
+      { parentAgentId: "parent" }, { labels: { "paseo.parent-agent-id": "parent" } }]
+      .map(fields => [[{ ...leader, ...fields }], [workspace]]),
+    ...[{ background: true }, { parentWorkspaceId: "parent" }, { metadata: { "paseo.taskParentWorkspaceId": "parent" } }]
+      .map(fields => [[leader], [{ ...workspace, ...fields }]]),
+  ]) {
+    const { sent, markers, call } = replyFixture(agents, workspaces);
+    assert.equal((await call({ queue: true, workspaceId })).isError, true);
+    assert.deepEqual(sent, []);
+    assert.deepEqual(markers, []);
+  }
+  const { paseo, sent, markers, call } = replyFixture();
+  paseo.agents.list = async () => { throw new Error("directory unavailable"); };
+  assert.equal((await call({ queue: true, workspaceId: workspace.id })).isError, true);
+  assert.deepEqual(sent, []);
+  assert.deepEqual(markers, []);
+});
+
+test("a newer child cannot displace the Secretary forwarding to a user-selected agent", async () => {
+  const sent = [];
+  const current = { id: "sec", background: true, labels: secretaryLabels, updatedAt: "2026-01-01" };
+  const child = { ...current, id: "child", parentAgentId: current.id, updatedAt: "2026-12-01" };
+  const paseo = { agents: {
+    list: async () => ({ entries: [{ agent: child }, { agent: current }] }),
+    ref: id => ({ send: async (text, options) => sent.push({ id, text, options }) }),
+  } };
+  const markers = [];
+  const tools = createSecretaryAgentTools({ setReadMarker: async id => markers.push(id) }, {}, {}, {});
+  const reply = tools.find(t => t.name === "secretary_reply_leader");
+  const input = { agentId: "explicit-worker", workspaceId: "chosen", message: "Forward this" };
+  const result = await reply.execute(input, { paseo, agent: current });
+  assert.ok(!result.isError);
+  assert.deepEqual(sent, [{ id: input.agentId, text: input.message, options: undefined }]);
+  assert.deepEqual(markers, ["chosen"]);
+});
+
+test("Secretary rechecks authority before queued replies and user-directed relays", async () => {
+  for (const queue of [true, false]) {
+    for (const failure of ["handoff", "offline"]) {
+      const effects = [];
+      const context = secretaryContext();
+      const list = context.paseo.agents.list;
+      let resolved = false;
+      let checks = 0;
+      context.paseo.agents.list = async options => {
+        if (!options?.filter) {
+          resolved = true;
+          return { entries: [{ agent: leader }] };
+        }
+        if (++checks === 1) return list(options);
+        assert.equal(resolved, queue);
+        if (failure === "offline") throw Error("directory unavailable");
+        return { entries: [{ agent: { id: "next", background: true, labels: secretaryLabels } }] };
+      };
+      context.paseo.workspaces = { list: async () => ({ entries: [workspace] }) };
+      context.paseo.agents.ref = () => ({ send: async () => effects.push("send") });
+      const agenda = { setReadMarker: async () => effects.push("read") };
+      const reply = createSecretaryAgentTools(agenda, {}, {}).find(t => t.name === "secretary_reply_leader");
+      const result = await reply.execute({ agentId: leader.id, workspaceId: workspace.id, message: "Test", queue }, context);
+      assert.deepEqual(effects, [], failure);
+      assert.equal(result.isError, true);
+      assert.equal(resolved, queue);
+      assert.equal(checks, 2);
+    }
+  }
 });

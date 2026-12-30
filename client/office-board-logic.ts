@@ -1,0 +1,347 @@
+import type { OfficeAction } from "../shared/office";
+import { parseMemoMarkdown, parseInlineMarkdown, type InlineToken } from "./memo-markdown";
+
+// Polls can rebuild the same point with its inherited Markdown.
+export function hasNewExplanation(held: OfficeAction | undefined, latest: OfficeAction) {
+  if (!held || latest.kind === "hide") return false;
+  return (
+    held.kind !== latest.kind ||
+    held.title !== latest.title ||
+    held.markdown !== latest.markdown ||
+    held.anchor !== latest.anchor ||
+    held.label !== latest.label ||
+    held.x !== latest.x ||
+    held.y !== latest.y ||
+    held.mark !== latest.mark ||
+    JSON.stringify(held.steps) !== JSON.stringify(latest.steps)
+  );
+}
+
+export type BoardBlock = {
+  kind: "heading" | "body" | "code" | "image" | "table" | "divider" | "quote";
+  text: string;
+  source: string;
+  level?: number;
+  rows?: string[][];
+  uri?: string;
+};
+
+export function inlineText(tokens: InlineToken[]): string {
+  return tokens
+    .map((t) =>
+      "children" in t && t.children ? inlineText(t.children) : t.type === "link" ? t.label : t.text
+    )
+    .join("");
+}
+
+function cells(line: string) {
+  const raw = line.trim().replace(/^\||\|$/g, "");
+  const parts = [""];
+  for (let i = 0; i < raw.length; i++) {
+    if (raw[i] === "\\" && raw[i + 1] === "|") {
+      parts[parts.length - 1] += "|";
+      i++;
+    } else if (raw[i] === "|") parts.push("");
+    else parts[parts.length - 1] += raw[i];
+  }
+  return parts.map((s) => s.trim());
+}
+
+export function boardBlocks(markdown: string) {
+  let key = 0;
+  const lines = parseMemoMarkdown(markdown, () => key++);
+  const result: BoardBlock[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const source = line.prefix + line.text;
+    if (line.kind === "image") {
+      result.push({
+        kind: "image",
+        text: line.alt || "插图",
+        source: line.alt,
+        uri: line.src,
+      });
+    } else if (line.kind === "code" || line.kind === "literal") {
+      result.push({ kind: "code", text: line.text, source: line.text });
+    } else if (line.kind === "divider") {
+      result.push({ kind: "divider", text: "", source: "" });
+    } else if (
+      line.kind === "plain" &&
+      source.includes("|") &&
+      lines[i + 1]?.kind === "plain" &&
+      lines[i + 1].text.includes("|") &&
+      cells(lines[i + 1].text).every((v) => /^:?-{2,}:?$/.test(v))
+    ) {
+      const rows = [cells(source)];
+      i++;
+      while (lines[i + 1]?.kind === "plain" && lines[i + 1].text.includes("|"))
+        rows.push(cells(lines[++i].text));
+      result.push({
+        kind: "table",
+        rows,
+        text: rows.map((r) => r.join(" · ")).join("\n"),
+        source: rows.flat().join(" | "),
+      });
+    } else if (source.trim()) {
+      const h = /^ {0,3}(#{1,6})\s+(.+)$/.exec(source);
+      result.push({
+        kind: h ? "heading" : line.kind === "quote" ? "quote" : "body",
+        level: h?.[1].length,
+        source,
+        text: h?.[2] ?? (line.kind === "quote" ? line.text : source.replace(/^\s*[-*+]\s+/, "• ")),
+      });
+    }
+  }
+  return result;
+}
+
+export function locate(blocks: BoardBlock[], anchor?: string) {
+  const needle = anchor?.trim();
+  if (!needle) return -1;
+  const images = blocks.flatMap((b, i) => (b.kind === "image" && b.text === needle ? [i] : []));
+  if (images.length) return images.length === 1 ? images[0] : -1;
+  let found = -1;
+  for (const [i, b] of blocks.entries()) {
+    const source =
+      b.kind === "image"
+        ? b.uri?.startsWith("office:flow?")
+          ? diagram(b.uri, blocks)
+              .map((n) => n.label)
+              .join("\n")
+          : ""
+        : b.source.includes(needle) || b.kind === "code"
+        ? b.source
+        : inlineText(parseInlineMarkdown(b.text));
+    const at = source.indexOf(needle);
+    if (at < 0) continue;
+    if (found >= 0 || source.indexOf(needle, at + 1) >= 0) return -1;
+    found = i;
+  }
+  return found;
+}
+
+export function safeRaster(uri: string) {
+  return (
+    uri.length <= 16000 &&
+    /^data:image\/(?:png;base64,iVBORw0KGgo|jpeg;base64,\/9j\/|gif;base64,R0lGOD[dl]h|webp;base64,UklGR[a-zA-Z0-9+/]{6}XRUJQ)[A-Za-z0-9+/]+={0,2}$/.test(
+      uri
+    )
+  );
+}
+
+export function diagram(uri: string, blocks: BoardBlock[]) {
+  if (uri === "office:toc") {
+    const headings = blocks.flatMap((b, index) =>
+      b.kind === "heading" ? [{ label: inlineText(parseInlineMarkdown(b.text)), index }] : []
+    );
+    const chapters = headings.filter((h) => blocks[h.index].level !== 1);
+    if (chapters.length) return chapters;
+    if (headings.length > 1) return headings;
+    const items = blocks.flatMap((b, index) =>
+      b.kind === "body" && /^(?:•|\d+\.) /.test(b.text)
+        ? [{ label: b.text.replace(/^(?:•|\d+\.) /, ""), index }]
+        : []
+    );
+    if (items.length) return items;
+    return ["打开目录", "选择章节", "定位正文", "返回目录"].map((label) => ({
+      label,
+      index: -1,
+    }));
+  }
+  if (!uri.startsWith("office:flow?")) return [];
+  return uri
+    .slice(12)
+    .split("|")
+    .map((s) => {
+      try {
+        return decodeURIComponent(s).trim();
+      } catch {
+        return s.trim();
+      }
+    })
+    .filter(Boolean)
+    .slice(0, 32)
+    .map((label) => ({ label, index: -1 }));
+}
+
+export const unit = (v: number) => (Number.isFinite(v) ? Math.min(1, Math.max(0, v)) : 0.5);
+export type Point = { x: number; y: number };
+
+export function reference(
+  blocks: BoardBlock[],
+  index: number,
+  title: string,
+  selected: string,
+  point?: Point
+) {
+  const block = blocks[index];
+  const heading = blocks
+    .slice(0, index)
+    .reverse()
+    .find((b) => b.kind === "heading");
+  const path = Array.from(new Set([title, heading?.text].filter(Boolean))).join(" › ");
+  const position = point
+    ? `图「${block.text.slice(0, 300)}」 (x=${unit(point.x).toFixed(3)}, y=${unit(point.y).toFixed(
+        3
+      )}，左上为原点)`
+    : "";
+  const context = blocks
+    .slice(Math.max(0, index - 1), index + 2)
+    .map((b) => {
+      const start = Math.max(0, b.text.indexOf(selected) - 80);
+      return b.text.slice(start, start + 220);
+    })
+    .join(" / ");
+  return [
+    path.slice(0, 360),
+    position,
+    selected && `「${selected.slice(0, 2400)}」`,
+    `第 ${index + 1} 段附近 · ${context}`,
+  ]
+    .filter(Boolean)
+    .join("\n")
+    .slice(0, 4000);
+}
+
+export type Box = Point & { width: number; height: number };
+
+export function tableTarget(rows: string[][], anchor?: string) {
+  if (!anchor) return;
+  const needle = inlineText(parseInlineMarkdown(anchor));
+  for (const [row, cells] of rows.entries()) {
+    const col = cells.findIndex(
+      (cell) => cell.includes(anchor) || (needle && inlineText(parseInlineMarkdown(cell)).includes(needle))
+    );
+    if (col >= 0) return { row, col };
+  }
+}
+
+export function figureTarget(block: BoardBlock, blocks: BoardBlock[], action: OfficeAction, box: Box): Box {
+  const nodes = diagram(block.uri ?? "", blocks);
+  const anchor = action.anchor?.trim();
+  const index = anchor && anchor !== block.text ? nodes.findIndex((n) => n.label.includes(anchor)) : -1;
+  const x = unit(action.x ?? 0.5);
+  const y = unit(action.y ?? 0.5);
+  if (nodes.length && (index >= 0 || action.y != null)) {
+    const row = index >= 0 ? index : Math.min(nodes.length - 1, Math.floor(y * nodes.length));
+    const height = (box.height - 2) / nodes.length;
+    const toc = block.uri === "office:toc";
+    const split = toc ? box.width * 0.45 : box.width;
+    const right = toc && x >= 0.45;
+    return {
+      x: box.x + (right ? split : 0) + 3,
+      y: box.y + 3 + row * height,
+      width: (right ? box.width - split : split) - 6,
+      height: height - 4,
+    };
+  }
+  if (action.x == null && action.y == null) return box;
+  return {
+    x: box.x + box.width * x,
+    y: box.y + box.height * y,
+    width: 0,
+    height: 0,
+  };
+}
+
+// Nested Text is virtual on native. Use the actual line breaks and measured
+// line width, weighting CJK glyphs when estimating a substring's advance.
+export function phraseBox(lines: (Box & { text: string })[], text: string, needle: string) {
+  const start = text.indexOf(needle);
+  if (start < 0 || !needle) return;
+  const advance = (s: string) => Array.from(s).reduce((sum, ch) => sum + (ch.charCodeAt(0) > 255 ? 2 : 1), 0);
+  let offset = 0;
+  for (const line of lines) {
+    const at = text.indexOf(line.text, offset);
+    if (at < 0) continue;
+    offset = at + line.text.length;
+    if (start >= offset || start < at) continue;
+    const scale = line.width / Math.max(1, advance(line.text));
+    return {
+      x: line.x + scale * advance(text.slice(at, start)),
+      y: line.y,
+      height: line.height,
+      width: scale * advance(text.slice(start, Math.min(offset, start + needle.length))),
+    };
+  }
+}
+
+export function cursorPlacement(box: Box, width: number, lane: number) {
+  const clamp = (x: number, w: number) => Math.max(0, Math.min(width - w, x));
+  // When there's another line or diagram above the target, point in
+  // from the left gutter instead of painting over that content.
+  const side = box.width > 0 && box.y - lane > 16;
+  const tip = side ? Math.min(box.x, 24) : clamp(box.x + Math.min(24, box.width / 2), 1);
+  const left = tip > width / 2;
+  const nameWidth = Math.min(214, Math.max(0, (left ? tip : width - tip) - 33));
+  return {
+    tip,
+    side,
+    left,
+    nameWidth,
+    nameX: clamp(left ? tip - nameWidth - 23 : tip + 23, nameWidth),
+    nameY: Math.max(0, lane - 29),
+    arrowY: Math.max(0, side ? box.y + Math.min(26, box.height / 2) - 13 : box.y - 26),
+  };
+}
+
+// A full-height figure needs a separate strip so even a centered target stays clear.
+export function narrationInset(height: number, target?: Box) {
+  if (!target || height - target.height >= 148) return 0;
+  return Math.min(182, Math.max(74, height * 0.38 + 34), height * 0.65);
+}
+
+type NarrationFrame = {
+  left: number; top?: number; bottom?: number; width: number; maxHeight: number; tip?: Point;
+};
+
+// Coordinates are local to the visible board, independent of document length.
+export function narrationPlacement(width: number, height: number, text: string, target?: Box): NarrationFrame {
+  const edge = Math.min(8, width / 8, height / 8);
+  const gap = Math.min(26, Math.max(8, height * 0.65 - edge - 40));
+  const clamp = (n: number, max: number) => Math.max(edge, Math.min(n, max));
+  const available = Math.max(1, width - edge * 2);
+  const preferred = Math.min(available, 420, Math.max(76,
+    32 + Array.from(text.slice(0, 60)).reduce((n, c) => n + (/[ -~]/.test(c) ? 10 : 16), 0)));
+  const cap = Math.min(148, Math.max(42, height * 0.38), height - edge * 2);
+  const dock = { left: (width - preferred) / 2, top: edge, width: preferred, maxHeight: cap };
+  if (!target || target.y > height || target.y + target.height < 0 ||
+      target.x > width || target.x + target.width < 0) return dock;
+  const x = Math.max(0, Math.min(width, target.x + target.width / 2));
+  const y = Math.max(0, Math.min(height, target.y + target.height / 2));
+  const above = target.y - edge - gap;
+  const below = height - edge - gap - target.y - target.height;
+  const left = target.x - edge - gap;
+  const right = width - edge - gap - target.x - target.width;
+  const side = Math.max(left, right);
+  if (side >= Math.min(preferred, 220) && (side >= preferred || Math.max(above, below) < 82)) {
+    const w = Math.min(side, preferred);
+    const tip = left > right ? target.x : target.x + target.width;
+    const distance = Math.min(80, gap + side - w);
+    return { width: w, maxHeight: cap, left: left > right ? tip - distance - w : tip + distance,
+      top: clamp(y - cap * 0.75, height - edge - cap), tip: { x: tip, y } };
+  }
+  const room = Math.max(above, below);
+  if (room < 40) return { ...dock, maxHeight: Math.max(1, target.y - edge - 2) };
+  const maxHeight = Math.min(cap, room);
+  const up = above > below;
+  const tip = up ? target.y : target.y + target.height;
+  const distance = Math.min(78, gap + room - maxHeight);
+  return { width: preferred, maxHeight,
+    left: clamp(x < width / 2 ? x + 52 : x - preferred - 52, width - preferred - edge),
+    ...(up ? { bottom: height - tip + distance } : { top: tip + distance }),
+    tip: { x, y: tip } };
+}
+
+export function boardCue(action: OfficeAction, stepId?: string) {
+  const { kind, markdown, title, anchor, label, x, y, mark } = action;
+  return JSON.stringify([kind, markdown, title, anchor, label, x, y, mark, stepId]);
+}
+
+// A reply can rearm playback without moving the board. Only deduplicate the local scroll stop.
+export function interruptBoard(stopped: { current: boolean }, pausePlayer?: () => void) {
+  pausePlayer?.();
+  if (stopped.current) return false;
+  stopped.current = true;
+  return true;
+}

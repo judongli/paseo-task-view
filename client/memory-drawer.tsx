@@ -30,6 +30,8 @@ import {
   type SecretaryMemoryFile,
   type SecretaryMemoryFileSummary,
 } from "../shared/secretary-contracts";
+import { MemoryBrowser } from "./memory-browser";
+import type { MemoryContext } from "../shared/project-memory";
 import { MemoWysiwygEditor, type MemoEditorHandle, type MemoEditorSaveState } from "./memo-wysiwyg-editor";
 
 const INDEX_NAME = "MEMORY.md";
@@ -71,6 +73,7 @@ function formatLastDream(schedule: SecretaryMemoryDreamSchedule) {
 
 type DrawerProps = {
   open?: boolean;
+  context?: MemoryContext;
   theme: PluginTheme;
   onClose: () => void;
 };
@@ -113,7 +116,10 @@ function DrawerAction({ theme, label, icon, text, disabled, danger, loading, onP
   );
 }
 
-export function MemoryDrawer({ open = true, theme, onClose }: DrawerProps) {
+export function MemoryDrawer({ open = true, theme, context, onClose }: DrawerProps) {
+  const [managing, setManaging] = useState(false);
+  const filesOpen = open && managing;
+  useEffect(() => { if (!open) setManaging(false); }, [open]);
   const { colors } = theme;
   const { width } = useWindowDimensions();
   const compact = width < FULL_WIDTH_BREAKPOINT;
@@ -186,11 +192,11 @@ export function MemoryDrawer({ open = true, theme, onClose }: DrawerProps) {
   }, [getDreamSchedule]);
 
   useEffect(() => {
-    if (!open) return;
+    if (!filesOpen) return;
     void refreshSchedule();
     const refresh = setInterval(() => void refreshSchedule(), DREAM_SCHEDULE_REFRESH_MS);
     return () => clearInterval(refresh);
-  }, [open, refreshSchedule]);
+  }, [filesOpen, refreshSchedule]);
 
   const toggleSchedule = async () => {
     if (!schedule || updatingSchedule.current) return;
@@ -210,14 +216,12 @@ export function MemoryDrawer({ open = true, theme, onClose }: DrawerProps) {
   };
 
   useEffect(() => {
-    if (!open) return;
+    if (!filesOpen) return;
     let current = true;
     setLoading(true);
     setError("");
     setFile(null);
     setFiles([]);
-    setShowCreate(false);
-    setTopicName("");
     setFocusNew("");
     setConfirmDelete("");
     selection.current = { name: INDEX_NAME, epoch: selection.current.epoch + 1 };
@@ -230,7 +234,7 @@ export function MemoryDrawer({ open = true, theme, onClose }: DrawerProps) {
       setLoading(false);
     });
     return () => { current = false; };
-  }, [open, list, read, selectSnapshot]);
+  }, [filesOpen, list, read, selectSnapshot]);
 
   const animate = useCallback((toValue: number) => Animated.timing(progress, {
     toValue,
@@ -453,9 +457,13 @@ export function MemoryDrawer({ open = true, theme, onClose }: DrawerProps) {
           ]}
         >
           <SafeAreaView style={styles.fill}>
+            {open && <MemoryBrowser theme={theme} context={context} hidden={managing}
+              onManage={() => setManaging(true)} onClose={requestClose} />}
+            {filesOpen && <>
             <View style={[styles.header, { borderBottomColor: colors.border }]}>
               <View style={styles.headerLead}>
-                <Text accessibilityRole="header" numberOfLines={1} style={[styles.title, { color: colors.foreground }]}>✦ 秘书记忆</Text>
+                <DrawerAction theme={theme} label="返回记忆浏览" text="‹ 返回" disabled={busy}
+                  onPress={() => void runExclusive(async () => setManaging(false))} />
                 {file ? <Text accessibilityLiveRegion="polite" numberOfLines={1} style={[
                   styles.status,
                   { color: saveState === "conflict" || saveState === "error" ? colors.statusWarning : colors.foregroundMuted },
@@ -614,6 +622,7 @@ export function MemoryDrawer({ open = true, theme, onClose }: DrawerProps) {
               </View>
               <Text style={[styles.footerNote, { color: colors.foregroundMuted }]}>持久化记忆（含 tasks.md 任务脉络），秘书按需读取。随时手改或删除。</Text>
             </View>
+            </>}
           </SafeAreaView>
         </Animated.View>
       </View>

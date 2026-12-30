@@ -193,7 +193,7 @@ export function DetailsFold({ node, dependencyTitles, summaryRest, preview, left
 // ── Verdict bar ─────────────────────────────────────────────────────────
 
 const STATUS_LABEL: Record<CriterionStatus, string> = {
-  pass: "通过", wait: "待人工确认", fail: "未通过", todo: "待验证",
+  pass: "通过", wait: "待人工核验", fail: "未通过", todo: "待验证",
 };
 
 function statusColor(status: CriterionStatus, theme: PluginTheme): string {
@@ -221,13 +221,13 @@ export function VerdictBar({ summary, statuses, leftoverCount, theme }: {
   const tone = counts.fail > 0 ? colors.statusDanger : counts.wait > 0 ? AMBER
     : counts.pass === statuses.length && statuses.length > 0 ? colors.statusSuccess : colors.foregroundMuted;
   const fallback = counts.fail > 0 ? "有验收项未通过"
-    : counts.wait > 0 ? `${counts.wait} 项待你确认` : statuses.length ? "全部验收项已通过" : "暂无结论";
+    : counts.wait > 0 ? `${counts.wait} 项待人工核验` : counts.todo > 0 ? "仍有待验证项" : statuses.length ? "全部验收项已通过" : "暂无结论";
   return (
     <View testID="report-verdict" style={[styles.verdict, { borderColor: tone, backgroundColor: `${tone}14` }]}>
       <Text style={[styles.headline, { color: colors.foreground }]}>{headline || fallback}</Text>
       <View style={styles.chips}>
         {counts.pass > 0 ? <Tag label={`${counts.pass} 通过`} color={colors.statusSuccess} /> : null}
-        {counts.wait > 0 ? <Tag label={`${counts.wait} 待人工确认`} color={AMBER} /> : null}
+        {counts.wait > 0 ? <Tag label={`${counts.wait} 待人工核验`} color={AMBER} /> : null}
         {counts.fail > 0 ? <Tag label={`${counts.fail} 未通过`} color={colors.statusDanger} /> : null}
         {counts.todo > 0 ? <Tag label={`${counts.todo} 待验证`} color={colors.foregroundMuted} /> : null}
         {leftoverCount !== null && leftoverCount > 0 ? <Tag label={`${leftoverCount} 个遗留`} color={AMBER} /> : null}
@@ -445,15 +445,10 @@ interface CriteriaListProps {
   /** the selected row: its figure is on the stage and it is the one expanded */
   selected: number | null;
   onSelect: (index: number) => void;
-  canConfirm: (criterion: AcceptanceCriterion) => boolean;
-  canReject: boolean;
-  busy: boolean;
-  onConfirm: (criterion: AcceptanceCriterion) => void;
-  onReject: (criterion: AcceptanceCriterion, index: number) => void;
 }
 
 export function CriteriaList(props: CriteriaListProps) {
-  const { node, theme, statuses, shots, busy, selected } = props;
+  const { node, theme, statuses, shots, selected } = props;
   const { colors } = theme;
   const criteria = node.acceptanceCriteria;
   return (
@@ -465,7 +460,6 @@ export function CriteriaList(props: CriteriaListProps) {
         const lit = expanded;
         const extras = criterionExtras(criterion);
         const count = shots.filter((s) => shotExtras(s).criterionIds?.includes(criterion.id)).length;
-        const confirmable = props.canConfirm(criterion);
         const steps = (extras.howToVerify ?? []).filter((s) => s.trim());
         return (
           <View key={criterion.id} testID={`report-criterion-${index}`}
@@ -500,41 +494,15 @@ export function CriteriaList(props: CriteriaListProps) {
                     {criterion.evidence || "未提供证据"}
                   </Text>
                 </View>
-                {status === "wait" && confirmable ? (
+                {criterion.kind === "manual" || steps.length > 0 ? (
                   <View testID="report-you-verify" style={[styles.youVerify, { borderColor: AMBER, backgroundColor: `${AMBER}14` }]}>
-                    <Text style={[styles.label, { color: AMBER }]}>你来验</Text>
+                    <Text style={[styles.label, { color: AMBER }]}>人工核验说明</Text>
                     {steps.length > 0 ? (
                       <ReportMarkdown text={steps.map((s, i) => `${i + 1}. ${s}`).join("\n")} theme={theme} size={12.5} />
                     ) : (
-                      <Text style={[styles.small, { color: colors.foregroundMuted }]}>请按上面的说明亲自核对。</Text>
+                      <Text style={[styles.small, { color: colors.foregroundMuted }]}>未提供额外核验步骤。</Text>
                     )}
-                    <View style={styles.chips}>
-                      <Pressable
-                        testID="report-criterion-ok"
-                        accessibilityRole="button"
-                        disabled={busy}
-                        onPress={() => props.onConfirm(criterion)}
-                        style={[styles.btn, { backgroundColor: colors.statusSuccess, borderColor: colors.statusSuccess, opacity: busy ? 0.55 : 1 }]}
-                      >
-                        <Text style={[styles.btnText, { color: "#fff" }]}>✓ 没问题</Text>
-                      </Pressable>
-                      {props.canReject ? (
-                        <Pressable
-                          testID="report-criterion-bad"
-                          accessibilityRole="button"
-                          disabled={busy}
-                          onPress={() => props.onReject(criterion, index)}
-                          style={[styles.btn, { borderColor: colors.statusDanger, opacity: busy ? 0.55 : 1 }]}
-                        >
-                          <Text style={[styles.btnText, { color: colors.statusDanger }]}>✕ 有问题，打回</Text>
-                        </Pressable>
-                      ) : null}
-                    </View>
                   </View>
-                ) : status === "pass" && criterion.kind === "manual" && confirmable ? (
-                  <Pressable accessibilityRole="button" disabled={busy} onPress={() => props.onConfirm(criterion)}>
-                    <Text style={[styles.small, { color: colors.accent }]}>撤销确认</Text>
-                  </Pressable>
                 ) : null}
               </View>
             ) : null}
@@ -625,8 +593,6 @@ const styles = StyleSheet.create({
   criterionBody: { paddingLeft: 31, paddingTop: 8, gap: 9, minWidth: 0 },
   body: { fontSize: 13, lineHeight: 19 },
   youVerify: { borderWidth: 1, borderRadius: 9, padding: 10, gap: 7 },
-  btn: { borderWidth: 1, borderRadius: 8, paddingHorizontal: 12, paddingVertical: 5 },
-  btnText: { fontSize: 12.5, fontWeight: "700" },
   leftovers: { gap: 4 },
 });
 

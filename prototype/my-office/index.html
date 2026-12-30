@@ -1,0 +1,116 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>我的办公室 · Paseo</title>
+<style>
+*{box-sizing:border-box}body{margin:auto;width:min(1220px,94%);background:#f5f4ee;color:#28372f;font:14px/1.6 -apple-system,"PingFang SC",sans-serif}
+header,h2,form,summary,.line,footer{display:flex;align-items:center;gap:10px}
+header{height:76px}h1{font-size:21px;letter-spacing:.5px}small,time,footer{color:#838980;font-size:12px}
+header small{border-left:1px solid #d4d7ce;padding-left:16px;margin-left:6px;font-size:14px}
+.push{margin-left:auto}main{border-radius:20px;overflow:hidden;background:#fffefa;box-shadow:0 8px 28px #4a40240b,0 0 0 1px #4a402415}
+.scene{position:relative;background:url(scene.jpg) center 11%/100% auto;aspect-ratio:3.65;container-type:inline-size}
+.desk{position:absolute;bottom:8%;width:21%;aspect-ratio:2;transform:translateX(-50%);image-rendering:pixelated}
+.desk:first-child{width:24%;bottom:6%}
+.desk>*{position:absolute}
+.person{background-size:500% 100%;width:29%;aspect-ratio:1;bottom:42%;transform:translateX(-50%)}
+.desk label{transform:translateX(-50%);bottom:106%;color:white;background:#302817e8;border:1px solid #ffffff60;border-radius:6px;padding:.13cqw .75cqw;font:bold 1.08cqw/1.6 sans-serif;white-space:nowrap;box-shadow:0 2px 0 #49270642}
+label:after{position:absolute;content:"";top:100%;left:50%;transform:translateX(-50%);border:.32cqw solid transparent;border-top-color:#302817e8}
+.dot:before{content:"";display:inline-block;background:#55b781;width:7px;height:7px;border-radius:100%;margin-right:7px;vertical-align:2px}
+.grid{display:grid;grid-template-columns:1fr 1fr;height:clamp(432px,calc(100vh - 464px),560px)}
+section{padding:0 28px 24px;display:flex;flex-direction:column;min-width:0;min-height:0}
+section+section{border-left:1px solid #eceae1}
+h2{font-size:17px;margin:0;height:66px;flex:none}
+svg{width:20px;height:20px;stroke:currentColor;stroke-width:1.7;fill:none;stroke-linejoin:round;stroke-linecap:round;color:#42745b}
+h2 small{font-weight:400}
+.log,.tasks{overflow:auto;flex:1;scrollbar-width:thin}
+.msg{display:flex;align-items:flex-start;gap:10px;margin:2px 0 11px}
+.avatar{width:34px;height:34px;border-radius:11px;background-color:#e7efdd;background-size:650% 130%;background-position:2% 15%;image-rendering:pixelated;flex:none}
+.me{flex-direction:row-reverse}.me .avatar{background-color:#f6e6ca}
+.bubble{max-width:80%;padding:9px 15px;border-radius:3px 14px 14px;background:#f2f3ed;white-space:pre-wrap;overflow-wrap:anywhere}
+.me .bubble{background:#dff0e3;border-radius:14px 3px 14px 14px}
+button,input{font:inherit;color:inherit;border:0;background:none}
+button,summary{cursor:pointer}
+.quick{display:flex;gap:8px;margin:10px 0}
+button{border:1px solid #dfe4db;padding:5px 12px;border-radius:20px;color:#426651;font-size:13px}
+button:hover,summary:hover{background:#eef5ec}
+form{padding:8px;border:1px solid #d4dbd1;border-radius:14px;background:white;box-shadow:0 2px 5px #26342708}
+form:focus-within{border-color:#498867}
+input{flex:1;min-width:0;padding:0 8px;outline:none}
+form button{background:#316849;border:0;border-radius:10px;padding:8px;display:grid}form button:hover{background:#22593d}form svg{color:white}
+summary{list-style:none;padding:19px 0;gap:14px}summary::-webkit-details-marker{display:none}
+details{border-top:1px solid #ebece6}details[open] summary:after{transform:rotate(90deg)}
+summary:after{content:'›';font-size:22px;color:#99a197}
+.info{flex:1}.line b{font-size:15px}.line small{background:#e6f3e8;color:#36835c;padding:1px 7px;border-radius:6px}
+.track{background:#eeeee8;border-radius:8px;height:6px;margin:10px 0 7px;overflow:hidden}
+.track div{height:100%;border-radius:8px;background:#61a87a}
+details p{margin:0 0 14px 48px;color:#677269;font-size:13px}
+footer{padding:14px 2px}select{font:normal 13px sans-serif;color:#59665b;background:transparent;border:0;cursor:pointer}
+@media(max-width:850px){.grid{display:block;height:auto}section{height:440px;padding:0 16px 16px}section+section{border-top:1px solid #eee;height:auto}header small{display:none}.scene{aspect-ratio:3;background-position:center top}.desk label{font-size:1.7cqw}.desk{width:24%}.desk:first-child{width:29%}.line{gap:5px}.line b{font-size:14px}summary{gap:7px}.quick button{padding:4px 8px}}
+.desk button{left:50%;transform:translateX(-50%);width:max-content;max-width:110%;font-weight:700}
+.task-bubble{bottom:109%;background:#fff3d6;color:#422d26;border:2px solid #422d26;border-radius:1cqw;font-size:clamp(11px,1.16cqw,15px);line-height:1.4;padding:.48cqw 1cqw;box-shadow:0 3px #422d263d;text-wrap:balance}
+.task-bubble:after{content:"";position:absolute;left:50%;top:100%;width:.78cqw;height:.78cqw;transform:translate(-50%,-50%) rotate(45deg);background:inherit;border:solid #422d26;border-width:0 2px 2px 0}
+.task-bubble:hover,.task-bubble[aria-expanded=true]{background:#ffe4a0}
+.plaque{bottom:-8%;background:#493024;color:#fff2d7;border:1px solid #f3c37d;border-radius:.48cqw;font-size:1cqw;line-height:1.6;padding:.12cqw .62cqw;white-space:nowrap}
+.plaque:hover{background:#64402c}.plaque span{color:#ffda92;margin-left:.8cqw;font-weight:500}
+.plaque:before{width:.56cqw;height:.56cqw;background:#acfa86;margin-right:.5cqw;vertical-align:.1cqw}
+@media(max-width:850px){.plaque{font-size:1.65cqw}.desk button{max-width:96%}.task-bubble{bottom:112%;border-radius:1.6cqw}.task-bubble:after{width:1.4cqw;height:1.4cqw}}
+@media(max-width:510px){.task-bubble{font-size:clamp(9px,2.65cqw,11px);padding:.6cqw}.desk label{font-size:2.5cqw}.plaque{font-size:2.35cqw}.line{flex-wrap:wrap}}
+</style>
+<header><svg style="width:34px;height:34px;stroke:none" viewBox="0 0 16 16"><path fill="#335a40" d="M7 10V7H4V6H2V2H6V3H8V5H9V2H11V1H15V5H14V6H12V7H9V10Z"/><path fill="#8db953" d="M3 3H6V4H7V6H5V5H3ZM10 3H12V2H14V4H13V5H10Z"/><path fill="#81482c" d="M3 9H13V12H12V15H4V12H3Z"/><path fill="#e8a65f" d="M4 10H12V11H4ZM5 12H10V14H5Z"/></svg><h1>我的办公室</h1><small>Paseo 团队空间</small><span class="push dot">6 人在岗</span><span class="avatar" style="background-image:url(0.png)"></span></header>
+<main><div class="scene"></div><div class="grid">
+<section><h2><svg viewBox="0 0 24 24"><path d="M5 4H19Q22 4 22 7V15Q22 18 19 18H10L4 22V18Q2 18 2 15V7Q2 4 5 4Z M7 9H17M7 13H13"/></svg>秘书<small class="dot">在线</small><time class="push" style="font-weight:400">今天 10:24</time></h2>
+<div class="log" aria-live="polite"></div>
+<div class="quick"><button>汇总进度</button><button>查看风险</button><button>谁在做什么？</button></div>
+<form><input placeholder="给秘书发消息…" aria-label="消息" autocomplete="off" required><button aria-label="发送"><svg viewBox="0 0 24 24"><path d="M12 20V4M5 11L12 4L19 11"/></svg></button></form></section>
+<section><h2><svg viewBox="0 0 24 24"><circle cx="9" cy="8" r="4"/><path d="M2 21V19Q2 14 9 14T16 19V21M16 5Q22 8 16 11M18 15Q22 16 22 21"/></svg>团队分工<small>3 项任务</small><select class="push" aria-label="筛选任务"><option>全部工位</option><option>产品设计</option><option>工程研发</option></select></h2><div class="tasks"></div></section>
+</div></main><footer>本地演示 · 消息仅在本页有效<span class="push">展开任务查看分工与下一步</span></footer>
+<script>
+const $=s=>document.querySelector(s)
+const tasks=[
+ [3,'调整办公室像素图大小','产品设计','阿晴 · 视觉设计　 林川 · 交互',85,'进行中','阿晴已缩小无侧栏时的办公室全景，林川正在检查不同窗口宽度下的气泡和点击范围。'],
+ [8,'补全验收用例','工程研发','阿泽 · 后端　 小满 · 前端',60,'待确认','阿泽已补齐任务状态用例，小满正在验证气泡与列表的联动。还需确认是否覆盖窄屏。'],
+ [12,'移动端布局适配','工程研发','小满 · 前端　 林川 · 验收',40,'进行中','已完成列表页。小满正在调整详情页，林川明早验收窄屏布局。']]
+for(const [i,x,a,b] of [[0,25,0,1],[1,62,3,5],[2,86,8,12]]){
+ const task=tasks.find(t=>t[0]===a)
+ const d=document.createElement('div')
+ d.className='desk';d.style.left=x+'%'
+ const img=(src,left,top,w,h,flip=false)=>'<img alt="" src="'+src+'.png" style="left:'+left+'%;top:'+top+'%;width:'+w+'%;height:'+h+'%;transform:scaleX('+(flip?-1:1)+')">'
+ d.innerHTML=[32,68].map(c=>img('chair',c-13,24,26,57)).join('')+img('table'+i,0,34,100,64)+[a,b].map((n,k)=>'<div class="person" style="background-image:url('+n+'.png);left:'+(32+k*36)+'%;'+(k?'transform:translateX(-50%) scaleX(-1)':'')+'"></div>'+img('sideMonitor',28+k*28,36,16,30,!k)).join('')+(task?`<button class="task-bubble" aria-controls="task-${a}" aria-expanded="false">${task[1]}</button><button class="plaque dot" aria-controls="task-${a}">${task[2]}<span>分工 ›</span></button>`:'<label style="left:32%">我</label><label style="left:68%">秘书</label>')
+ if(task)d.querySelectorAll('button').forEach(button=>button.onclick=()=>{
+   if(!$('#task-'+a)){
+     $('select').selectedIndex=0
+     render()
+   }
+   const detail=$('#task-'+a)
+   detail.open=true
+   detail.scrollIntoView({block:'nearest'})
+ })
+ $('.scene').append(d)
+}
+function render(){
+ $('.tasks').innerHTML=tasks.filter(t=>!$('select').selectedIndex||t[2]===$('select').value).map(([id,title,group,who,p,state,next])=>'<details name="tasks" id="task-'+id+'"><summary><span class="avatar" style="background-image:url('+id+'.png);background-color:'+(id===8?'#f8ead1':id===12?'#e7e8f6':'#e2efdb')+'"></span><div class="info"><div class="line"><b>'+title+'</b><small '+(id===8?'style="color:#a96a17;background:#fcf0d7"':'')+'>'+state+'</small><b class="push">'+p+'%</b></div><div class="track"><div style="width:'+p+'%;'+(id===8?'background:#e3ac50':'')+'"></div></div><small>'+who+'</small></div></summary><p>'+next+'</p></details>').join('')
+}
+render()
+$('select').onchange=()=>{render();syncBubbles()}
+function syncBubbles(){
+ document.querySelectorAll('.task-bubble').forEach(button=>{
+   const detail=document.getElementById(button.getAttribute('aria-controls'))
+   button.setAttribute('aria-expanded',!!detail?.open)
+ })
+}
+$('.tasks').addEventListener('toggle',syncBubbles,true)
+function message(str,me=false,reply=false){
+ const row=document.createElement('div');row.className='msg'+(me?' me':'')+(reply?' reply':'')
+ row.innerHTML='<span class="avatar" style="background-image:url('+(me?0:1)+'.png)"></span><div class="bubble"></div>'
+ row.lastChild.textContent=str;$('.log').append(row);$('.log').scrollTop=$('.log').scrollHeight
+}
+message('下午评审前，哪些事需要我拍板？',true)
+message('阿泽想确认，这次办公室验收要覆盖窄屏吗？')
+message('你建议怎么选？',true)
+message('建议覆盖。检查标题是否完整，点气泡能否打开对应详情。')
+$('form').onsubmit=e=>{
+ e.preventDefault();const s=$('input').value.trim();if(!s)return
+ message(s,true);$('input').value=''
+ const t=tasks.find(t=>s.includes(t[1].slice(0,2)))
+ setTimeout(()=>message(/风险|阻塞/.test(s)?tasks[1][6]:/谁|分工/.test(s)?tasks.map(t=>t[1]+'：'+t[3]).join('\n'):t?t[6]:/进度|汇总/.test(s)?tasks.map(t=>t[1]+' '+t[4]+'%').join('，')+'。还需确认窄屏验收范围。':'这条消息只在本页模拟。你可以问我任务进度、分工或风险。',false,true),350)
+}
+document.querySelectorAll('.quick button').forEach(b=>b.onclick=()=>{$('input').value=b.textContent;$('form').requestSubmit()})
+</script></html>

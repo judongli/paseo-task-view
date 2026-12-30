@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>案头 · 个人办公室</title>
+    <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A//www.w3.org/2000/svg%22%20viewBox%3D%220%200%2034%2034%22%3E%3Crect%20width%3D%2234%22%20height%3D%2234%22%20rx%3D%229%22%20fill%3D%22%2322594c%22%20/%3E%3Cpath%20d%3D%22m6%2012%2011-6%2011%206-11%206z%22%20fill%3D%22%23fcf7e7%22%20/%3E%3Cpath%20d%3D%22m6%2017%2011%206%2011-6M6%2022l11%206%2011-6%22%20stroke%3D%22%23fcf7e7%22%20stroke-width%3D%222%22%20fill%3D%22none%22%20/%3E%3C/svg%3E" />
+    <link rel="stylesheet" href="./style.css" />
+    <script defer src="./app.js"></script>
+  </head>
+  <body>
+    <header>
+      <div class="brand">
+        <svg width="34" height="34" viewBox="0 0 34 34" aria-hidden="true">
+          <rect width="34" height="34" rx="9" fill="#22594c" />
+          <path d="m6 12 11-6 11 6-11 6z" fill="#fcf7e7" />
+          <path d="m6 17 11 6 11-6M6 22l11 6 11-6" stroke="#fcf7e7" stroke-width="2" fill="none" /></svg
+        >案头
+      </div>
+      <span id="today"></span>
+      <div class="grow"></div>
+      <button data-act="history"><i data-icon="clock"></i>完整记录</button>
+      <button data-act="new" class="primary"><i data-icon="plus"></i>交代新任务</button>
+    </header>
+    <div id="status" role="status">正在整理桌上的材料…</div>
+    <main hidden>
+      <section id="desk">
+        <nav id="tabs"></nav>
+        <article id="paper" tabindex="0"></article>
+      </section>
+      <section id="talk">
+        <div id="who"></div>
+        <div id="feed" tabindex="0"></div>
+        <div id="alerts" aria-live="polite"></div>
+        <form id="composer">
+          <label id="sharing" hidden
+            ><input id="summaries" type="checkbox" autocomplete="off" />附各线摘要
+            <span>会发给模型</span></label
+          >
+          <div id="quote"></div>
+          <textarea id="draft" rows="3" aria-label="对话内容"></textarea>
+          <footer>
+            <button type="button" data-act="note"><i data-icon="pen"></i>记决策 / 验收</button
+            ><span class="grow"></span><small>⇧ Enter 换行</small
+            ><button id="send" class="primary" aria-label="发送" title="Enter 发送">
+              <i data-icon="up"></i>
+            </button>
+          </footer>
+        </form>
+        <div class="notice">
+          历史回放 · 对话试验不发往实际任务<br />对话经本机 Codex 发送给模型，会消耗额度
+        </div>
+      </section>
+    </main>
+    <button id="pick" class="primary" hidden>引用选段提问</button>
+    <dialog><div id="modal"></div></dialog>
+  </body>
+</html>

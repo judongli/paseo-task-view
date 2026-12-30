@@ -1,0 +1,409 @@
+<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>总控台 · 高保真原型</title>
+<style>
+  :root {
+    --bg: #f4f3ef; --card: #fff; --sunk: #efede8; --fg: #1d1d1b; --muted: #74716a; --faint: #a9a59c;
+    --border: #e2dfd7; --accent: #2f6fde; --ok: #2e9d6a; --warn: #d48a1e; --review: #c2680a; --idle: #8b8a86;
+    --warn-bg: #fdf3e3; --review-bg: #fcebd7; --ok-bg: #e5f4ec; --accent-bg: #e8effc;
+    --ease: cubic-bezier(0.22, 1, 0.36, 1); --dur: 260ms;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg);
+    font: 13px/1.5 -apple-system, "PingFang SC", system-ui, sans-serif; overflow: hidden; }
+  button { font: inherit; color: inherit; cursor: pointer; }
+  input, textarea { font: inherit; color: inherit; }
+  .app { height: 100vh; display: flex; flex-direction: column; }
+
+  /* ── Header: what needs me ── */
+  header { flex: none; padding: 14px 22px 10px; background: var(--card); border-bottom: 1px solid var(--border); }
+  .h-row { display: flex; align-items: center; gap: 14px; }
+  .h-title { font-size: 11px; color: var(--muted); letter-spacing: .04em; }
+  .h-big { font-size: 22px; font-weight: 700; letter-spacing: -.01em; }
+  .h-big em { font-style: normal; color: var(--warn); }
+  .h-sub { color: var(--muted); font-size: 12px; margin-top: 2px; }
+  .h-sub b { color: var(--fg); font-weight: 600; }
+  .sp { flex: 1; }
+  .btn { border: 1px solid var(--border); background: var(--card); border-radius: 7px; padding: 5px 11px; font-size: 12px;
+    transition: border-color var(--dur), background var(--dur), transform 80ms; white-space: nowrap; }
+  .btn:hover { border-color: var(--fg); }
+  .btn:active { transform: translateY(1px); }
+  .btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+  .btn.pri { background: var(--fg); color: #fff; border-color: var(--fg); }
+  .btn.pri:hover { background: #000; }
+  .btn.ok { background: var(--ok); border-color: var(--ok); color: #fff; }
+  .btn.ghost { border-color: transparent; background: transparent; color: var(--muted); }
+  .btn.ghost:hover { color: var(--fg); background: var(--sunk); }
+  kbd { font: 10.5px ui-monospace, monospace; border: 1px solid var(--border); border-bottom-width: 2px; border-radius: 4px; padding: 0 4px; color: var(--muted); background: var(--card); }
+  .since { display: flex; gap: 14px; margin-top: 10px; font-size: 12px; color: var(--muted); }
+  .since span::before { content: "• "; color: var(--faint); }
+  .since span:first-child::before { content: ""; }
+
+  /* ── Board ── */
+  .board { flex: 1; min-height: 0; display: grid; grid-template-columns: 1.15fr 1.15fr 1fr .8fr; gap: 14px; padding: 14px 18px 0; }
+  .lane { min-height: 0; display: flex; flex-direction: column; }
+  .lane-h { display: flex; align-items: center; gap: 8px; padding: 0 4px 8px; font-weight: 600; }
+  .lane-h .n { font-size: 11px; font-weight: 700; border-radius: 9px; padding: 0 7px; }
+  .lane-h small { color: var(--faint); font-weight: 400; font-size: 11px; }
+  .lane-body { flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 10px; padding: 2px 2px 110px; }
+  .lane-empty { color: var(--faint); text-align: center; padding: 26px 8px; border: 1.5px dashed var(--border); border-radius: 10px; font-size: 12px; }
+
+  .card { background: var(--card); border: 1px solid var(--border); border-radius: 11px; padding: 11px 12px 10px; position: relative;
+    box-shadow: 0 1px 0 #0000000a; transition: box-shadow var(--dur), border-color var(--dur), opacity var(--dur), transform var(--dur) var(--ease); }
+  .card:hover { box-shadow: 0 6px 22px #0000000f; }
+  .card.fresh { animation: pop 900ms var(--ease); }
+  @keyframes pop { 0% { box-shadow: 0 0 0 3px var(--accent); } 100% { box-shadow: 0 1px 0 #0000000a; } }
+  .card.leaving { opacity: 0; transform: scale(.96); }
+  .c-top { display: flex; align-items: center; gap: 6px; }
+  .c-name { font-weight: 700; font-size: 13.5px; flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .c-thing { color: var(--muted); font-size: 11.5px; margin-top: 1px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .rail { display: flex; gap: 3px; margin: 8px 0 2px; }
+  .rail i { flex: 1; height: 4px; border-radius: 2px; background: var(--border); }
+  .rail i.d { background: var(--ok); }
+  .rail i.c { background: var(--accent); }
+  .rail i.w { background: var(--warn); }
+  .live { width: 7px; height: 7px; border-radius: 4px; background: var(--ok); flex: none; animation: pulse 1.6s infinite; }
+  @keyframes pulse { 50% { opacity: .25; } }
+  .icon { border: 0; background: transparent; color: var(--faint); padding: 0 3px; font-size: 14px; border-radius: 4px; }
+  .icon:hover { color: var(--fg); background: var(--sunk); }
+
+  .ask { margin-top: 9px; background: var(--warn-bg); border-radius: 8px; padding: 9px 10px; }
+  .ask-q { font-weight: 600; color: #6b4709; }
+  .ask-why { color: #8a6a32; font-size: 12px; margin-top: 2px; }
+  .opts { display: flex; flex-direction: column; gap: 5px; margin-top: 8px; }
+  .opt { text-align: left; border: 1px solid #ecd3a6; background: #fffaf2; border-radius: 7px; padding: 6px 9px; display: flex; gap: 8px; align-items: baseline;
+    transition: background var(--dur), border-color var(--dur); }
+  .opt:hover { background: #fff; border-color: var(--warn); }
+  .opt kbd { flex: none; }
+  .opt .rec { margin-left: auto; font-size: 10.5px; color: var(--warn); font-weight: 700; white-space: nowrap; }
+  .opt small { display: block; color: var(--muted); font-size: 11.5px; }
+
+  .rev { margin-top: 9px; background: var(--review-bg); border-radius: 8px; padding: 9px 10px; }
+  .rev-t { font-weight: 600; color: #6e3c06; }
+  .shots { display: flex; gap: 6px; margin-top: 8px; }
+  .shot { flex: 1; height: 58px; border-radius: 6px; border: 1px solid #ecc99c; background: linear-gradient(135deg, #fff 0%, #f6efe4 100%); position: relative; overflow: hidden; cursor: zoom-in; }
+  .shot::before { content: ""; position: absolute; inset: 8px 10px auto 10px; height: 6px; border-radius: 3px; background: #e3d6c3; box-shadow: 0 12px 0 #ece3d6, 0 24px 0 #ece3d6; }
+  .shot span { position: absolute; left: 6px; bottom: 4px; font-size: 10px; color: #8a6a32; background: #fffaf2cc; padding: 0 4px; border-radius: 3px; }
+  .crit { font-size: 11.5px; color: #8a5a20; margin-top: 6px; }
+  .rev-acts { display: flex; gap: 6px; margin-top: 8px; }
+
+  .said { margin-top: 9px; font-size: 12px; color: var(--muted); border-left: 2px solid var(--border); padding-left: 8px; }
+  .said b { color: var(--fg); font-weight: 600; }
+  .said.me { border-left-color: var(--accent); }
+  .act-line { margin-top: 8px; display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--ok); }
+
+  .c-foot { display: flex; align-items: center; gap: 4px; margin-top: 9px; }
+  .say { flex: 1; display: flex; align-items: center; gap: 6px; border: 1px solid var(--border); border-radius: 7px; padding: 4px 8px; color: var(--faint); font-size: 12px; cursor: text; background: var(--card); transition: border-color var(--dur); }
+  .say:hover { border-color: var(--faint); }
+  .say input { border: 0; outline: 0; flex: 1; min-width: 0; background: transparent; }
+  .say.on { border-color: var(--accent); box-shadow: 0 0 0 3px #2f6fde1c; }
+  .idle-note { margin-top: 8px; font-size: 12px; color: var(--muted); }
+
+  /* ── Command bar ── */
+  .cmd { position: fixed; left: 50%; bottom: 16px; transform: translateX(-50%); width: min(760px, calc(100vw - 40px)); background: var(--card);
+    border: 1px solid var(--border); border-radius: 14px; box-shadow: 0 12px 40px #00000018; padding: 8px 10px; display: flex; gap: 8px; align-items: center; z-index: 5; }
+  .cmd input { flex: 1; border: 0; outline: 0; font-size: 14px; padding: 4px 2px; background: transparent; }
+  .chip { font-size: 11px; font-weight: 600; border-radius: 5px; padding: 1px 7px; white-space: nowrap; }
+
+  /* ── Leader room (drawer) ── */
+  .scrim { position: fixed; inset: 0; background: #1d1d1b33; opacity: 0; pointer-events: none; transition: opacity var(--dur); z-index: 8; }
+  .scrim.on { opacity: 1; pointer-events: auto; }
+  .room { position: fixed; top: 0; right: 0; bottom: 0; width: min(620px, 92vw); background: var(--bg); border-left: 1px solid var(--border); z-index: 9;
+    transform: translateX(102%); transition: transform 320ms var(--ease); display: flex; flex-direction: column; box-shadow: -20px 0 50px #0000001a; }
+  .room.on { transform: none; }
+  .room-h { padding: 16px 20px 0; background: var(--card); border-bottom: 1px solid var(--border); }
+  .room-h h2 { margin: 0; font-size: 18px; }
+  .tabs { display: flex; gap: 18px; margin-top: 12px; }
+  .tab { border: 0; background: transparent; padding: 0 0 9px; color: var(--muted); border-bottom: 2px solid transparent; }
+  .tab.on { color: var(--fg); border-bottom-color: var(--fg); font-weight: 600; }
+  .room-b { flex: 1; overflow-y: auto; padding: 16px 20px; }
+  .msg { max-width: 86%; margin-bottom: 10px; padding: 8px 11px; border-radius: 10px; background: var(--card); border: 1px solid var(--border); }
+  .msg.me { margin-left: auto; background: #e9e6df; border-color: transparent; }
+  .msg small { display: block; color: var(--faint); font-size: 10.5px; margin-bottom: 2px; }
+  .steps { list-style: none; margin: 0; padding: 0; }
+  .step { position: relative; padding: 0 0 14px 22px; border-left: 2px solid var(--border); margin-left: 6px; }
+  .step:last-child { border-left-color: transparent; }
+  .step::before { content: ""; position: absolute; left: -7px; top: 3px; width: 12px; height: 12px; border-radius: 6px; background: var(--card); border: 2px solid var(--border); }
+  .step.d::before { background: var(--ok); border-color: var(--ok); } .step.d { border-left-color: var(--ok); }
+  .step.c::before { border-color: var(--accent); box-shadow: 0 0 0 3px #2f6fde22; }
+  .step.w::before { background: var(--warn); border-color: var(--warn); }
+  .step small { display: block; color: var(--muted); font-size: 12px; }
+  .room-f { padding: 12px 20px 16px; background: var(--card); border-top: 1px solid var(--border); display: flex; gap: 8px; }
+  .room-f input { flex: 1; border: 1px solid var(--border); border-radius: 8px; padding: 7px 10px; outline: 0; }
+  .room-f input:focus { border-color: var(--accent); }
+
+  /* ── Triage mode ── */
+  .triage { position: fixed; inset: 0; background: #f4f3efee; backdrop-filter: blur(6px); z-index: 10; display: none; align-items: center; justify-content: center; flex-direction: column; gap: 14px; }
+  .triage.on { display: flex; }
+  .t-meta { color: var(--muted); font-size: 12px; display: flex; gap: 10px; align-items: center; }
+  .t-bar { width: 200px; height: 4px; background: var(--border); border-radius: 2px; overflow: hidden; }
+  .t-bar i { display: block; height: 100%; background: var(--fg); transition: width var(--dur) var(--ease); }
+  .t-card { width: min(620px, 92vw); transform: scale(1); transition: transform 200ms var(--ease), opacity 200ms; }
+  .t-card .card { padding: 18px 20px 16px; box-shadow: 0 20px 60px #0000001f; }
+  .t-card .c-name { font-size: 17px; }
+  .t-card.out { transform: translateX(-40px) scale(.97); opacity: 0; }
+  .t-keys { color: var(--muted); font-size: 12px; display: flex; gap: 12px; }
+  .done-msg { text-align: center; }
+  .done-msg h3 { font-size: 22px; margin: 0 0 6px; }
+
+  .toast { position: fixed; left: 50%; bottom: 84px; transform: translate(-50%, 20px); opacity: 0; background: var(--fg); color: #fff; padding: 8px 14px; border-radius: 9px;
+    font-size: 12.5px; transition: all var(--dur) var(--ease); z-index: 20; display: flex; gap: 12px; align-items: center; pointer-events: none; }
+  .toast.on { opacity: 1; transform: translate(-50%, 0); pointer-events: auto; }
+  .toast button { border: 0; background: transparent; color: #9cc0ff; padding: 0; }
+  @media (prefers-reduced-motion: reduce) { * { animation: none !important; transition: none !important; } }
+</style>
+</head>
+<body>
+<div class="app">
+  <header>
+    <div class="h-row">
+      <div>
+        <div class="h-title">◫ 总控台</div>
+        <div class="h-big" id="headline"></div>
+        <div class="h-sub" id="subline"></div>
+      </div>
+      <div class="sp"></div>
+      <button class="btn pri" id="startTriage">▶ 逐个处理 <kbd style="background:#333;color:#ccc;border-color:#555">Space</kbd></button>
+    </div>
+    <div class="since"><span>自你上次来（2 小时前）</span><span>✓ 完成 6 步</span><span>＋2 件新的等你</span><span>1 件验收后已合入 main</span></div>
+  </header>
+
+  <main class="board" id="board"></main>
+
+  <div class="cmd">
+    <span class="chip" style="background:var(--accent-bg);color:var(--accent)">✦ 秘书</span>
+    <input id="cmdInput" placeholder="下指令：新开一件事，或 @某个 Leader 说话…  例「新开：备忘支持双链」" />
+    <kbd>/</kbd>
+  </div>
+</div>
+
+<div class="scrim" id="scrim"></div>
+<aside class="room" id="room" aria-label="Leader 房间"></aside>
+
+<div class="triage" id="triage">
+  <div class="t-meta"><span id="tCount"></span><span class="t-bar"><i id="tBar"></i></span></div>
+  <div class="t-card" id="tCard"></div>
+  <div class="t-keys" id="tKeys"></div>
+</div>
+<div class="toast" id="toast"></div>
+
+<script>
+const LANES = [
+  { id: "ask", title: "等你拍板", color: "var(--warn)", bg: "var(--warn-bg)", hint: "点选项就是回答" },
+  { id: "review", title: "等你验收", color: "var(--review)", bg: "var(--review-bg)", hint: "看图、通过或打回" },
+  { id: "run", title: "在干活", color: "var(--accent)", bg: "var(--accent-bg)", hint: "随时插一句" },
+  { id: "idle", title: "停着", color: "var(--idle)", bg: "var(--sunk)", hint: "" },
+];
+
+let leaders = [
+  { id: "lark", lane: "ask", name: "飞书周报同步", thing: "每周五自动发周报", steps: "dwt", fresh: true,
+    ask: { q: "周报发到哪个群？", why: "内容已经能生成，就差目标群。", opts: [["产品周会群", "老板和产品都在", true], ["研发大群", "人多，可能被刷掉"], ["先只发给我", "试跑两周再说"]] },
+    said: "样例周报 7 条已生成，等你定群。", thread: [["l", "周报内容已经能自动汇总，样例见进展图。"], ["l", "周报发到哪个群？建议产品周会群。"]] },
+  { id: "e2e", lane: "ask", name: "e2e 用例欠债补全", thing: "1.2、1.3 飞书导图验收", steps: "dddwccttt",
+    ask: { q: "3 个预期问题要不要一并修？", why: "1.3 Q01 修了会多半天，不修会留一处已知失败。", opts: [["一并修", "多半天，交付干净", true], ["只修 Q01，其它记账", ""], ["都不修，先交付", ""]] },
+    said: "Skill 改 3 处已完成，1.1 已退回返工。", thread: [["l", "Skill 改 3 处已完成。"], ["l", "3 个预期问题要不要一并修？"]] },
+  { id: "flip", lane: "review", name: "秘书卡片横滑", thing: "卡片横滑切换进展图", steps: "dddd",
+    review: { t: "4 步全部完成：点圆点或横滑都能翻到进展图", shots: ["横滑翻面", "翻回不跳"], crit: "3/3 条自验通过" },
+    said: "已提交验收，截图 2 张。", thread: [["l", "4 步都做完了，已提交验收。"]] },
+  { id: "group", lane: "review", name: "任务分组改造", thing: "「优先处理」改成「Leader 自主执行」", steps: "ddd",
+    review: { t: "分组已改名并挪到「处理中」下面，已合入 main", shots: ["侧栏分组", "秘书页分组", "右键菜单"], crit: "2 通过 · 2 待你确认" },
+    said: "实机截图已补齐。", thread: [["l", "已合入 main，测试全过，截图已补。"]] },
+  { id: "cdn", lane: "run", name: "官网下载与 CDN", thing: "IDE / CLI 安装包发布", steps: "ddddddcc", live: "Worker 正在上传 CDN 凭证",
+    said: "两个 MR 都合了，正在接自动更新。", thread: [["l", "!267 进 release/v1.10.0，!268 进 dev。"]] },
+  { id: "memo", lane: "run", name: "备忘双链", thing: "[[双链]] 跳转", steps: "dctt", live: "Worker 跑测试中",
+    said: "解析器做完，正在接编辑器。", thread: [["l", "解析器 18 条用例通过。"]] },
+  { id: "rel", lane: "idle", name: "v2.6 发版", thing: "发布 v2.6.0", steps: "tt", idle: "2 天没动 · 在等前面几件验收" },
+  { id: "doc", lane: "idle", name: "AI 工作流分享文档", thing: "Orca → Warpgorge", steps: "ddt", idle: "1 天没动 · 无人等待" },
+];
+
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+const byId = (id) => leaders.find((l) => l.id === id);
+const update = (id, patch) => { leaders = leaders.map((l) => (l.id === id ? { ...l, ...patch } : l)); };
+
+function rail(steps) {
+  return `<div class="rail">${[...steps].map((s) => `<i class="${s === "t" ? "" : s}"></i>`).join("")}</div>`;
+}
+
+function cardHtml(l, triage = false) {
+  const head = `<div class="c-top">${l.live ? '<span class="live" title="有 Agent 在跑"></span>' : ""}<span class="c-name">${esc(l.name)}</span>
+    ${triage ? "" : `<button class="icon" data-room="${l.id}" title="打开房间">⤢</button>`}</div>
+    <div class="c-thing">${esc(l.thing)}</div>${rail(l.steps)}`;
+  let body = "";
+  if (l.lane === "ask") {
+    body = `<div class="ask"><div class="ask-q">${esc(l.ask.q)}</div><div class="ask-why">${esc(l.ask.why)}</div>
+      <div class="opts">${l.ask.opts.map(([o, sub, rec], i) => `<button class="opt" data-answer="${l.id}" data-i="${i}"><kbd>${i + 1}</kbd><span>${esc(o)}${sub ? `<small>${esc(sub)}</small>` : ""}</span>${rec ? '<span class="rec">推荐</span>' : ""}</button>`).join("")}</div></div>`;
+  } else if (l.lane === "review") {
+    body = `<div class="rev"><div class="rev-t">${esc(l.review.t)}</div>
+      <div class="shots">${l.review.shots.map((s) => `<div class="shot" data-room="${l.id}"><span>${esc(s)}</span></div>`).join("")}</div>
+      <div class="crit">${esc(l.review.crit)}</div>
+      <div class="rev-acts"><button class="btn ok" data-accept="${l.id}">✓ 验收通过 ${triage ? "<kbd>A</kbd>" : ""}</button><button class="btn" data-reject="${l.id}">打回… ${triage ? "<kbd>R</kbd>" : ""}</button></div></div>`;
+  } else if (l.lane === "run") {
+    body = `<div class="act-line"><span class="live"></span>${esc(l.live)}</div>`;
+  } else {
+    body = `<div class="idle-note">${esc(l.idle)}</div><div class="rev-acts"><button class="btn" data-nudge="${l.id}">催一下</button><button class="btn ghost" data-park="${l.id}">收掉</button></div>`;
+  }
+  const last = l.thread && l.thread[l.thread.length - 1];
+  const said = last ? `<div class="said ${last[0] === "me" ? "me" : ""}"><b>${last[0] === "me" ? "你" : "它"}：</b>${esc(last[1])}</div>` : "";
+  const foot = triage ? "" : `<div class="c-foot"><label class="say" data-say="${l.id}"><span>💬</span><input placeholder="对它说…" data-sayinput="${l.id}" /></label></div>`;
+  return `<article class="card ${l.fresh ? "fresh" : ""}" id="card-${l.id}">${head}${body}${l.lane === "idle" ? "" : said}${foot}</article>`;
+}
+
+function render() {
+  const n = (lane) => leaders.filter((l) => l.lane === lane).length;
+  const need = n("ask") + n("review");
+  $("headline").innerHTML = need ? `<em>${need} 件</em>在等你` : "没有等你的事 ✓";
+  $("subline").innerHTML = `<b>${n("ask")}</b> 个要拍板 · <b>${n("review")}</b> 个要验收 · ${n("run")} 个在干活 · ${n("idle")} 个停着`;
+  $("startTriage").disabled = !need;
+  $("startTriage").style.opacity = need ? 1 : .4;
+  $("board").innerHTML = LANES.map((lane) => {
+    const ls = leaders.filter((l) => l.lane === lane.id);
+    return `<section class="lane"><div class="lane-h"><span>${lane.title}</span><span class="n" style="color:${lane.color};background:${lane.bg}">${ls.length}</span><small>${lane.hint}</small></div>
+      <div class="lane-body">${ls.length ? ls.map((l) => cardHtml(l)).join("") : `<div class="lane-empty">${lane.id === "ask" || lane.id === "review" ? "清空了 ✓" : "暂无"}</div>`}</div></section>`;
+  }).join("");
+  leaders = leaders.map((l) => ({ ...l, fresh: false }));
+}
+
+let toastTimer;
+function toast(text, undo) {
+  $("toast").innerHTML = `<span>${esc(text)}</span>${undo ? '<button id="undo">撤销</button>' : ""}`;
+  $("toast").classList.add("on");
+  if (undo) $("undo").onclick = () => { undo(); $("toast").classList.remove("on"); };
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => $("toast").classList.remove("on"), 3200);
+}
+
+function leave(id, then) {
+  const el = $("card-" + id);
+  if (el) el.classList.add("leaving");
+  setTimeout(then, el ? 220 : 0);
+}
+
+function answer(id, i) {
+  const before = byId(id);
+  const [opt] = before.ask.opts[i];
+  leave(id, () => {
+    update(id, { lane: "run", live: `收到「${opt}」，继续推进`, fresh: true, steps: before.steps.replace("w", "d").replace("t", "c"),
+      thread: [...before.thread, ["me", opt]] });
+    render(); syncTriage();
+    toast(`已回答 ${before.name}：${opt}`, () => { update(id, before); render(); });
+  });
+}
+function accept(id) {
+  const before = byId(id);
+  leave(id, () => {
+    leaders = leaders.filter((l) => l.id !== id);
+    render(); syncTriage();
+    toast(`${before.name} 验收通过 ✓`, () => { leaders = [...leaders, before]; render(); });
+  });
+}
+function reject(id) {
+  const why = prompt("打回原因（会直接发给它）", "横滑在触控板上偶尔误触，再调一下阈值");
+  if (!why) return;
+  const before = byId(id);
+  leave(id, () => {
+    update(id, { lane: "run", live: "按你的意见返工中", fresh: true, thread: [...before.thread, ["me", "打回：" + why]] });
+    render(); syncTriage();
+    toast(`已打回 ${before.name}`, () => { update(id, before); render(); });
+  });
+}
+function say(id, text) {
+  const l = byId(id);
+  update(id, { thread: [...l.thread, ["me", text]] });
+  render();
+  setTimeout(() => { update(id, { thread: [...byId(id).thread, ["l", "收到，马上按这个调整。"]] }); render(); if (roomId === id) renderRoom(); }, 1200);
+}
+
+/* ── Leader room ── */
+let roomId = null, roomTab = "chat";
+function openRoom(id) { roomId = id; roomTab = "chat"; renderRoom(); $("room").classList.add("on"); $("scrim").classList.add("on"); }
+function closeRoom() { roomId = null; $("room").classList.remove("on"); $("scrim").classList.remove("on"); }
+function renderRoom() {
+  const l = byId(roomId);
+  if (!l) return closeRoom();
+  const names = { d: "已完成", c: "进行中", w: "在等你", t: "待开始" };
+  const chat = (l.thread || []).map(([who, t]) => `<div class="msg ${who === "me" ? "me" : ""}"><small>${who === "me" ? "你" : l.name}</small>${esc(t)}</div>`).join("");
+  const map = `<ol class="steps">${[...l.steps].map((s, i) => `<li class="step ${s}">第 ${i + 1} 步<small>${names[s]}</small></li>`).join("")}</ol>`;
+  $("room").innerHTML = `<div class="room-h"><div class="c-top"><h2 style="flex:1">${esc(l.name)}</h2><button class="btn">去现场 →</button><button class="icon" id="closeRoom" title="关闭 Esc">✕</button></div>
+      <div class="c-thing">${esc(l.thing)}</div>
+      <div class="tabs"><button class="tab ${roomTab === "chat" ? "on" : ""}" data-tab="chat">和它的对话</button><button class="tab ${roomTab === "map" ? "on" : ""}" data-tab="map">进展图</button></div></div>
+    <div class="room-b">${l.lane === "ask" || l.lane === "review" ? cardHtml(l, true) + "<div style='height:14px'></div>" : ""}${roomTab === "chat" ? chat : map}</div>
+    <div class="room-f"><input id="roomInput" placeholder="只发给 ${esc(l.name)}…" /><button class="btn pri" id="roomSend">发送</button></div>`;
+}
+
+/* ── Triage ── */
+let triageOn = false, triageTotal = 0;
+function queue() { return leaders.filter((l) => l.lane === "ask" || l.lane === "review"); }
+function startTriage() { triageOn = true; triageTotal = queue().length; $("triage").classList.add("on"); syncTriage(); }
+function stopTriage() { triageOn = false; $("triage").classList.remove("on"); }
+function syncTriage() {
+  if (!triageOn) return;
+  const q = queue();
+  const done = triageTotal - q.length;
+  $("tCount").textContent = q.length ? `第 ${done + 1} / ${triageTotal} 件` : `${triageTotal} / ${triageTotal}`;
+  $("tBar").style.width = `${(done / Math.max(triageTotal, 1)) * 100}%`;
+  if (!q.length) {
+    const run = leaders.filter((l) => l.lane === "run").length;
+    $("tCard").innerHTML = `<div class="done-msg"><h3>都处理完了 ✓</h3><div style="color:var(--muted)">${run} 个 Leader 正在按你的决定干活</div><div style="margin-top:14px"><button class="btn pri" id="tExit">回到总控台</button></div></div>`;
+    $("tKeys").innerHTML = "";
+    return;
+  }
+  $("tCard").innerHTML = cardHtml(q[0], true);
+  $("tKeys").innerHTML = q[0].lane === "ask"
+    ? "<span><kbd>1</kbd>–<kbd>3</kbd> 选择</span><span><kbd>S</kbd> 跳过</span><span><kbd>Esc</kbd> 退出</span>"
+    : "<span><kbd>A</kbd> 通过</span><span><kbd>R</kbd> 打回</span><span><kbd>S</kbd> 跳过</span><span><kbd>Esc</kbd> 退出</span>";
+}
+function skip() { const q = queue(); if (q[0]) { leaders = [...leaders.filter((l) => l.id !== q[0].id), q[0]]; triageTotal = triageTotal; syncTriage(); } }
+
+/* ── Events ── */
+document.addEventListener("click", (e) => {
+  const t = e.target.closest("[data-answer],[data-accept],[data-reject],[data-room],[data-nudge],[data-park],[data-tab],#closeRoom,#tExit,#startTriage,#roomSend");
+  if (!t) return;
+  if (t.dataset.answer) answer(t.dataset.answer, Number(t.dataset.i));
+  else if (t.dataset.accept) accept(t.dataset.accept);
+  else if (t.dataset.reject) reject(t.dataset.reject);
+  else if (t.dataset.room) openRoom(t.dataset.room);
+  else if (t.dataset.nudge) { const l = byId(t.dataset.nudge); say(l.id, "进展怎么样？卡在哪就直接说。"); toast(`已催 ${l.name}`); }
+  else if (t.dataset.park) { const l = byId(t.dataset.park); leave(l.id, () => { leaders = leaders.filter((x) => x.id !== l.id); render(); toast(`已收掉 ${l.name}`, () => { leaders = [...leaders, l]; render(); }); }); }
+  else if (t.dataset.tab) { roomTab = t.dataset.tab; renderRoom(); }
+  else if (t.id === "closeRoom") closeRoom();
+  else if (t.id === "tExit") stopTriage();
+  else if (t.id === "startTriage") startTriage();
+  else if (t.id === "roomSend") { const v = $("roomInput").value.trim(); if (v) { say(roomId, v); setTimeout(renderRoom, 0); } }
+});
+$("scrim").addEventListener("click", closeRoom);
+document.addEventListener("keydown", (e) => {
+  const typing = e.target.tagName === "INPUT";
+  if (typing && e.key === "Enter") {
+    const v = e.target.value.trim();
+    if (!v) return;
+    if (e.target.dataset.sayinput) { say(e.target.dataset.sayinput, v); toast("已发给 " + byId(e.target.dataset.sayinput).name); }
+    else if (e.target.id === "roomInput") { say(roomId, v); setTimeout(renderRoom, 0); }
+    else if (e.target.id === "cmdInput") {
+      const id = "n" + Date.now();
+      leaders = [...leaders, { id, lane: "run", name: v.replace(/^新开[:：]\s*/, ""), thing: "秘书正在拉起 Leader", steps: "ctt", live: "正在拆步骤、选 Worker", fresh: true, thread: [["me", v]] }];
+      render(); toast("已交给秘书：新开一件事");
+    }
+    e.target.value = "";
+    return;
+  }
+  if (typing) return;
+  if (e.key === "Escape") { if (triageOn) stopTriage(); else closeRoom(); return; }
+  if (e.key === "/") { e.preventDefault(); $("cmdInput").focus(); return; }
+  if (!triageOn) { if (e.key === " " && queue().length) { e.preventDefault(); startTriage(); } return; }
+  const cur = queue()[0];
+  if (!cur) return;
+  const k = e.key.toLowerCase();
+  if (cur.lane === "ask" && /^[1-3]$/.test(k) && cur.ask.opts[Number(k) - 1]) answer(cur.id, Number(k) - 1);
+  else if (cur.lane === "review" && k === "a") accept(cur.id);
+  else if (cur.lane === "review" && k === "r") reject(cur.id);
+  else if (k === "s") skip();
+});
+
+render();
+</script>
+</body>
+</html>

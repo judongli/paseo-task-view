@@ -1,0 +1,581 @@
+<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>注意力场 · 总控台原型</title>
+<style>
+  :root {
+    --paper: #f2efe8; --tile: #fffdf8; --ink: #1b1a17; --ink2: #5f5b52; --ink3: #9b968b; --line: #e3ded3;
+    --seal: #c8361d; --seal-bg: #fbe9e4;
+    --ask: #b7791f; --ask-bg: #fbf1df; --rev: #a4561a; --rev-bg: #f8e8da;
+    --drift: #b4412f; --drift-bg: #f9e5df; --run: #2f6b4f; --run-bg: #eaf3ee; --idle: #8b877d; --new: #2f5fbf;
+    --ease: cubic-bezier(0.22, 1, 0.36, 1); --move: 560ms;
+    --serif: "Songti SC", "STSong", "Noto Serif CJK SC", serif;
+    --sans: -apple-system, "PingFang SC", system-ui, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: var(--paper); color: var(--ink); font: 13px/1.5 var(--sans); overflow: hidden; }
+  button, input, textarea { font: inherit; color: inherit; }
+  button { cursor: pointer; }
+  .app { height: 100vh; display: flex; flex-direction: column; }
+
+  /* ── Header: the one number that matters ── */
+  header { flex: none; display: flex; align-items: flex-end; gap: 28px; padding: 16px 24px 10px; }
+  .hero { font: 700 30px/1.1 var(--serif); letter-spacing: -.01em; }
+  .hero .num { color: var(--seal); font-variant-numeric: tabular-nums; }
+  .hero.calm { color: var(--run); }
+  .hero-sub { margin-top: 6px; color: var(--ink2); font-size: 13px; }
+  .hero-sub b { color: var(--ink); }
+  .stats { display: flex; gap: 22px; margin-left: auto; padding-bottom: 2px; }
+  .stat { text-align: right; }
+  .stat b { display: block; font: 700 20px/1 var(--serif); font-variant-numeric: tabular-nums; }
+  .stat span { font-size: 11px; color: var(--ink3); }
+  .legend { font-size: 11px; color: var(--ink3); padding: 0 24px 6px; display: flex; gap: 16px; }
+  .legend i { display: inline-block; width: 8px; height: 8px; border-radius: 2px; margin-right: 4px; vertical-align: 0; }
+  .legend kbd, .hint kbd { font: 10.5px ui-monospace, monospace; border: 1px solid var(--line); border-bottom-width: 2px; border-radius: 4px; padding: 0 4px; background: var(--tile); color: var(--ink2); }
+
+  /* ── Field: area = how much it needs you ── */
+  #field { position: relative; flex: 1; min-height: 0; margin: 0 18px; }
+  .tile { position: absolute; border-radius: 12px; background: var(--tile); border: 1px solid var(--line); overflow: hidden;
+    transition: left var(--move) var(--ease), top var(--move) var(--ease), width var(--move) var(--ease), height var(--move) var(--ease),
+      box-shadow 200ms, border-color 200ms, opacity 300ms, background 400ms;
+    display: flex; flex-direction: column; padding: 12px 14px; }
+  .tile:hover { box-shadow: 0 8px 26px #0000000f; }
+  .tile.sz-s .t-name { white-space: normal; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+  .tile.sz-s .t-tag { display: none; }
+  .tile.sz-s .small-line { white-space: normal; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; }
+  .tile.focus { border-color: var(--ink); box-shadow: 0 0 0 2px var(--ink), 0 14px 40px #00000014; }
+  .tile.routed { border-color: var(--new); box-shadow: 0 0 0 3px #2f5fbf33; }
+  .tile.born { animation: born 900ms var(--ease); }
+  @keyframes born { from { opacity: 0; transform: scale(.85); } }
+  .tile.k-ask { background: linear-gradient(180deg, var(--ask-bg), var(--tile) 55%); border-color: #ecd6ad; }
+  .tile.k-review { background: linear-gradient(180deg, var(--rev-bg), var(--tile) 55%); border-color: #ebcfb5; }
+  .tile.k-drift { background: linear-gradient(180deg, var(--drift-bg), var(--tile) 60%); border-color: #eac3b9; }
+  .tile.k-idle { background: #f6f3ec; border-style: dashed; }
+  .t-head { display: flex; align-items: center; gap: 7px; min-width: 0; }
+  .t-name { font-weight: 700; font-size: 14px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .t-meta { font-size: 11px; color: var(--ink3); white-space: nowrap; margin-left: auto; }
+  .t-tag { font-size: 10.5px; font-weight: 700; border-radius: 4px; padding: 0 5px; white-space: nowrap; }
+  .zoom { border: 0; background: transparent; color: var(--ink3); border-radius: 5px; padding: 0 4px; font-size: 13px; opacity: 0; transition: opacity 150ms; }
+  .tile:hover .zoom, .tile.focus .zoom { opacity: 1; }
+  .zoom:hover { background: #0000000d; color: var(--ink); }
+  .dot { width: 7px; height: 7px; border-radius: 50%; flex: none; }
+  .pulse { animation: pulse 1.6s infinite; }
+  @keyframes pulse { 50% { opacity: .25; } }
+  .t-body { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
+  .q { font: 700 19px/1.35 var(--serif); margin-top: 10px; }
+  .tile.sz-m .q { font-size: 15px; margin-top: 6px; }
+  .why { color: var(--ink2); margin-top: 4px; font-size: 12.5px; }
+  .opts { display: flex; flex-direction: column; gap: 6px; margin-top: 12px; }
+  .opt { display: flex; align-items: baseline; gap: 9px; text-align: left; border: 1px solid var(--line); background: #fffffff2; border-radius: 8px; padding: 7px 10px;
+    transition: border-color 150ms, background 150ms, transform 80ms; }
+  .opt:hover { border-color: var(--ink); }
+  .opt:active { transform: translateY(1px); }
+  .opt.rec { border-color: var(--seal); background: #fff; }
+  .opt .k { font: 11px ui-monospace, monospace; color: var(--ink3); width: 12px; }
+  .opt .lbl { font-weight: 600; }
+  .opt small { color: var(--ink3); font-size: 11.5px; margin-left: 4px; }
+  .opt .rt { margin-left: auto; font-size: 10.5px; color: var(--seal); font-weight: 700; white-space: nowrap; }
+  .concl { font: 700 17px/1.4 var(--serif); margin-top: 10px; }
+  .tile.sz-m .concl { font-size: 14px; margin-top: 6px; }
+  .shots { display: flex; gap: 6px; margin-top: 10px; }
+  .shot { flex: 1; height: clamp(60px, 10vh, 104px); border-radius: 7px; border: 1px solid #e8d2bd; background: #fffaf3; position: relative; overflow: hidden; }
+  .shot::before { content: ""; position: absolute; inset: 9px 10px auto; height: 6px; border-radius: 3px; background: #ead9c6; box-shadow: 0 12px 0 #f1e5d7, 0 24px 0 #f1e5d7; }
+  .shot span { position: absolute; left: 6px; bottom: 4px; font-size: 10px; color: var(--rev); }
+  .evid { font-size: 12px; color: var(--ink2); margin-top: 8px; }
+  .evid b { color: var(--run); }
+
+  .sign { margin-top: auto; padding-top: 10px; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .seal-btn { display: inline-flex; align-items: center; gap: 8px; border: 0; background: var(--seal); color: #fff; border-radius: 8px; padding: 7px 14px 7px 8px;
+    font-weight: 700; box-shadow: 0 2px 0 #8e2513; transition: transform 80ms, filter 150ms; }
+  .seal-btn:hover { filter: brightness(1.07); }
+  .seal-btn:active { transform: translateY(2px); box-shadow: 0 0 0 #8e2513; }
+  .seal-btn .glyph { font: 700 15px/1 var(--serif); width: 24px; height: 24px; border: 1.5px solid #ffffffb0; border-radius: 5px; display: grid; place-items: center; }
+  .seal-btn kbd { font: 10px ui-monospace, monospace; opacity: .75; }
+  .ghost { border: 0; background: transparent; color: var(--ink2); padding: 4px 6px; border-radius: 6px; }
+  .ghost:hover { background: #0000000c; color: var(--ink); }
+  .rule { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--ink2); cursor: pointer; user-select: none; }
+  .rule input { accent-color: var(--seal); }
+  .remark { display: flex; gap: 6px; margin-top: 10px; }
+  .remark input { flex: 1; border: 1px solid var(--seal); border-radius: 7px; padding: 6px 9px; outline: 0; background: #fff; }
+  .btn { border: 1px solid var(--line); background: var(--tile); border-radius: 7px; padding: 5px 11px; font-size: 12px; transition: border-color 150ms; }
+  .btn:hover { border-color: var(--ink); }
+  .btn.dark { background: var(--ink); color: #fff; border-color: var(--ink); }
+
+  .drift-why { margin-top: 8px; color: var(--drift); font-weight: 600; }
+  .drift-why small { display: block; color: var(--ink2); font-weight: 400; margin-top: 2px; }
+  .act { margin-top: 8px; display: flex; align-items: center; gap: 6px; color: var(--run); font-size: 12px; }
+  .rail { display: flex; gap: 3px; margin-top: 8px; }
+  .rail i { flex: 1; height: 4px; border-radius: 2px; background: var(--line); }
+  .rail i.d { background: var(--run); } .rail i.c { background: #7fb39a; } .rail i.w { background: var(--ask); }
+  .mini-steps { margin-top: 8px; display: flex; flex-direction: column; gap: 2px; font-size: 12px; color: var(--ink2); }
+  .ms.d { color: var(--run); } .ms.c { color: var(--ink); font-weight: 600; } .ms.w { color: var(--ask); font-weight: 600; } .ms.t { color: var(--ink3); }
+  .ahead { margin-top: 10px; border-top: 1px dashed var(--line); padding-top: 8px; font-size: 12px; color: var(--ink2); }
+  .ahead b { color: var(--ink); }
+  .chips { display: flex; gap: 5px; flex-wrap: wrap; margin-top: 6px; }
+  .chip { border: 1px solid var(--line); background: var(--tile); border-radius: 14px; padding: 1px 9px; font-size: 12px; }
+  .chip:hover { border-color: var(--ink); }
+  .chip.rec { border-color: var(--seal); color: var(--seal); }
+  .last { margin-top: 8px; font-size: 12px; color: var(--ink2); border-left: 2px solid var(--line); padding-left: 7px; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+  .last.me { border-left-color: var(--new); }
+  .say { margin-top: 8px; display: flex; border: 1px solid var(--line); border-radius: 7px; padding: 3px 8px; background: #fff; }
+  .say input { flex: 1; border: 0; outline: 0; background: transparent; font-size: 12px; }
+  .small-line { font-size: 12px; color: var(--ink2); margin-top: 4px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+  /* Seal stamp landing on a tile */
+  .stamp { position: absolute; right: 18px; top: 14px; width: 64px; height: 64px; border: 3px solid var(--seal); border-radius: 10px; color: var(--seal);
+    font: 700 34px/58px var(--serif); text-align: center; transform: rotate(-12deg); pointer-events: none; background: #fffdf8cc;
+    animation: stamp 420ms cubic-bezier(.3, 1.6, .5, 1) both; z-index: 3; }
+  .stamp.blue { border-color: var(--new); color: var(--new); }
+  @keyframes stamp { from { transform: rotate(-12deg) scale(2.2); opacity: 0; } to { transform: rotate(-12deg) scale(1); opacity: .92; } }
+
+  /* ── Room: a tile zoomed to fill the field ── */
+  .room { position: absolute; z-index: 6; background: var(--tile); border: 1px solid var(--ink); border-radius: 14px; overflow: hidden; display: none;
+    transition: left 420ms var(--ease), top 420ms var(--ease), width 420ms var(--ease), height 420ms var(--ease); box-shadow: 0 30px 80px #0000002a; }
+  .room.on { display: grid; grid-template-columns: 1.25fr 1fr; grid-template-rows: auto 1fr; }
+  .room-h { grid-column: 1 / -1; display: flex; align-items: center; gap: 12px; padding: 14px 20px; border-bottom: 1px solid var(--line); }
+  .room-h h2 { margin: 0; font: 700 22px var(--serif); }
+  .room-chat { display: flex; flex-direction: column; border-right: 1px solid var(--line); min-height: 0; }
+  .room-msgs { flex: 1; overflow-y: auto; padding: 16px 20px; }
+  .msg { max-width: 84%; margin-bottom: 10px; padding: 8px 12px; border-radius: 11px; background: #f6f3ec; }
+  .msg.me { margin-left: auto; background: var(--ink); color: #fff; }
+  .msg small { display: block; font-size: 10.5px; opacity: .6; margin-bottom: 1px; }
+  .room-say { display: flex; gap: 8px; padding: 12px 20px; border-top: 1px solid var(--line); }
+  .room-say input { flex: 1; border: 1px solid var(--line); border-radius: 8px; padding: 7px 10px; outline: 0; }
+  .room-say input:focus { border-color: var(--ink); }
+  .room-side { overflow-y: auto; padding: 16px 20px; }
+  .steps { list-style: none; margin: 8px 0 0; padding: 0; }
+  .step { position: relative; padding: 0 0 13px 22px; border-left: 2px solid var(--line); margin-left: 6px; }
+  .step:last-child { border-left-color: transparent; }
+  .step::before { content: ""; position: absolute; left: -7px; top: 3px; width: 12px; height: 12px; border-radius: 50%; background: var(--tile); border: 2px solid var(--line); }
+  .step.d { border-left-color: var(--run); } .step.d::before { background: var(--run); border-color: var(--run); }
+  .step.c::before { border-color: var(--run); box-shadow: 0 0 0 3px #2f6b4f22; }
+  .step.w::before { background: var(--ask); border-color: var(--ask); }
+  .step small { display: block; color: var(--ink3); font-size: 11.5px; }
+  .cap { font-size: 11px; color: var(--ink3); letter-spacing: .05em; }
+
+  /* ── Footer: principles + intent ── */
+  footer { flex: none; padding: 10px 18px 14px; display: flex; flex-direction: column; gap: 8px; }
+  .principles { display: flex; align-items: center; gap: 8px; overflow-x: auto; white-space: nowrap; font-size: 12px; }
+  .principles .lead { color: var(--ink2); }
+  .principles .lead b { color: var(--seal); }
+  .pr { display: inline-flex; align-items: center; gap: 6px; border: 1px solid #e9c9c0; background: var(--seal-bg); color: #7a2a1a; border-radius: 14px; padding: 2px 10px; }
+  .pr em { font-style: normal; color: var(--ink3); font-size: 11px; }
+  .pr.fresh { animation: born 700ms var(--ease); }
+  .pr button { border: 0; background: transparent; color: var(--ink3); padding: 0; }
+  .intent { display: flex; align-items: center; gap: 10px; background: var(--tile); border: 1px solid var(--line); border-radius: 14px; padding: 8px 12px; box-shadow: 0 8px 30px #0000000d; }
+  .intent:focus-within { border-color: var(--ink); }
+  .intent input { flex: 1; border: 0; outline: 0; background: transparent; font-size: 14px; }
+  .route { font-size: 12px; color: var(--new); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 46%; }
+  .hint { font-size: 11px; color: var(--ink3); white-space: nowrap; }
+
+  .toast { position: fixed; left: 50%; bottom: 120px; transform: translate(-50%, 16px); opacity: 0; background: var(--ink); color: #fff; padding: 8px 14px; border-radius: 9px;
+    font-size: 12.5px; transition: all 260ms var(--ease); z-index: 20; display: flex; gap: 12px; pointer-events: none; max-width: 80vw; }
+  .toast.on { opacity: 1; transform: translate(-50%, 0); pointer-events: auto; }
+  .toast button { border: 0; background: transparent; color: #f3a08f; padding: 0; }
+  @media (prefers-reduced-motion: reduce) { *, *::before { animation: none !important; transition: none !important; } }
+</style>
+</head>
+<body>
+<div class="app">
+  <header>
+    <div>
+      <div class="hero" id="hero"></div>
+      <div class="hero-sub" id="heroSub"></div>
+    </div>
+    <div class="stats" id="stats"></div>
+  </header>
+  <div class="legend">
+    <span>格子越大 = 越需要你</span>
+    <span><i style="background:var(--ask)"></i>等你定</span><span><i style="background:var(--rev)"></i>等你验</span>
+    <span><i style="background:var(--drift)"></i>偏航</span><span><i style="background:var(--run)"></i>自己在跑</span><span><i style="background:var(--idle)"></i>停着</span>
+    <span style="margin-left:auto"><kbd>⏎</kbd> 准 · <kbd>1</kbd>–<kbd>3</kbd> 改选 · <kbd>R</kbd> 驳 · <kbd>Tab</kbd> 下一件 · <kbd>Z</kbd> 进房间 · <kbd>/</kbd> 下指令</span>
+  </div>
+  <main id="field"></main>
+  <footer>
+    <div class="principles" id="principles"></div>
+    <div class="intent">
+      <span style="font:700 15px var(--serif);color:var(--seal)">旨</span>
+      <input id="intent" placeholder="一句话下指令：「发布相关的先停一下」「新开：备忘支持双链」「@飞书周报 改成周四发」" />
+      <span class="route" id="route"></span>
+      <span class="hint"><kbd>/</kbd></span>
+    </div>
+  </footer>
+</div>
+<div class="toast" id="toast"></div>
+
+<script src="../data.js"></script>
+<script>
+/* ───────── Data: shared sample + what this form needs on top ───────── */
+const EXTRA = {
+  lark: { keywords: ["飞书", "周报", "协作"], principle: "通知/周报类默认发产品周会群" },
+  e2e: { keywords: ["e2e", "用例", "测试", "质量"], principle: "预期内的问题默认一并修，交付要干净" },
+  flip: { keywords: ["横滑", "卡片", "插件"], principle: "自验全过且有实机截图的交付，默认通过" },
+  group: { keywords: ["分组", "插件"], principle: "已合入 main 且测试全过的，默认通过" },
+  cdn: { keywords: ["发布", "CDN", "官网", "下载"], drift: { what: "「自动更新」这步跑偏了", detail: "预计 20 分钟，已经 75 分钟；同一个上传错误重试了 3 次" } },
+  memo: { keywords: ["备忘", "双链", "插件"], ahead: { q: "反向链接放哪？", eta: "约 15 分钟后", options: ["侧栏", "文末"], rec: 1 } },
+  rel: { keywords: ["发布", "发版", "v2.6"] },
+  doc: { keywords: ["文档", "分享", "协作"] },
+};
+const D = window.BOARD_DATA;
+const initial = () => D.leaders.map((l) => ({ ...l, ...EXTRA[l.id], thread: [...l.thread] }));
+let leaders = initial();
+let principles = [
+  { text: "测试失败先修再交付", hits: 4 },
+  { text: "截图必须是实机截图", hits: 2 },
+];
+let released = 0;
+let focusId = null;
+const ui = {}; // per tile: { remark: bool, rule: bool }
+
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+const byId = (id) => leaders.find((l) => l.id === id);
+const patch = (id, p) => { leaders = leaders.map((l) => (l.id === id ? { ...l, ...p } : l)); };
+const parseSteps = (l) => l.steps.map((s) => { const i = s.lastIndexOf(":"); return { t: s.slice(0, i), s: s.slice(i + 1) }; });
+
+/* kind decides colour, size and what the tile lets you do */
+function kind(l) {
+  if (l.state === "ask") return "ask";
+  if (l.state === "review") return "review";
+  if (l.state === "run" && l.drift) return "drift";
+  return l.state === "idle" ? "idle" : "run";
+}
+const blocks = (l) => leaders.filter((x) => (x.dependsOn || []).includes(l.id)).length;
+function weight(l) {
+  if (!leaders.some(isProposal)) return kind(l) === "drift" ? 2.2 : kind(l) === "idle" ? 1 : 1.6;
+  switch (kind(l)) {
+    case "ask": return 10 + blocks(l) * 1.5 + Math.min(l.updatedMin, 600) / 300;
+    case "review": return 7.2 + blocks(l) * 1.5;
+    case "drift": return 4.4;
+    case "run": return l.ahead && !l.preAnswered ? 3.6 : 1.5;
+    default: return (l.idleReason || "").includes("卡住") ? 2 : 1.3;
+  }
+}
+const isProposal = (l) => ["ask", "review"].includes(kind(l));
+
+/* ───────── Squarified treemap ───────── */
+function worst(row, side) {
+  const s = row.reduce((a, r) => a + r.a, 0);
+  const max = Math.max(...row.map((r) => r.a)), min = Math.min(...row.map((r) => r.a));
+  return Math.max((side * side * max) / (s * s), (s * s) / (side * side * min));
+}
+function placeRow(row, r, out) {
+  const s = row.reduce((a, it) => a + it.a, 0);
+  if (r.w >= r.h) {
+    const cw = s / r.h; let y = r.y;
+    row.forEach((it) => { const h = it.a / cw; out[it.id] = { x: r.x, y, w: cw, h }; y += h; });
+    return { x: r.x + cw, y: r.y, w: r.w - cw, h: r.h };
+  }
+  const rh = s / r.w; let x = r.x;
+  row.forEach((it) => { const w = it.a / rh; out[it.id] = { x, y: r.y, w, h: rh }; x += w; });
+  return { x: r.x, y: r.y + rh, w: r.w, h: r.h - rh };
+}
+function squarify(items, rect) {
+  const total = items.reduce((a, i) => a + i.weight, 0);
+  const scale = (rect.w * rect.h) / total;
+  let rest = items.map((i) => ({ id: i.id, a: i.weight * scale }));
+  const out = {}; let r = { ...rect }; let row = [];
+  while (rest.length) {
+    const side = Math.min(r.w, r.h);
+    if (!row.length || worst([...row, rest[0]], side) <= worst(row, side)) { row = [...row, rest[0]]; rest = rest.slice(1); }
+    else { r = placeRow(row, r, out); row = []; }
+  }
+  if (row.length) placeRow(row, r, out);
+  return out;
+}
+
+/* ───────── Tile content by kind × size ───────── */
+function sizeOf(w, h) { return w >= 380 && h >= 300 ? "xl" : w >= 290 && h >= 210 ? "l" : w >= 190 && h >= 118 ? "m" : "s"; }
+const KIND_TAG = {
+  ask: ["等你定", "var(--ask)", "var(--ask-bg)"], review: ["等你验", "var(--rev)", "var(--rev-bg)"],
+  drift: ["偏航", "var(--drift)", "var(--drift-bg)"], run: ["在跑", "var(--run)", "var(--run-bg)"], idle: ["停着", "var(--idle)", "#ece8df"],
+};
+function ago(min) { return min < 60 ? `${min} 分钟` : min < 1440 ? `${Math.round(min / 60)} 小时` : `${Math.round(min / 1440)} 天`; }
+
+function head(l, sz) {
+  const [tag, c, bg] = KIND_TAG[kind(l)];
+  const meta = kind(l) === "ask" || kind(l) === "review" ? `挡了 ${ago(l.updatedMin)}${blocks(l) ? ` · 还挡着 ${blocks(l)} 条线` : ""}`
+    : kind(l) === "idle" ? `停了 ${ago(l.updatedMin)}` : l.project;
+  const live = kind(l) === "run" || kind(l) === "drift" ? `<span class="dot pulse" style="background:${c}"></span>` : "";
+  return `<div class="t-head">${live}<span class="t-name">${esc(l.name)}</span><span class="t-tag" style="color:${c};background:${bg}">${tag}</span>
+    ${sz === "s" ? "" : `<span class="t-meta">${esc(meta)}</span>`}<button class="zoom" data-zoom="${l.id}" title="进房间 (Z)">⤢</button></div>`;
+}
+function signRow(l, label) {
+  const st = ui[l.id] || {};
+  if (st.remark) {
+    return `<div class="remark"><input data-remark="${l.id}" placeholder="${kind(l) === "review" ? "打回原因，会直接发给它" : "都不对的话，你的意思是…"}" /><button class="btn dark" data-sendremark="${l.id}">驳回并发送</button><button class="ghost" data-cancelremark="${l.id}">取消</button></div>`;
+  }
+  return `<div class="sign"><button class="seal-btn" data-sign="${l.id}"><span class="glyph">准</span>${esc(label)} <kbd>⏎</kbd></button>
+    <label class="rule"><input type="checkbox" data-rule="${l.id}" ${st.rule ? "checked" : ""}/>以后同类都这样定</label>
+    <button class="ghost" data-reject="${l.id}" style="margin-left:auto">驳…</button></div>`;
+}
+function lastLine(l) {
+  const m = l.thread[l.thread.length - 1];
+  return m ? `<div class="last ${m.who === "me" ? "me" : ""}">${m.who === "me" ? "你" : "它"}：${esc(m.text)}</div>` : "";
+}
+function rail(l) { return `<div class="rail">${parseSteps(l).map((s) => `<i class="${s.s === "t" ? "" : s.s}"></i>`).join("")}</div>`; }
+
+function stepList(l) {
+  const st = parseSteps(l);
+  const done = st.filter((x) => x.s === "d").length;
+  const open = st.filter((x) => x.s !== "d").slice(0, 3);
+  const mark = { c: "▸", w: "!", t: "·" };
+  return `<div class="mini-steps">${done ? `<div class="ms d">✓ 已完成 ${done} 步</div>` : ""}${open.map((x) => `<div class="ms ${x.s}">${mark[x.s]} ${esc(x.t)}</div>`).join("")}</div>`;
+}
+function body(l, sz) {
+  const k = kind(l);
+  if (sz === "s") {
+    const line = k === "ask" ? l.ask.q : k === "review" ? l.review.conclusion : k === "drift" ? l.drift.what : k === "idle" ? l.idleReason : l.activity;
+    return `<div class="small-line">${esc(line || "")}</div>`;
+  }
+  if (k === "ask") {
+    const rec = l.ask.options.findIndex((o) => o.recommended);
+    const opts = sz === "m" ? "" : `<div class="opts">${l.ask.options.map((o, i) => `<button class="opt ${i === rec ? "rec" : ""}" data-pick="${l.id}" data-i="${i}">
+      <span class="k">${i + 1}</span><span><span class="lbl">${esc(o.label)}</span>${o.hint ? `<small>${esc(o.hint)}</small>` : ""}</span>${i === rec ? '<span class="rt">它推荐</span>' : ""}</button>`).join("")}</div>`;
+    const ctx = sz === "xl" ? `${rail(l)}${lastLine(l)}` : "";
+    return `<div class="q">${esc(l.ask.q)}</div>${sz === "m" ? "" : `<div class="why">${esc(l.ask.why)}</div>`}${opts}${ctx}${signRow(l, sz === "m" ? l.ask.options[rec].label : "按推荐：" + l.ask.options[rec].label)}`;
+  }
+  if (k === "review") {
+    const r = l.review;
+    const shots = sz === "m" ? "" : `<div class="shots">${r.shots.map((s) => `<div class="shot" data-zoom="${l.id}"><span>${esc(s)}</span></div>`).join("")}</div>`;
+    const ctx = sz === "xl" ? rail(l) : "";
+    return `<div class="concl">${esc(r.conclusion)}</div>${shots}<div class="evid">自验 <b>${r.criteria.passed}/${r.criteria.total}</b> 通过 · 它建议：通过</div>${ctx}${signRow(l, "通过")}`;
+  }
+  if (k === "drift") {
+    const roomy = sz === "xl" || sz === "l";
+    return `<div class="drift-why">${esc(l.drift.what)}<small>${esc(l.drift.detail)}</small></div>${rail(l)}${roomy ? stepList(l) + lastLine(l) : ""}
+      <div class="sign"><button class="btn dark" data-ask-drift="${l.id}">问它怎么了</button><button class="btn" data-stop="${l.id}">先叫停</button></div>`;
+  }
+  if (k === "idle") {
+    return `<div class="small-line" style="white-space:normal">${esc(l.idleReason)}</div>${sz !== "m" ? stepList(l) + lastLine(l) : ""}
+      <div class="sign"><button class="btn" data-nudge="${l.id}">催一下</button><button class="ghost" data-park="${l.id}">收掉</button></div>`;
+  }
+  const ahead = l.ahead ? (l.preAnswered
+    ? `<div class="ahead">已提前定：<b>${esc(l.preAnswered)}</b>，到时它不会再来问你</div>`
+    : `<div class="ahead"><b>${esc(l.ahead.eta)}</b>要你定：${esc(l.ahead.q)}<div class="chips">${l.ahead.options.map((o, i) => `<button class="chip ${i === l.ahead.rec ? "rec" : ""}" data-pre="${l.id}" data-i="${i}">${esc(o)}${i === l.ahead.rec ? " · 推荐" : ""}</button>`).join("")}<span style="color:var(--ink3);font-size:11px;align-self:center">现在就定</span></div></div>`) : "";
+  const say = sz === "xl" || sz === "l" ? `<label class="say"><input data-say="${l.id}" placeholder="对它说…" /></label>` : "";
+  const roomy = sz === "xl" || sz === "l";
+  return `<div class="act"><span>${esc(l.activity || "")}</span></div>${rail(l)}${ahead}${roomy ? stepList(l) : ""}${sz !== "m" ? lastLine(l) : ""}${say}`;
+}
+
+/* ───────── Render: tiles keep their DOM so moves animate ───────── */
+const tiles = new Map();
+function fieldRect() { const r = $("field").getBoundingClientRect(); return { x: 0, y: 0, w: r.width, h: r.height }; }
+
+function render() {
+  renderHeader(); renderPrinciples();
+  const items = leaders.map((l) => ({ id: l.id, weight: weight(l) })).sort((a, b) => b.weight - a.weight);
+  const rects = squarify(items, fieldRect());
+  const gap = 5;
+  for (const [id, el] of tiles) if (!byId(id)) { el.style.opacity = 0; setTimeout(() => el.remove(), 300); tiles.delete(id); }
+  for (const l of leaders) {
+    const r = rects[l.id];
+    const w = r.w - gap * 2, h = r.h - gap * 2;
+    const sz = sizeOf(w, h);
+    let el = tiles.get(l.id);
+    if (!el) { el = document.createElement("article"); el.className = "tile"; $("field").appendChild(el); tiles.set(l.id, el); if (l.born) el.classList.add("born"); }
+    const sig = JSON.stringify([kind(l), sz, l.thread.length, l.preAnswered, l.activity, ui[l.id]]);
+    if (el.dataset.sig !== sig) { el.innerHTML = `${head(l, sz)}<div class="t-body">${body(l, sz)}</div>`; el.dataset.sig = sig; }
+    el.className = `tile k-${kind(l)} sz-${sz}${focusId === l.id ? " focus" : ""}${l.born ? " born" : ""}`;
+    Object.assign(el.style, { left: `${r.x + gap}px`, top: `${r.y + gap}px`, width: `${w}px`, height: `${h}px`, opacity: 1 });
+  }
+  leaders = leaders.map((l) => (l.born ? { ...l, born: false } : l));
+}
+
+function proposals() { return leaders.filter(isProposal).sort((a, b) => weight(b) - weight(a)); }
+function renderHeader() {
+  const ps = proposals();
+  const freed = new Set(ps.flatMap((p) => [p.id, ...leaders.filter((x) => (x.dependsOn || []).includes(p.id)).map((x) => x.id)]));
+  if (ps.length) {
+    $("hero").className = "hero";
+    $("hero").innerHTML = `<span class="num">${ps.length}</span> 件事等你签字`;
+    $("heroSub").innerHTML = `签完放行 <b>${freed.size} 条线</b> · 大约 <b>${Math.max(1, Math.round(ps.length * 0.5))} 分钟</b>能清完 · 其余的不用你管`;
+  } else {
+    $("hero").className = "hero calm";
+    $("hero").innerHTML = "没有挡着的事了";
+    $("heroSub").innerHTML = `${leaders.length} 条线都在按你的决定自己跑 · 有偏航会在这里变大`;
+  }
+  const n = (k) => leaders.filter((l) => kind(l) === k).length;
+  $("stats").innerHTML = [[n("run") + n("drift"), "条线在自己跑"], [n("drift"), "条偏航"], [n("idle"), "条停着"], [released, "今天已放行"]]
+    .map(([v, t]) => `<div class="stat"><b>${v}</b><span>${t}</span></div>`).join("");
+  if (!focusId || !byId(focusId) || !isProposal(byId(focusId))) focusId = ps[0] ? ps[0].id : null;
+}
+function renderPrinciples() {
+  const hits = principles.reduce((a, p) => a + p.hits, 0);
+  $("principles").innerHTML = `<span class="lead">你立下的规矩 · 本周替你挡掉 <b>${hits}</b> 次提问</span>` +
+    principles.map((p, i) => `<span class="pr ${p.fresh ? "fresh" : ""}">${esc(p.text)} <em>${p.hits ? `替你定过 ${p.hits} 次` : "新立"}</em><button data-unrule="${i}" title="撤掉这条">×</button></span>`).join("");
+  principles = principles.map((p) => ({ ...p, fresh: false }));
+}
+
+/* ───────── Actions ───────── */
+let toastTimer;
+function toast(text, snapshot) {
+  $("toast").innerHTML = `<span>${esc(text)}</span>${snapshot ? '<button id="undo">撤销</button>' : ""}`;
+  $("toast").classList.add("on");
+  if (snapshot) $("undo").onclick = () => { ({ leaders, principles, released } = snapshot); render(); $("toast").classList.remove("on"); };
+  clearTimeout(toastTimer); toastTimer = setTimeout(() => $("toast").classList.remove("on"), 3600);
+}
+const snap = () => ({ leaders, principles, released });
+function stamp(id, glyph, blue) {
+  const el = tiles.get(id); if (!el) return;
+  const s = document.createElement("div"); s.className = `stamp${blue ? " blue" : ""}`; s.textContent = glyph; el.appendChild(s);
+}
+function reply(id, text, delay = 1200) {
+  setTimeout(() => { const l = byId(id); if (!l) return; patch(id, { thread: [...l.thread, { who: "leader", at: "刚刚", text }] }); render(); if (roomId === id) renderRoom(); }, delay);
+}
+function addRule(l) {
+  if (!(ui[l.id] || {}).rule || !l.principle) return "";
+  principles = [...principles, { text: l.principle, hits: 0, fresh: true }];
+  return `，并立下规矩「${l.principle}」，以后同类它自己定`;
+}
+function sign(id, optIndex) {
+  const l = byId(id); if (!l || !isProposal(l)) return;
+  const s = snap();
+  stamp(id, "准");
+  setTimeout(() => {
+    const rule = addRule(l);
+    if (kind(l) === "ask") {
+      const i = optIndex ?? l.ask.options.findIndex((o) => o.recommended);
+      const pick = l.ask.options[i].label;
+      patch(id, { state: "run", activity: `收到「${pick}」，继续推进`, steps: l.steps.map((x) => x.replace(":w", ":d")), thread: [...l.thread, { who: "me", at: "刚刚", text: pick }] });
+      toast(`已签：${l.name} → ${pick}${rule}`, s);
+      reply(id, "收到，按这个推进。");
+    } else {
+      leaders = leaders.filter((x) => x.id !== id);
+      leaders = leaders.map((x) => ({ ...x, dependsOn: (x.dependsOn || []).filter((d) => d !== id) }));
+      released += 1;
+      toast(`已验收：${l.name}${rule}`, s);
+    }
+    ui[id] = {};
+    render();
+  }, 480);
+}
+function sendRemark(id) {
+  const input = document.querySelector(`[data-remark="${id}"]`);
+  const text = (input && input.value.trim()) || "再想想，换个方案给我";
+  const l = byId(id); const s = snap();
+  stamp(id, "驳");
+  setTimeout(() => {
+    patch(id, { state: "run", activity: kind(l) === "review" ? "按你的意见返工中" : "按你的意思重新来", thread: [...l.thread, { who: "me", at: "刚刚", text: `驳：${text}` }] });
+    ui[id] = {}; render(); toast(`已驳回 ${l.name}，原因已发给它`, s); reply(id, "明白，我改完再交。");
+  }, 480);
+}
+function say(id, text) {
+  const l = byId(id);
+  patch(id, { thread: [...l.thread, { who: "me", at: "刚刚", text }] });
+  render(); if (roomId === id) renderRoom();
+  reply(id, "收到，马上按这个调整。");
+}
+
+/* ───────── Intent: preview who it reaches before sending ───────── */
+function routeOf(text) {
+  const t = text.trim();
+  if (!t) return { kind: "none", ids: [] };
+  if (/^新开[:：]?/.test(t)) return { kind: "new", ids: [], title: t.replace(/^新开[:：]?\s*/, "") || "新的一件事" };
+  const at = t.match(/^@(\S+)/);
+  if (at) { const l = leaders.find((x) => x.name.includes(at[1]) || at[1].includes(x.name.slice(0, 2))); return { kind: "talk", ids: l ? [l.id] : [] }; }
+  if (/所有|全部|大家/.test(t)) return { kind: "talk", ids: leaders.filter((l) => kind(l) !== "idle").map((l) => l.id) };
+  return { kind: "talk", ids: leaders.filter((l) => (l.keywords || []).some((k) => t.includes(k))).map((l) => l.id) };
+}
+function previewRoute() {
+  const r = routeOf($("intent").value);
+  for (const [id, el] of tiles) el.classList.toggle("routed", r.ids.includes(id));
+  $("route").textContent = r.kind === "new" ? `→ 秘书将新开一条线：${r.title}`
+    : r.kind === "talk" && r.ids.length ? `→ 将发给 ${r.ids.map((id) => byId(id).name).join("、")}`
+    : r.kind === "talk" ? "→ 交给秘书判断发给谁" : "";
+}
+function sendIntent() {
+  const text = $("intent").value.trim(); if (!text) return;
+  const r = routeOf(text); const s = snap();
+  if (r.kind === "new") {
+    const id = "n" + Date.now();
+    leaders = [...leaders, { id, state: "run", name: r.title.slice(0, 14), project: "新", thing: r.title, activity: "秘书正在拉起 Leader、拆步骤", steps: ["拆解目标:c", "开工:t"], updatedMin: 0, thread: [{ who: "me", at: "刚刚", text }], born: true, keywords: [] }];
+    render(); stamp(id, "旨", true); toast(`已交给秘书：新开「${r.title}」`, s);
+  } else {
+    const ids = r.ids.length ? r.ids : [];
+    ids.forEach((id) => { const l = byId(id); patch(id, { thread: [...l.thread, { who: "me", at: "刚刚", text }] }); reply(id, "收到。", 900 + Math.random() * 900); });
+    render(); toast(ids.length ? `已发给 ${ids.length} 条线` : "已交给秘书", s);
+  }
+  $("intent").value = ""; previewRoute(); $("intent").blur();
+}
+
+/* ───────── Room: zoom a tile to fill the field ───────── */
+let roomId = null;
+const room = document.createElement("section"); room.className = "room"; $("field").appendChild(room);
+function openRoom(id) {
+  const el = tiles.get(id); if (!el) return;
+  roomId = id; renderRoom();
+  Object.assign(room.style, { left: el.style.left, top: el.style.top, width: el.style.width, height: el.style.height });
+  room.classList.add("on");
+  requestAnimationFrame(() => requestAnimationFrame(() => { const f = fieldRect(); Object.assign(room.style, { left: "0px", top: "0px", width: `${f.w}px`, height: `${f.h}px` }); }));
+}
+function closeRoom() {
+  const el = tiles.get(roomId);
+  if (el) Object.assign(room.style, { left: el.style.left, top: el.style.top, width: el.style.width, height: el.style.height });
+  roomId = null; setTimeout(() => { if (!roomId) room.classList.remove("on"); }, 380);
+}
+function renderRoom() {
+  const l = byId(roomId); if (!l) return closeRoom();
+  const names = { d: "完成", c: "进行中", w: "等你", t: "待开始" };
+  const proposal = isProposal(l) ? `<div class="cap">它在等你</div><div class="tile k-${kind(l)}" style="position:relative;margin:8px 0 18px;min-height:220px">${body(l, "xl")}</div>` : "";
+  room.innerHTML = `<div class="room-h"><h2>${esc(l.name)}</h2><span class="t-meta" style="margin:0">${esc(l.thing)}</span><span style="flex:1"></span><button class="btn">去现场 →</button><button class="ghost" data-close>✕ Esc</button></div>
+    <div class="room-chat"><div class="room-msgs" id="msgs">${l.thread.map((m) => `<div class="msg ${m.who === "me" ? "me" : ""}"><small>${m.who === "me" ? "你" : esc(l.name)} · ${esc(m.at)}</small>${esc(m.text)}</div>`).join("")}</div>
+      <div class="room-say"><input id="roomSay" placeholder="只发给 ${esc(l.name)}…" /><button class="btn dark" data-roomsend>发送</button></div></div>
+    <div class="room-side">${proposal}<div class="cap">进展</div><ol class="steps">${parseSteps(l).map((s) => `<li class="step ${s.s}">${esc(s.t)}<small>${names[s.s]}</small></li>`).join("")}</ol></div>`;
+  const msgs = $("msgs"); if (msgs) msgs.scrollTop = msgs.scrollHeight;
+}
+
+/* ───────── Events ───────── */
+document.addEventListener("click", (e) => {
+  const t = e.target.closest("button, .shot, [data-zoom]");
+  if (!t) return;
+  const d = t.dataset;
+  if (d.sign) sign(d.sign);
+  else if (d.pick) sign(d.pick, Number(d.i));
+  else if (d.reject) { ui[d.reject] = { ...ui[d.reject], remark: true }; render(); if (roomId) renderRoom(); setTimeout(() => document.querySelector(`[data-remark="${d.reject}"]`)?.focus(), 30); }
+  else if (d.sendremark) sendRemark(d.sendremark);
+  else if (d.cancelremark) { ui[d.cancelremark] = { ...ui[d.cancelremark], remark: false }; render(); }
+  else if (d.zoom) openRoom(d.zoom);
+  else if (d.close !== undefined) closeRoom();
+  else if (d.roomsend !== undefined) { const v = $("roomSay").value.trim(); if (v) say(roomId, v); }
+  else if (d.pre) { const l = byId(d.pre); const s = snap(); stamp(l.id, "定"); setTimeout(() => { patch(l.id, { preAnswered: l.ahead.options[Number(d.i)] }); render(); toast(`已提前替 ${l.name} 定好：${l.ahead.options[Number(d.i)]}`, s); }, 450); }
+  else if (d.askDrift) { say(d.askDrift, "卡在哪了？同一个错误别再重试，换个办法或者告诉我缺什么。"); patch(d.askDrift, { drift: null, activity: "正在回答你：为什么卡住" }); render(); }
+  else if (d.stop) { const s = snap(); patch(d.stop, { state: "idle", drift: null, idleReason: "你叫停了，等你发话" , updatedMin: 0 }); render(); toast("已叫停", s); }
+  else if (d.nudge) { say(d.nudge, "进展怎么样？卡在哪就直接说。"); toast(`已催 ${byId(d.nudge).name}`); }
+  else if (d.park) { const s = snap(); const l = byId(d.park); leaders = leaders.filter((x) => x.id !== l.id); render(); toast(`已收掉 ${l.name}，随时可恢复`, s); }
+  else if (d.unrule !== undefined) { const s = snap(); principles = principles.filter((_, i) => i !== Number(d.unrule)); renderPrinciples(); toast("已撤掉这条规矩", s); }
+});
+document.addEventListener("change", (e) => { const id = e.target.dataset.rule; if (id) ui[id] = { ...ui[id], rule: e.target.checked }; });
+$("intent").addEventListener("input", previewRoute);
+document.addEventListener("keydown", (e) => {
+  const tag = e.target.tagName;
+  if (tag === "INPUT" && e.target.type !== "checkbox") {
+    if (e.key === "Escape") { e.target.blur(); return; }
+    if (e.key !== "Enter") return;
+    const v = e.target.value.trim(); if (!v) return;
+    if (e.target.id === "intent") sendIntent();
+    else if (e.target.dataset.say) { say(e.target.dataset.say, v); toast(`已发给 ${byId(e.target.dataset.say).name}`); }
+    else if (e.target.dataset.remark) sendRemark(e.target.dataset.remark);
+    else if (e.target.id === "roomSay") say(roomId, v);
+    return;
+  }
+  if (e.key === "Escape") { if (roomId) closeRoom(); return; }
+  if (e.key === "/") { e.preventDefault(); $("intent").focus(); return; }
+  if (roomId) return;
+  const ps = proposals(); const cur = byId(focusId);
+  if (e.key === "Tab" && ps.length) { e.preventDefault(); const i = ps.findIndex((p) => p.id === focusId); focusId = ps[(i + (e.shiftKey ? -1 : 1) + ps.length) % ps.length].id; render(); return; }
+  if (!cur) return;
+  const k = e.key.toLowerCase();
+  if (e.key === "Enter") { e.preventDefault(); sign(cur.id); }
+  else if (/^[1-3]$/.test(k) && kind(cur) === "ask" && cur.ask.options[Number(k) - 1]) sign(cur.id, Number(k) - 1);
+  else if (k === "r") { ui[cur.id] = { ...ui[cur.id], remark: true }; render(); setTimeout(() => document.querySelector(`[data-remark="${cur.id}"]`)?.focus(), 30); e.preventDefault(); }
+  else if (k === "z") openRoom(cur.id);
+  else if (k === "p") { ui[cur.id] = { ...ui[cur.id], rule: !(ui[cur.id] || {}).rule }; render(); }
+});
+let rt; new ResizeObserver(() => { clearTimeout(rt); rt = setTimeout(render, 60); }).observe($("field"));
+render();
+</script>
+</body>
+</html>

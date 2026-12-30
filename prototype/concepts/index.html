@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>总控台 · 五种形式对比</title>
+<style>
+  :root { --paper: #f2efe8; --ink: #1b1a17; --ink2: #5f5b52; --ink3: #9b968b; --line: #e3ded3; --seal: #c8361d;
+    --serif: "Songti SC", "STSong", serif; --sans: -apple-system, "PingFang SC", system-ui, sans-serif; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--paper); color: var(--ink); font: 14px/1.6 var(--sans); }
+  main { max-width: 1280px; margin: 0 auto; padding: 48px 32px 80px; }
+  h1 { font: 700 34px/1.2 var(--serif); margin: 0; }
+  .lead { color: var(--ink2); margin: 10px 0 36px; max-width: 760px; }
+  .hero { display: grid; grid-template-columns: 1.5fr 1fr; gap: 28px; background: #fffdf8; border: 1px solid var(--line); border-radius: 18px; padding: 22px; margin-bottom: 28px;
+    box-shadow: 0 20px 60px #0000000d; }
+  .hero img { width: 100%; border-radius: 10px; border: 1px solid var(--line); display: block; }
+  .tag { display: inline-block; font-size: 11px; font-weight: 700; color: #fff; background: var(--seal); border-radius: 4px; padding: 1px 7px; letter-spacing: .04em; }
+  h2 { font: 700 24px/1.3 var(--serif); margin: 10px 0 8px; }
+  h3 { font: 700 18px/1.3 var(--serif); margin: 12px 0 6px; }
+  ul { margin: 6px 0 0; padding-left: 18px; color: var(--ink2); }
+  li { margin: 3px 0; }
+  li b { color: var(--ink); }
+  .open { display: inline-block; margin-top: 16px; background: var(--ink); color: #fff; text-decoration: none; border-radius: 8px; padding: 8px 16px; font-weight: 600; }
+  .open:hover { background: #000; }
+  .grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 20px; }
+  .card { background: #fffdf8; border: 1px solid var(--line); border-radius: 14px; padding: 16px; transition: transform 200ms, box-shadow 200ms; }
+  .card:hover { transform: translateY(-3px); box-shadow: 0 14px 40px #00000012; }
+  .card img { width: 100%; border-radius: 8px; border: 1px solid var(--line); display: block; }
+  .card a { color: inherit; text-decoration: none; }
+  .meta { display: flex; gap: 14px; font-size: 12.5px; color: var(--ink2); margin-top: 6px; }
+  .meta span b { color: var(--ink); }
+  .letter { font: 700 13px var(--serif); color: var(--ink3); }
+</style>
+</head>
+<body>
+<main>
+  <h1>总控台的五种形式</h1>
+  <p class="lead">同一份数据（8 个 Leader：2 个等你拍板、2 个等你验收、2 个在跑、2 个停着），五种完全不同的形式。每个都能真点：拍板、验收/打回、对某个 Leader 说话、一句话新开任务、撤销。</p>
+
+  <section class="hero">
+    <a href="e-field/index.html"><img src="e-field/shots/1-open.png" alt="注意力场" /></a>
+    <div>
+      <span class="tag">推荐 · 从第一性原理推出来的新形式</span>
+      <h2>E · 注意力场</h2>
+      <ul>
+        <li><b>格子越大，越需要你。</b>布局本身就是优先级，不用分列也不用排序。</li>
+        <li><b>拍板和验收是一回事：</b>每件都是 Leader 带推荐的「提案」，你只需按一下朱红的「准」（⏎），也可以改选或「驳」。</li>
+        <li><b>签字时可以「立规矩」：</b>「以后同类都这样定」，下次它不再来问，页面越用越安静。</li>
+        <li><b>安静就是正常：</b>在跑的缩成小格，偏航了才长大；还能提前替它定下 15 分钟后要问的事。</li>
+        <li><b>一句话下旨：</b>先预览会发给谁（被选中的格子会亮起），再发出。</li>
+      </ul>
+      <a class="open" href="e-field/index.html">打开注意力场 →</a>
+    </div>
+  </section>
+
+  <div class="grid">
+    <article class="card"><a href="b-inbox/index.html"><img src="b-inbox/shots/1-open.png" alt="" />
+      <h3><span class="letter">B</span> 指挥收件箱</h3></a>
+      <div class="meta"><span><b>强：</b>手不离键盘，一件一件清零</span><span><b>弱：</b>看不到在跑的全貌</span></div></article>
+    <article class="card"><a href="c-timeline/index.html"><img src="c-timeline/shots/1-open.png" alt="" />
+      <h3><span class="letter">C</span> 时间泳道 / 塔台</h3></a>
+      <div class="meta"><span><b>强：</b>谁被你挡住、挡了多久一目了然</span><span><b>弱：</b>Leader 一多就要滚动</span></div></article>
+    <article class="card"><a href="a-briefing/index.html"><img src="a-briefing/shots/01-initial.png" alt="" />
+      <h3><span class="letter">A</span> 秘书简报</h3></a>
+      <div class="meta"><span><b>强：</b>像读一份晨报，读完就处理完</span><span><b>弱：</b>Leader 多了会很长</span></div></article>
+    <article class="card"><a href="d-canvas/index.html"><img src="d-canvas/shots/01-overview.png" alt="" />
+      <h3><span class="letter">D</span> 作战地图</h3></a>
+      <div class="meta"><span><b>强：</b>项目分区和依赖关系最直观</span><span><b>弱：</b>要平移缩放，处理效率低</span></div></article>
+    <article class="card"><a href="0-board/index.html"><img src="../screenshots/board-1-overview.png" alt="" />
+      <h3><span class="letter">0</span> 四列看板（上一版）</h3></a>
+      <div class="meta"><span><b>强：</b>熟悉</span><span><b>弱：</b>每张卡一样大，看不出轻重</span></div></article>
+  </div>
+</main>
+</body>
+</html>

@@ -96,7 +96,7 @@ function truncate(text: string, length: number): string {
   return text.slice(0, length).replace(/[\uD800-\uDBFF]$/, "");
 }
 
-function proseLines(lines: string[]): number[] {
+export function proseLines(lines: string[]): number[] {
   let fence = "";
   const indexes: number[] = [];
   lines.forEach((line, index) => {
@@ -110,6 +110,51 @@ function proseLines(lines: string[]): number[] {
     }
   });
   return indexes;
+}
+
+const PROJECT_LINE = /^<!-- project:([^\s<>]+) -->$/;
+
+// Undefined means unmarked. Conflicting or invalid markers cannot inherit a binding.
+export function memoryProject(content: string): string | null | undefined {
+  const lines = content.split(/\r?\n/);
+  let project: string | undefined;
+  for (const i of proseLines(lines)) {
+    const match = PROJECT_LINE.exec(lines[i].trim());
+    if (!match) continue;
+    try {
+      const id = decodeURIComponent(match[1]);
+      if (!id.trim() || (project !== undefined && project !== id)) return null;
+      project = id;
+    } catch { return null; }
+  }
+  return project;
+}
+
+function managedDigest(text: string) {
+  return createHash("sha256").update(text).digest("hex").slice(0, 20);
+}
+
+// Only consume control lines in prose. Code examples and edits inside a
+// formerly generated block are user content, including their indentation.
+function manualNotes(raw: string) {
+  const lines = raw.split(/\r?\n/).slice(1, -1);
+  const prose = proseLines(lines);
+  const remove = new Set<number>();
+  let start: number | undefined;
+  for (const i of prose) {
+    if (PROJECT_LINE.test(lines[i].trim())) remove.add(i);
+    if (/^<!-- sync:[a-f0-9]{20} -->$/.test(lines[i])) start = i;
+    if (lines[i] !== "<!-- /sync -->" || start === undefined) continue;
+    const digest = managedDigest(lines.slice(start + 1, i).join("\n"));
+    if (lines[start] === `<!-- sync:${digest} -->`) {
+      for (let j = start; j <= i; j++) remove.add(j);
+    } else {
+      remove.add(start);
+      remove.add(i);
+    }
+    start = undefined;
+  }
+  return lines.filter((_, i) => !remove.has(i)).join("\n");
 }
 
 function headingIndex(lines: string[], indexes = proseLines(lines)): number | undefined {
@@ -128,7 +173,7 @@ function withTitle(content: string, title?: string): string {
 
 const TASK_END = "<!-- /task -->";
 const TASK_START = /^<!-- task:([a-zA-Z0-9_-]{1,256}) -->$/;
-export type TaskRetention = "keep" | "completed" | "archive";
+export type TaskRetention = "keep" | "active" | "paused" | "completed" | "archive";
 export const isTaskArchive = (name: string) => /^tasks-archive(?:-\d+)?\.md$/.test(name);
 
 function checkSize(content: string, limit = MAX_MEMORY_FILE_BYTES) {
@@ -138,7 +183,7 @@ function checkSize(content: string, limit = MAX_MEMORY_FILE_BYTES) {
 
 // Offsets refer to the original string, including CRLF and an optional final newline.
 // Legacy anchors own only their attached paragraph. Never infer IDs from titles.
-function taskSections(content: string) {
+export function taskSections(content: string) {
   const rows = [...content.matchAll(/(?:^|(?<=\n))[^\r\n]*/g)];
   const lines = rows.map(row => row[0]);
   const prose = proseLines(lines);
@@ -172,31 +217,90 @@ export function migrateTaskMemory(content: string): string {
   return content;
 }
 
-export function taskSectionPage(content: string, workspaceId?: string, offset = 0) {
-  const body = workspaceId === undefined ? content : taskSections(content).filter(s => s.id === workspaceId)
+function belongsToProject(raw: string, projectId?: string) {
+  if (projectId === undefined) return true;
+  const marker = memoryProject(raw);
+  return marker === undefined || marker === projectId;
+}
+
+export function taskSectionPage(content: string, workspaceId?: string, offset = 0, projectId?: string) {
+  const body = workspaceId === undefined ? content : taskSections(content).filter(s => s.id === workspaceId && belongsToProject(s.raw, projectId))
     .map(s => s.raw.split(/\r?\n/).slice(1, s.closed ? -1 : undefined).join("\n")).join("\n\n");
   const page = truncate(body.slice(offset), 2000);
   return { workspaceId, content: page, nextOffset: offset + page.length < body.length ? offset + page.length : null };
 }
 
+type TaskSection = ReturnType<typeof taskSections>[number];
+
+function coldLine(id: string, raw: string) {
+  const key = createHash("sha256").update(raw).digest("hex");
+  return `- 工作区 ${id}（全文见任务归档） <!-- cold:${key} -->`;
+}
+
+function coldReference(section: TaskSection) {
+  if (!section.raw.includes("<!-- cold:")) return;
+  const lines = section.raw.split(/\r?\n/);
+  const index = proseLines(lines).find(i => lines[i].startsWith(`- 工作区 ${section.id}（全文见任务归档） `) &&
+    / <!-- cold:[0-9a-f]{64} -->$/.test(lines[i]));
+  return index === undefined ? undefined : { index, line: lines[index] };
+}
+
+function coldStub(s: TaskSection) {
+  const project = memoryProject(s.raw);
+  if (!s.closed || project === null || coldReference(s)) return;
+  return [`<!-- task:${s.id} -->`, ...(project ? [`<!-- project:${encodeURIComponent(project)} -->`] : []),
+    coldLine(s.id, s.raw), TASK_END].join(s.raw.includes("\r\n") ? "\r\n" : "\n");
+}
+
+// The project projection already has the documents. Show a linked copy once,
+// at its actual source, without treating the task itself as historical.
+export function linkedTaskCopies(files: readonly SecretaryMemoryFile[]) {
+  const main = files.find(f => f.name === TASK_MEMORY_NAME);
+  const linked = new Map<string, string>();
+  if (!main?.content.includes("<!-- cold:")) return linked;
+  const refs = new Set(taskSections(main.content).filter(coldReference).map(s => s.raw));
+  for (const file of files) {
+    if (!isTaskArchive(file.name)) continue;
+    for (const section of taskSections(file.content)) {
+      const stub = coldStub(section);
+      if (stub && refs.has(stub)) linked.set(stub, section.raw);
+    }
+  }
+  return linked;
+}
+
 // Only a complete workspace listing can classify missing roots as archived.
-// Recently completed neighbors are eligible only under size pressure.
-function compactTasks(content: string, retention: ReadonlyMap<string, TaskRetention>) {
+// A cold copy changes storage only. Preserve the anchor and project in the
+// working set, and never evict a section requested by the current worker.
+function compactTasks(content: string, retention: ReadonlyMap<string, TaskRetention>, allowActive = false) {
   const sections = taskSections(content);
-  const move = new Set(sections.filter(s => (retention.get(s.id) ?? "archive") === "archive"));
+  const replacements = new Map<TaskSection, string>();
   let bytes = Buffer.byteLength(content);
-  for (const s of move) bytes -= Buffer.byteLength(s.raw);
+  const move = (section: TaskSection, replacement = "") => {
+    replacements.set(section, replacement);
+    bytes -= Buffer.byteLength(section.raw) - Buffer.byteLength(replacement);
+  };
+  for (const s of sections) if ((retention.get(s.id) ?? "archive") === "archive") move(s);
   for (const s of sections) {
     if (bytes <= MAX_TASK_MEMORY_BYTES) break;
-    if (retention.get(s.id) === "completed") {
-      move.add(s);
-      bytes -= Buffer.byteLength(s.raw);
+    if (retention.get(s.id) === "completed") move(s);
+  }
+  for (const bucket of allowActive ? ["paused", "active"] : ["paused"]) {
+    if (bytes <= MAX_TASK_MEMORY_BYTES) break;
+    const candidates = sections.filter(s => retention.get(s.id) === bucket)
+      .sort((a, b) => Buffer.byteLength(b.raw) - Buffer.byteLength(a.raw));
+    for (const s of candidates) {
+      if (bytes <= MAX_TASK_MEMORY_BYTES) break;
+      const ref = coldStub(s);
+      if (ref && Buffer.byteLength(ref) < Buffer.byteLength(s.raw)) move(s, ref);
     }
   }
   for (const s of sections.reverse()) {
-    if (move.has(s)) content = content.slice(0, s.start) + content.slice(s.end);
+    const replacement = replacements.get(s);
+    if (replacement !== undefined) content = content.slice(0, s.start) + replacement + content.slice(s.end);
   }
-  return { content, blocks: [...move].map(s => s.raw) };
+  return { content, blocks: [...replacements.keys()].map(s => s.raw),
+    cold: [...replacements].filter(([, ref]) => ref).map(([s]) => s) };
 }
 
 type TaskOutcome = {
@@ -422,26 +526,31 @@ export class MemoryStore {
     return initialized;
   }
 
-  async listFiles(): Promise<SecretaryMemoryFileSummary[]> {
-    const { content: _indexContent, ...index } = await this.ensureIndex();
-    const files = [index];
+  // Unlike listFiles/readFile, a preview must not initialize MEMORY.md or its directory.
+  async previewDocuments(): Promise<SecretaryMemoryFile[]> {
+    const dir = await lstat(this.dir).catch(error => {
+      if (hasCode(error, "ENOENT")) return null;
+      throw error;
+    });
+    if (!dir) return [];
+    if (!dir.isDirectory()) throw new Error("记忆目录无效");
+    const files: SecretaryMemoryFile[] = [];
     for (const entry of await readdir(this.dir, { withFileTypes: true })) {
       if (!entry.isFile()) continue;
       let name: string;
-      try {
-        name = normalizeMemoryFileName(entry.name);
-      } catch {
-        continue;
-      }
-      if (name !== entry.name.normalize("NFC") || name === MEMORY_INDEX_NAME) continue;
+      try { name = normalizeMemoryFileName(entry.name); } catch { continue; }
+      if (name !== entry.name.normalize("NFC")) continue;
       const file = await this.readDocument(name);
-      if (file) {
-        const { content: _content, ...summary } = file;
-        files.push(summary);
-      }
+      if (file) files.push(file);
     }
-    return files.sort((a, b) => Number(b.isIndex) - Number(a.isIndex)
-      || b.updatedAt.localeCompare(a.updatedAt) || a.name.localeCompare(b.name));
+    return files.sort((a, b) => a.name.localeCompare(b.name));
+  }
+
+  async listFiles(): Promise<SecretaryMemoryFileSummary[]> {
+    await this.ensureIndex();
+    return (await this.previewDocuments()).map(({ content, ...summary }) => summary)
+      .sort((a, b) => Number(b.isIndex) - Number(a.isIndex)
+        || b.updatedAt.localeCompare(a.updatedAt) || a.name.localeCompare(b.name));
   }
 
   async readFile(name?: string): Promise<SecretaryMemoryFile | null> {
@@ -504,6 +613,64 @@ export class MemoryStore {
     return saved;
   }
 
+  // Resolve only actual task sections in server-enumerated archive volumes.
+  // A Markdown reference never supplies a path or authorizes another project.
+  private async archiveIndex() {
+    const index = new Map<string, TaskSection>();
+    for (const name of (await readdir(this.dir)).filter(isTaskArchive)) {
+      const file = await this.readDocument(name);
+      for (const section of taskSections(file?.content ?? "")) {
+        if (section.closed && !coldReference(section)) index.set(coldLine(section.id, section.raw), section);
+      }
+    }
+    return index;
+  }
+
+  private async expandTask(content: string, id: string, projectId?: string) {
+    if (!content.includes("<!-- cold:")) return content;
+    let index: Map<string, TaskSection> | undefined;
+    for (const section of taskSections(content).reverse()) {
+      if (section.id !== id || !belongsToProject(section.raw, projectId)) continue;
+      const ref = coldReference(section);
+      if (!ref) continue;
+      index ??= await this.archiveIndex();
+      const full = index.get(ref.line);
+      if (!full || full.id !== id || memoryProject(full.raw) !== memoryProject(section.raw)) {
+        throw new Error("MEMORY_CONFLICT: 任务归档已变更，请先核对原文。");
+      }
+      if (section.raw === coldStub(full)) {
+        content = content.slice(0, section.start) + full.raw + content.slice(section.end);
+        continue;
+      }
+      // Keep additional notes written beside the reference after compaction.
+      const lines = full.raw.split(/\r?\n/).slice(1, -1);
+      const prose = new Set(proseLines(lines));
+      const body = lines.filter((line, i) => !prose.has(i) || !PROJECT_LINE.test(line.trim()))
+        .join(section.raw.includes("\r\n") ? "\r\n" : "\n");
+      const expanded = section.raw.split(/\r?\n/);
+      expanded[ref.index] = body;
+      content = content.slice(0, section.start) + expanded.join(section.raw.includes("\r\n") ? "\r\n" : "\n") + content.slice(section.end);
+    }
+    return content;
+  }
+
+  async taskPage(content: string, id: string, offset = 0, projectId?: string) {
+    return taskSectionPage(await this.expandTask(content, id, projectId), id, offset, projectId);
+  }
+
+  private async compact(content: string, retention: ReadonlyMap<string, TaskRetention>, writing = false) {
+    const result = compactTasks(content, retention, writing);
+    checkSize(result.content, MAX_TASK_MEMORY_BYTES);
+    await this.archiveSections(result.blocks);
+    if (result.cold.length) {
+      const index = await this.archiveIndex();
+      for (const { id, raw } of result.cold) {
+        if (index.get(coldLine(id, raw))?.raw !== raw) throw new MemoryConflictError();
+      }
+    }
+    return result.content;
+  }
+
   // Publish history before removing anything. Replaying after an interrupted move
   // recognizes the exact block already copied, including in rotated archives.
   private async archiveSections(blocks: string[]) {
@@ -530,27 +697,35 @@ export class MemoryStore {
     }
   }
 
-  prepareTaskMemory(tasks?: ReadonlyMap<string, TaskRetention>) {
+  prepareTaskMemory(tasks?: ReadonlyMap<string, TaskRetention>, bindings?: ReadonlyMap<string, string>) {
     return this.enqueue(async () => {
       await this.ensureDirectory();
       const prior = await this.readDocument(TASK_MEMORY_NAME);
       if (!prior) return null;
       let content = migrateTaskMemory(prior.content);
-      if (tasks) {
-        const compacted = compactTasks(content, tasks);
-        await this.archiveSections(compacted.blocks);
-        content = compacted.content;
+      if (bindings?.size) {
+        for (const section of taskSections(content).reverse()) {
+          const project = bindings.get(section.id);
+          if (!project || coldReference(section) || memoryProject(section.raw) !== undefined) continue;
+          const marked = section.raw.replace(/\r?\n/, newline =>
+            newline + "<!-- project:" + encodeURIComponent(project) + " -->" + newline);
+          const next = content.slice(0, section.start) + marked + content.slice(section.end);
+          if (Buffer.byteLength(next) <= MAX_TASK_MEMORY_BYTES) content = next;
+        }
       }
+      if (tasks) content = await this.compact(content, tasks);
+      else checkSize(content, MAX_TASK_MEMORY_BYTES);
       return this.publishTaskFile(TASK_MEMORY_NAME, prior, content);
     });
   }
 
   writeTaskSection(
     workspaceId: string, body: string | null, baseRevision?: string, retention?: ReadonlyMap<string, TaskRetention>,
+    sync?: { projectId?: string },
   ) {
     return this.enqueue(async () => {
       if (!/^[a-zA-Z0-9_-]{1,256}$/.test(workspaceId) ||
-          (body !== null && (!body.trim() || /<!--\s*\/?task(?:\s|:)|^ {0,3}(`{3,}|~{3,})/im.test(body)))) {
+          (body !== null && (!body.trim() || body.includes("<!-- cold:") || /<!--\s*\/?task(?:\s|:)|^ {0,3}(`{3,}|~{3,})/im.test(body)))) {
         throw new Error("MEMORY_INVALID_TASK: 请提供有效工作区和非空正文，勿包含任务锚点或代码围栏。");
       }
       await this.ensureDirectory();
@@ -558,19 +733,35 @@ export class MemoryStore {
       if (prior?.revision !== baseRevision) throw new MemoryConflictError();
       let content = prior ? migrateTaskMemory(prior.content) : DEFAULT_TASK_MEMORY;
       const newline = content.includes("\r\n") ? "\r\n" : "\n";
-      const matches = taskSections(content).filter(s => s.id === workspaceId);
-      const block = [`<!-- task:${workspaceId} -->`, body?.trim() ?? "", TASK_END].join(newline);
-      if (body === null) await this.archiveSections(matches.map(s => s.raw));
-      else if (!matches.length) content = appendMarkdownBlock(content, [block], newline);
+      content = await this.expandTask(content, workspaceId, sync ? sync.projectId ?? "" : undefined);
+      const matches = taskSections(content).filter(s => s.id === workspaceId &&
+        (!sync || (sync.projectId ? belongsToProject(s.raw, sync.projectId) : memoryProject(s.raw) === undefined)));
+      const projectMarker = sync?.projectId ? `<!-- project:${encodeURIComponent(sync.projectId)} -->` : "";
+      if (body !== null && sync) {
+        const notes = matches.map(s => manualNotes(s.raw)).filter(Boolean);
+        let generated = body.replace(/\r\n/g, "\n").replace(/^<!-- (?:sync:[^\n]+|\/sync|project:[^\n]+) -->$/gm, "").trim();
+        for (const note of notes) {
+          if (generated === note) generated = "";
+          else if (generated.startsWith(note + "\n")) generated = generated.slice(note.length).trim();
+        }
+        body = [
+          projectMarker,
+          ...new Set(notes),
+          generated ? `<!-- sync:${managedDigest(generated)} -->\n${generated}\n<!-- /sync -->` : "",
+        ].filter(Boolean).join("\n").replace(/\n/g, newline);
+      }
+      const block = [`<!-- task:${workspaceId} -->`, (sync ? body : body?.trim()) ?? "", TASK_END].join(newline);
+      if (body === null) {
+        // A removed root can still have a known project in the last successful snapshot.
+        await this.archiveSections(matches.map(({ raw }) => !projectMarker || memoryProject(raw) !== undefined
+          ? raw : raw.replace(/\r?\n/, separator => separator + projectMarker + separator)));
+      } else if (!matches.length) content = appendMarkdownBlock(content, [block], newline);
       for (const s of [...matches].reverse()) {
         const replacement = body !== null && s === matches[0] ? block : "";
         content = content.slice(0, s.start) + replacement + content.slice(s.end);
       }
       if (retention && Buffer.byteLength(content) > MAX_TASK_MEMORY_BYTES) {
-        const compacted = compactTasks(content, retention);
-        checkSize(compacted.content, MAX_TASK_MEMORY_BYTES);
-        await this.archiveSections(compacted.blocks);
-        content = compacted.content;
+        content = await this.compact(content, retention, true);
       }
       checkSize(content, MAX_TASK_MEMORY_BYTES);
       return this.publishTaskFile(TASK_MEMORY_NAME, prior, content);
@@ -611,7 +802,7 @@ export class MemoryStore {
     });
   }
 
-  deleteFile(name: string): Promise<{ deleted: boolean }> {
+  deleteFile(name: string, baseRevision?: string): Promise<{ deleted: boolean }> {
     return this.enqueue(async () => {
       const normalized = normalizeMemoryFileName(name);
       if (normalized === MEMORY_INDEX_NAME) {
@@ -622,6 +813,9 @@ export class MemoryStore {
       try {
         if (!(await lstat(target)).isFile()) {
           throw new Error("MEMORY_INVALID_FILE: 只能删除普通的主题记忆文件。");
+        }
+        if (baseRevision !== undefined && (await this.readDocument(normalized))?.revision !== baseRevision) {
+          throw new MemoryConflictError();
         }
         await unlink(target);
         return { deleted: true };
@@ -654,7 +848,16 @@ export class MemoryStore {
     return snapshot?.bytes.toString("utf8") ?? null;
   }
 
-  saveTaskSyncSnapshot(snapshot: string, expected?: { taskRevision: string; indexRevision: string }): Promise<void> {
+  // A partial receipt contains only hashes. It never advances either cursor.
+  async readTaskSyncReceipt() {
+    return (await this.readRaw(".task-sync-partial", 4096))?.bytes.toString("utf8");
+  }
+
+  saveTaskSyncReceipt(hashes: string[]) {
+    return this.enqueue(() => this.atomicWrite(".task-sync-partial", hashes.join("\n")));
+  }
+
+  saveTaskSyncSnapshot(snapshot: string, expected?: { taskRevision: string | undefined; indexRevision?: string }): Promise<void> {
     return this.enqueue(async () => {
       if (Buffer.byteLength(snapshot) > MAX_TASK_SYNC_SNAPSHOT_BYTES) {
         throw new Error("MEMORY_FILE_TOO_LARGE: 任务同步快照超出允许大小。");
@@ -666,7 +869,7 @@ export class MemoryStore {
             this.readDocument(TASK_MEMORY_NAME),
             this.readDocument(MEMORY_INDEX_NAME),
           ]);
-          if (tasks?.revision !== expected.taskRevision || index?.revision !== expected.indexRevision) {
+          if (tasks?.revision !== expected.taskRevision || ("indexRevision" in expected && index?.revision !== expected.indexRevision)) {
             throw new MemoryConflictError();
           }
         }),

@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>我的办公室 · Paseo</title>
+<link rel="stylesheet" href="room.css">
+<main id="viewport">
+<section id="home" aria-label="我的私人办公室">
+  <div class="decor" aria-hidden="true">
+    <canvas id="library" width="92" height="121"></canvas>
+    <canvas id="carpet" width="240" height="106"></canvas>
+    <canvas id="fern" width="61" height="90"></canvas>
+    <canvas id="cat" width="62" height="32"></canvas>
+  </div>
+  <div class="pair" aria-label="我和秘书的双人桌"></div>
+  <div class="gate" aria-hidden="true"><i></i><i></i></div>
+  <article>
+    <header>
+      <canvas id="sprout" width="26" height="28"></canvas>
+      <div><h1>我的办公室</h1><small><i></i>秘书在线</small></div>
+      <span><svg viewBox="0 0 24 24"><rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 1 1 8 0v3m-4 4v3"/></svg>私人对话</span>
+    </header>
+    <div id="log" role="log" aria-label="聊天记录" tabindex="0"></div>
+    <form>
+      <div id="people" hidden></div>
+      <textarea rows="2" placeholder="和秘书聊聊，或 @ 团队成员…" aria-label="消息"></textarea>
+      <footer>
+        <button id="mention" type="button" aria-label="提及成员" aria-expanded="false">@</button>
+        <span>Shift + Enter 换行</span>
+        <button id="send">发送 <svg viewBox="0 0 24 24"><path d="M12 20V4m-7 7 7-7 7 7"/></svg></button>
+      </footer>
+    </form>
+  </article>
+</section>
+<section id="team" aria-label="团队工位"></section>
+</main>
+<nav><button id="panorama">全景 <b>→</b></button><button id="workbench" hidden><b>←</b> 工作台</button></nav>
+<script src="art.js"></script><script src="suite.js"></script><script src="team.js"></script>
+</html>

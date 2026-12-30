@@ -47,6 +47,7 @@ export function readTimelineMessage(entry: unknown): TimelineMessage | null {
     : type === "assistant_message" || type === "assistant" ? "assistant" : null;
   if (!role) return null;
   const text = extractTimelineText(item);
+  if (role === "user" && text && /^\[leader-followup:[0-9a-f-]{36}\](?:\s|$)/i.test(text)) return null;
   return text ? { role, text, timestamp: readTimelineTimestamp(entry) } : null;
 }
 

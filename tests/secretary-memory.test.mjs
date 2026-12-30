@@ -1,3 +1,4 @@
+import { secretaryContext } from "./secretary-tool-context.mjs";
 import assert from "node:assert/strict";
 import { mkdtemp, open, readFile, readdir, rm, symlink, utimes, writeFile } from "node:fs/promises";
 import os from "node:os";
@@ -142,7 +143,16 @@ test("memory does not expose files outside the memory folder through a topic sym
   assert.equal(await readFile(outside, "utf8"), "Untouched");
 });
 
-test("the Secretary prompt stays static and reads memory on demand", async (t) => {
+test("the Secretary prompt reads the index first, checks precedent and verifies all lasting corrections", () => {
+  const prompt = buildSecretarySystemPrompt();
+  assert.match(prompt, /新会话首次处理请求前.*secretary_memory_read.*MEMORY\.md/);
+  assert.match(prompt, /涉及以往处理.*相关主题文件.*tasks\.md.*任务记录/);
+  assert.match(prompt, /已有最新内容不重复查.*同轮查/);
+  assert.match(prompt, /一次性授权不延续/);
+  assert.match(prompt, /secretary_memory_write.*逐项更新.*长期约定.*适用条件.*核对写入结果/);
+});
+
+test("the Secretary prompt stays static and keeps memory content out of the prompt", async (t) => {
   const { store } = await fixture(t);
   const content = "# 记忆测试\n\n这条偏好仅能通过工具读取。";
   const prompt = buildSecretarySystemPrompt();
@@ -186,7 +196,7 @@ test("Secretary tools list, read, replace, append and delete real memory files",
   async function call(action, input = {}) {
     const tool = tools.find(({ name }) => name === `secretary_memory_${action}`);
     assert.ok(tool, `Missing registered memory tool: ${action}`);
-    return tool.execute(tool.input.parse(input), { signal: new AbortController().signal });
+    return tool.execute(tool.input.parse(input), secretaryContext());
   }
   async function successful(action, input) {
     const result = await call(action, input);

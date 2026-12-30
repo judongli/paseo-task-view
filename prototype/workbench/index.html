@@ -1,0 +1,517 @@
+<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>工作台演示 · 离开再回来，接着干</title>
+<style>
+  :root {
+    --paper: #f2efe8; --tile: #fffdf8; --ink: #1b1a17; --ink2: #5f5b52; --ink3: #9b968b; --line: #e3ded3;
+    --seal: #c8361d; --seal-bg: #fbe9e4; --ask: #b7791f; --ask-bg: #fbf1df; --stuck: #b4412f; --stuck-bg: #f9e5df;
+    --run: #2f6b4f; --run-bg: #eaf3ee; --sec: #2f5fbf; --sec-bg: #e8eefb;
+    --ease: cubic-bezier(0.22, 1, 0.36, 1);
+    --serif: "Songti SC", "STSong", serif; --sans: -apple-system, "PingFang SC", system-ui, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: var(--paper); color: var(--ink); font: 13px/1.5 var(--sans); overflow: hidden; }
+  button { font: inherit; color: inherit; cursor: pointer; }
+  .app { height: 100vh; display: flex; flex-direction: column; padding: 12px 18px 10px; gap: 9px; }
+
+  /* Storyline */
+  .story { display: flex; gap: 6px; }
+  .scene { flex: 1; text-align: left; border: 1px solid var(--line); background: var(--tile); border-radius: 10px; padding: 6px 10px; transition: background 200ms, border-color 200ms; }
+  .scene:hover { border-color: var(--ink3); }
+  .scene small { display: block; color: var(--ink3); font-size: 11px; }
+  .scene b { font: 700 13px/1.3 var(--serif); }
+  .scene.on { background: var(--ink); border-color: var(--ink); color: #fff; }
+  .scene.on small { color: #cfcac0; }
+  .scene.past { opacity: .6; }
+  .caption { display: flex; align-items: center; gap: 16px; background: var(--tile); border: 1px solid var(--line); border-radius: 12px; padding: 10px 14px; }
+  .caption .txt { flex: 1; min-width: 0; }
+  .caption h2 { margin: 0; font: 700 19px/1.3 var(--serif); }
+  .caption p { margin: 2px 0 0; color: var(--ink2); }
+  .caption p b { color: var(--ink); }
+  .btn { border: 1px solid var(--line); background: var(--tile); border-radius: 8px; padding: 6px 12px; font-size: 12.5px; white-space: nowrap; transition: border-color 150ms, transform 80ms; }
+  .btn:hover { border-color: var(--ink); }
+  .btn:active { transform: translateY(1px); }
+  .btn.dark { background: var(--ink); border-color: var(--ink); color: #fff; }
+  .btn.seal { background: var(--seal); border-color: var(--seal); color: #fff; font-weight: 700; }
+  .btn.play.on { background: var(--seal-bg); border-color: var(--seal); color: var(--seal); }
+  .foot { font-size: 11px; color: var(--ink3); text-align: center; }
+
+  /* Stage: one window, or before | after */
+  .stage { flex: 1; min-height: 0; display: flex; gap: 14px; }
+  .pane { min-width: 0; display: flex; flex-direction: column; min-height: 0; }
+  .pane.before { flex: 0.72; }
+  .pane.after { flex: 1.28; }
+  .pane.full { flex: 1; }
+  .plabel { display: flex; align-items: center; gap: 8px; margin: 0 0 6px 2px; font-size: 12px; color: var(--ink2); }
+  .plabel .t { font-weight: 700; border-radius: 5px; padding: 1px 8px; }
+  .before .plabel .t { background: #e6e2d8; color: var(--ink2); }
+  .after .plabel .t { background: var(--seal-bg); color: var(--seal); }
+  .win { flex: 1; min-height: 0; display: flex; border: 1px solid #d8d2c5; border-radius: 14px; overflow: hidden; background: var(--tile); box-shadow: 0 20px 60px #00000016; position: relative; }
+  .before .win { filter: saturate(.6); }
+
+  /* Highlight + tip */
+  .hl { position: relative; outline: 2px solid var(--seal); outline-offset: 3px; animation: hl 1.8s ease-in-out infinite; }
+  @keyframes hl { 50% { outline-color: #c8361d40; } }
+  .threads.hl { outline-offset: -2px; border-radius: 12px; padding-top: 30px; }
+  .threads.hl[data-tip]::after { top: 8px; left: 12px; right: auto; }
+  .hl[data-tip]::after { content: attr(data-tip); position: absolute; top: -12px; right: 10px; background: var(--seal); color: #fff; font: 700 11px/18px var(--sans); padding: 0 9px; border-radius: 9px; white-space: nowrap; z-index: 4; }
+
+  /* Rail: the lines in hand */
+  .rail { width: 250px; flex: none; background: #f6f3ec; border-right: 1px solid var(--line); display: flex; flex-direction: column; min-height: 0; }
+  .rail-h { padding: 12px 14px 8px; font-weight: 700; display: flex; align-items: baseline; gap: 6px; }
+  .rail-h span { font-weight: 400; color: var(--ink3); font-size: 11.5px; }
+  .threads { flex: 1; overflow-y: auto; padding: 10px 8px 6px; display: flex; flex-direction: column; gap: 8px; }
+  .thread { text-align: left; border: 1px solid transparent; background: transparent; border-radius: 10px; padding: 9px 10px; transition: background 200ms, border-color 200ms; }
+  .thread:hover { background: #fffdf8a0; }
+  .thread.on { background: #fff; border-color: var(--line); box-shadow: 0 4px 14px #0000000c; }
+  .thread .nm { display: flex; align-items: center; gap: 6px; font-weight: 600; }
+  .thread .nm .tn { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .badge { font-size: 10.5px; font-weight: 700; border-radius: 4px; padding: 0 6px; white-space: nowrap; }
+  .badge.new { background: var(--sec-bg); color: var(--sec); }
+  .badge.stuck { background: var(--stuck-bg); color: var(--stuck); animation: pulse 1.4s infinite; }
+  .badge.run { background: var(--run-bg); color: var(--run); }
+  .badge.idle { background: #ebe8e1; color: var(--ink3); }
+  @keyframes pulse { 50% { opacity: .45; } }
+  .mark { display: flex; gap: 6px; margin-top: 4px; font-size: 12px; color: var(--ink2); line-height: 1.4; }
+  .mark i { flex: none; width: 8px; height: 11px; margin-top: 2px; background: var(--ask); clip-path: polygon(0 0, 100% 0, 100% 100%, 50% 72%, 0 100%); }
+  .mark.fresh { color: var(--ink); animation: rise 500ms var(--ease) both; }
+  .quick { margin: 4px 10px 12px; border: 1px dashed var(--ink3); border-radius: 9px; padding: 7px 10px; font-size: 12px; color: var(--ink2); }
+  .quick b { color: var(--ink); }
+
+  /* Workbench */
+  .wb { flex: 1; min-width: 0; display: flex; flex-direction: column; min-height: 0; }
+  .wb-h { display: flex; align-items: center; gap: 10px; padding: 11px 16px; border-bottom: 1px solid var(--line); }
+  .wb-h h3 { margin: 0; font: 700 16px var(--serif); white-space: nowrap; }
+  .wb-h .sub { color: var(--ink3); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .prog { margin-left: auto; display: flex; gap: 3px; align-items: center; font-size: 11.5px; color: var(--ink3); white-space: nowrap; }
+  .prog i { width: 16px; height: 5px; border-radius: 3px; background: var(--line); }
+  .prog i.d { background: var(--run); } .prog i.c { background: var(--ask); }
+  .wb-b { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr); }
+  .wb-b.solo { grid-template-columns: minmax(0, 1fr); }
+  .wb-l { overflow-y: auto; padding: 16px; border-right: 1px solid var(--line); }
+  .wb-b.solo .wb-l { border-right: 0; }
+  .wb-r { display: flex; flex-direction: column; min-height: 0; background: #fbf9f4; }
+  .chat { flex: 1; overflow-y: auto; padding: 12px 14px; display: flex; flex-direction: column; gap: 8px; }
+  .bub { max-width: 92%; padding: 8px 11px; border-radius: 11px; background: #fff; border: 1px solid var(--line); font-size: 12.5px; animation: rise 320ms var(--ease) both; }
+  .bub small { display: block; color: var(--ink3); font-size: 10.5px; }
+  .bub.me { align-self: flex-end; background: var(--ink); color: #fff; border-color: var(--ink); }
+  .bub.me small { color: #bdb8ae; }
+  .chips { padding: 0 12px 6px; display: flex; flex-direction: column; gap: 5px; }
+  .chip { text-align: left; border: 1px solid var(--ink); background: #fff; border-radius: 9px; padding: 5px 10px; font-size: 12px; animation: rise 300ms var(--ease) both; }
+  .chip:hover { background: var(--ink); color: #fff; }
+  .chip small { display: block; color: var(--ink3); font-size: 10.5px; }
+  .composer { margin: 0 12px 12px; border: 1px solid var(--line); border-radius: 10px; padding: 7px 10px; color: var(--ink3); font-size: 12px; background: #fff; }
+  @keyframes rise { from { opacity: 0; transform: translateY(8px); } }
+
+  .panel { border: 1px solid var(--line); border-radius: 12px; background: #fff; padding: 12px 14px; margin-bottom: 14px; animation: rise 380ms var(--ease) both; }
+  .panel h4 { margin: 0; font: 700 15px/1.35 var(--serif); }
+  .panel .ps { color: var(--ink3); font-size: 12px; margin-top: 1px; }
+  .since { border-color: #b9c8ec; background: linear-gradient(180deg, #f2f5fd, #fff 60%); }
+  .since .cols { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; margin-top: 10px; }
+  .since h5 { margin: 0 0 6px; font-size: 12px; color: var(--sec); }
+  .since ul { margin: 0; padding-left: 16px; }
+  .since li { font-size: 12.5px; margin-bottom: 5px; }
+  .since li small { color: var(--ink3); }
+  .bmk { display: flex; gap: 10px; align-items: center; margin-top: 10px; padding: 8px 12px; border-radius: 9px; background: var(--ask-bg); color: #6d4a10; font-size: 12.5px; }
+  .bmk i { flex: none; width: 10px; height: 14px; background: var(--ask); clip-path: polygon(0 0, 100% 0, 100% 100%, 50% 72%, 0 100%); }
+  .bmk .btn { margin-left: auto; }
+
+  .rows { margin-top: 8px; }
+  .r { display: grid; grid-template-columns: 20px minmax(0, 1.25fr) minmax(0, 1fr) 54px 128px; gap: 8px; align-items: center; padding: 8px 4px; border-top: 1px dashed var(--line); font-size: 12.5px; border-radius: 6px; }
+  .r.head { color: var(--ink3); font-size: 11px; border-top: 0; padding-bottom: 2px; }
+  .r .no { color: var(--ink3); font: 11px ui-monospace, monospace; }
+  .r .ev { color: var(--sec); font-size: 11.5px; text-decoration: underline dotted; }
+  .r .st { text-align: right; font-size: 11.5px; font-weight: 700; color: var(--ink3); }
+  .st.done { color: var(--run); } .st.here { color: var(--ask); }
+  .r.flash { animation: flash 1.4s var(--ease); }
+  @keyframes flash { 0% { background: var(--run-bg); } 100% { background: transparent; } }
+  .r.cur { background: #fffaf0; }
+  .detail { margin: 2px 0 10px 28px; padding: 10px 12px; border-left: 3px solid var(--ask); background: #fffaf0; border-radius: 0 9px 9px 0; }
+  .detail p { margin: 0 0 8px; }
+  .shots { display: flex; gap: 8px; margin-bottom: 10px; }
+  .shot { flex: 1; height: 62px; border-radius: 7px; border: 1px solid #e8d8bd; background: #fff; position: relative; overflow: hidden; }
+  .shot::before { content: ""; position: absolute; inset: 9px 10px auto; height: 6px; border-radius: 3px; background: #efe3cf; box-shadow: 0 12px 0 #f4ecdf, 0 24px 0 #f4ecdf; }
+  .shot.bad::before { background: #f1d2c9; }
+  .shot span { position: absolute; left: 8px; bottom: 4px; font-size: 10.5px; color: var(--ink2); }
+  .opts { display: flex; flex-direction: column; gap: 6px; }
+  .opt { display: flex; gap: 10px; align-items: baseline; text-align: left; border: 1px solid var(--line); background: #fff; border-radius: 9px; padding: 8px 11px; transition: border-color 150ms; }
+  .opt:hover { border-color: var(--ink); }
+  .opt.rec { border-color: var(--seal); }
+  .opt .k { font: 700 11px ui-monospace, monospace; color: var(--ink3); }
+  .opt small { color: var(--ink3); margin-left: 6px; }
+  .opt .rt { margin-left: auto; font-size: 11px; font-weight: 700; color: var(--seal); white-space: nowrap; }
+  .opt.chosen { border-color: var(--run); background: var(--run-bg); }
+
+  .ck { display: grid; grid-template-columns: 22px minmax(0, 1fr) auto; gap: 8px; align-items: center; padding: 8px 2px; border-top: 1px dashed var(--line); font-size: 12.5px; }
+  .ck .ic { width: 18px; height: 18px; border-radius: 50%; display: grid; place-items: center; font-size: 11px; font-weight: 700; color: #fff; background: var(--run); }
+  .ck.bad .ic { background: var(--stuck); }
+  .ck small { color: var(--ink3); font-size: 11.5px; white-space: nowrap; }
+  .verdict { margin-top: 10px; padding: 9px 12px; border-radius: 9px; font-size: 12.5px; }
+  .verdict.bad { background: var(--stuck-bg); color: #7c2a1c; }
+  .verdict.ok { background: var(--run-bg); color: #1f4d38; animation: rise 400ms var(--ease) both; }
+  .proof { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 8px; }
+  .proof div { border-radius: 8px; padding: 8px 10px; font-size: 12px; border: 1px solid var(--line); background: #fff; }
+  .proof .red b { color: var(--stuck); } .proof .green b { color: var(--run); }
+
+  .quickcard .opts { margin-top: 10px; }
+  .done-line { margin-top: 10px; color: var(--run); font-weight: 700; animation: rise 300ms var(--ease) both; }
+  .stats { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; margin-top: 10px; }
+  .stats div { border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; }
+  .stats b { display: block; font: 700 26px/1.1 var(--serif); }
+  .stats span { font-size: 12px; color: var(--ink2); }
+
+  /* Bookmark fly-in */
+  .bm-fly { position: absolute; left: 266px; bottom: 22px; width: 360px; z-index: 6; background: #fff; border: 1px solid var(--ask); border-radius: 12px; padding: 11px 13px; box-shadow: 0 18px 50px #00000026; animation: fly 600ms var(--ease) both; }
+  .bm-fly h6 { margin: 0 0 4px; font-size: 12px; color: var(--ask); display: flex; gap: 6px; align-items: center; }
+  .bm-fly h6 i { width: 9px; height: 13px; background: var(--ask); clip-path: polygon(0 0, 100% 0, 100% 100%, 50% 72%, 0 100%); }
+  .bm-fly p { margin: 0; font-size: 12.5px; }
+  @keyframes fly { from { opacity: 0; transform: translateX(-30px) scale(.96); } }
+
+  /* "Before": the old chat window */
+  .old-list { width: 150px; flex: none; background: #f1eee7; border-right: 1px solid var(--line); padding: 8px 6px; overflow: hidden; font-size: 11.5px; color: var(--ink2); }
+  .old-list div { padding: 4px 7px; border-radius: 5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .old-list .on { background: #e3dfd5; color: var(--ink); font-weight: 600; }
+  .old-list .more { color: var(--ink3); }
+  .old-main { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+  .old-chat { flex: 1; overflow: hidden; padding: 12px; display: flex; flex-direction: column; gap: 8px; justify-content: flex-end; }
+  .blk { background: #f6f3ec; border-radius: 10px; padding: 8px 11px; font-size: 12px; color: var(--ink2); }
+  .blk small { display: block; color: var(--ink3); font-size: 10.5px; }
+  .blk i { display: block; height: 6px; border-radius: 3px; background: #e2ddd2; margin: 6px 0; }
+  .gap { text-align: center; color: var(--ink3); font-size: 11.5px; }
+  .old-foot { padding: 9px 12px; border-top: 1px solid var(--line); font-size: 12px; color: var(--ink2); background: #faf8f3; }
+  .old-foot b { color: var(--ink); }
+  .real { display: inline-block; font-size: 10px; font-weight: 700; color: var(--seal); border: 1px solid var(--seal); border-radius: 4px; padding: 0 4px; margin-left: 6px; }
+
+  .toast { position: fixed; left: 50%; bottom: 30px; transform: translate(-50%, 14px); opacity: 0; background: var(--ink); color: #fff; padding: 8px 14px; border-radius: 9px; font-size: 12.5px; transition: all 260ms var(--ease); z-index: 20; pointer-events: none; }
+  .toast.on { opacity: 1; transform: translate(-50%, 0); }
+  @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; } }
+</style>
+</head>
+<body>
+<div class="app">
+  <nav class="story" id="story"></nav>
+  <div class="caption">
+    <div class="txt"><h2 id="capT"></h2><p id="capP"></p></div>
+    <button class="btn play" id="play">▶ 自动播放</button>
+    <button class="btn" data-go="-1">← 上一步</button>
+    <button class="btn dark" data-go="1">下一步 →</button>
+  </div>
+  <div class="stage" id="stage"></div>
+  <div class="foot">演示改编自你 12/18–12/23 的真实对话（标「真实」的是原话）；技术细节为示意。键盘 ←/→ 切换。</div>
+</div>
+<div class="toast" id="toast"></div>
+
+<script>
+/* ───────── Content ───────── */
+const SCENES = [
+  { t: "一直", n: "手上的线", title: "左边从「对话名单」变成「手上的线」",
+    text: "以前左边是几十个对话名，每条停在哪全靠你记。现在左边只放你正在深度推进的线，每条写着<b>你停在哪</b>、<b>离开后有几件新进展</b>。" },
+  { t: "12/18 周五 19:20", n: "深聊一条", title: "深聊一条线：方案、证据、对话在同一屏",
+    text: "左边是这次要你定的事，Leader 先给了建议和证据；右边边看边聊。<b>你说一句，对应那一行就定下来</b>，自动记进进展图。点右下角的回复试试。" },
+  { t: "19:24", n: "有事切走", title: "有急事插进来，直接切走",
+    text: "不用跟 Leader 交代「我先去忙别的」。切走那一刻<b>系统自动夹书签</b>：你停在第几个、定了几个、还差什么。点左边「官网下载与 CDN」。" },
+  { t: "12/20 周日 20:02", n: "两天后回来", title: "两天后回来，不用再问「我们做了啥」",
+    text: "左边是真实发生过的：你回来第一句是「没看懂，我们都做了啥来着」。右边：<b>一打开就是「你离开的 2 天」</b>——你给了它什么、它做了什么、现在要你定什么。" },
+  { t: "20:03", n: "接着判断", title: "从书签处接着判断",
+    text: "第 2 个问题，Leader 已经把日志和对比准备好，给了 3 个做法和各自代价。你追问「会不会治标不治本」，<b>它在原地答</b>；你选完，自动记下。" },
+  { t: "12/23 15:38", n: "交付先过关", title: "Leader 交上来之前，先过你的老规矩",
+    text: "左边是真实发生过的：Leader 说修好了，你得追着要证明。右边：<b>你以前的纠正变成交付自检</b>，缺证明的自动退回，补齐了才到你面前。" },
+  { t: "每天", n: "收工", title: "收工：每条线都夹好了书签",
+    text: "明天打开，从任何一条接着干。今天切走 5 次，回来<b>没有一次需要问「做到哪了」</b>。" },
+];
+const ISSUES = [
+  { n: "checkpoint 回退", s: "改用例", ev: "报告 §3" },
+  { n: "Windows 内置技能读取", s: "待查", ev: "日志" },
+  { n: "共模问题（产品缺陷第 1 个）", s: "提产品缺陷单", ev: "报告 §5" },
+  { n: "自动档位", s: "按产品预期改用例", ev: "报告 §6" },
+  { n: "图片上传偶发失败", s: "先观察 2 晚", ev: "截图" },
+];
+const THREADS = [
+  { id: "e2e", name: "E2E 巡检问题治理", sub: "infcode 分诊推进 · 第 3/6 步" },
+  { id: "ci", name: "排查 CI Job #343263", sub: "infcode CI · 第 2/3 步" },
+  { id: "cdn", name: "官网下载与 CDN", sub: "发版 v1.10 · 第 6/7 步" },
+  { id: "brain", name: "定时任务行为脑图", sub: "黑盒 E2E · 第 4/5 步" },
+];
+const STEER = [
+  { me: "checkpoint 回退是 MySQL 加载间隙，这个用例特例等一下再测；行为文档和用例都要标「特例」，默认不许这么做。", label: "checkpoint 回退：MySQL 加载间隙，特例等待并标记", row: 0, dec: "特例等待 + 标记",
+    reply: "明白。checkpoint 用例加载前等 MySQL 就绪，行为文档和用例都标「特例」，别的用例不许照抄。已记进进展图。" },
+  { me: "自动档位不再谈，这是产品预期的更新。", label: "自动档位：产品预期更新", row: 3, dec: "按产品预期改用例", reply: "好，第 4 个按产品预期改用例。" },
+  { me: "Windows 内置技能读取我不太清楚，等下再细看。", label: "Windows 那个等下再看", row: 1, later: true,
+    reply: "好。第 2 个我先把 3 台机器的日志对比整理好，你回来直接看。" },
+];
+const WHY = [
+  { me: "A 会不会是治标不治本？", label: "A 会不会是治标不治本？",
+    reply: "A 是治本：问题出在 Win 上读内置技能的路径写法，换台机器就会找不到；B 才是治标，只让这一条用例过。左边 win-01、win-03 两份日志是同一个报错。" },
+  { me: "按 A。", label: "按 A", pick: 0, reply: "好，今晚改，明早巡检验证，结果会出现在这条线的「离开后」里。已记进进展图。" },
+];
+
+/* ───────── State ───────── */
+let scene = 0, S = null, auto = false, timers = [];
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+let tt; function toast(s) { $("toast").textContent = s; $("toast").classList.add("on"); clearTimeout(tt); tt = setTimeout(() => $("toast").classList.remove("on"), 2400); }
+const later = (ms, fn) => timers.push(setTimeout(fn, ms));
+function clearTimers() { timers.forEach(clearTimeout); timers = []; }
+
+function decided(rows) { return ISSUES.map((x, i) => ({ ...x, dec: rows[i] || null })); }
+function railBase() {
+  return {
+    e2e: { mark: "停在：巡检报告 5 个问题怎么处理", badge: ["new", "离开后 +2"] },
+    ci: { mark: "停在：等它修好给证明", badge: ["run", "在跑"] },
+    cdn: { mark: "停在：发版后核对 manifest", badge: ["run", "在跑"] },
+    brain: { mark: "停在：授权要不要你动手", badge: ["idle", "安静"] },
+  };
+}
+const AFTER_S1 = { 0: "特例等待 + 标记", 1: "later", 3: "按产品预期改用例" };
+
+function setup(i) {
+  clearTimers();
+  scene = i;
+  const rail = railBase();
+  S = { split: false, view: "e2e", rail, issues: decided({}), chat: [], chips: [], k: 0, fly: null, cdn: null, gate: false, expanded: null, picked: null, tips: {} };
+  if (i === 0) { S = { ...S, split: true, tips: { rail: "每条线停在哪", quick: "快决的事单独攒一起" } }; }
+  if (i === 1) {
+    S = { ...S, rail: { ...rail, e2e: { ...rail.e2e, badge: null } }, tips: { decide: "这次要你定的", chat: "边看边纠偏" },
+      chat: [{ who: "l", at: "19:20", text: "周四夜巡检出了 5 个问题，我按「改用例 / 修基础 / 提缺陷」先给了建议，证据都挂在每一行后面。你看哪几个要改。" }], chips: [STEER[0]] };
+  }
+  if (i === 2) {
+    S = { ...S, issues: decided(AFTER_S1), rail: { ...rail, e2e: { ...rail.e2e, badge: null }, cdn: { mark: "停在：发版后核对 manifest", badge: ["stuck", "卡住 · 要你"] } },
+      chat: chatAfterS1(), tips: { cdn: "有急事" } };
+  }
+  if (i === 3) {
+    S = { ...S, split: true, issues: decided(AFTER_S1), expanded: null, tips: { since: "一打开先看这个", bmk: "从你停下的地方接着来" },
+      rail: { ...rail, e2e: { mark: "停在：第 2 个 Windows 内置技能读取 · 已定 2/5", badge: ["new", "离开后 +3"] }, cdn: { mark: "权限已加，发版继续", badge: ["run", "在跑"] } } };
+  }
+  if (i === 4) {
+    S = { ...S, issues: decided(AFTER_S1), expanded: 1, tips: { detail: "证据和做法都备好了" },
+      rail: { ...rail, e2e: { mark: "停在：第 2 个 Windows 内置技能读取 · 已定 2/5", badge: null }, cdn: { mark: "权限已加，发版继续", badge: ["run", "在跑"] } },
+      chat: [{ who: "l", at: "20:03", text: "第 2 个整理好了：3 台 Win 机器里 2 台读不到内置技能，日志对比在左边。我建议 A，三个做法的代价都写了。" }], chips: [WHY[0]] };
+  }
+  if (i === 5) {
+    S = { ...S, split: true, view: "ci", tips: { gate: "交付前自检" },
+      rail: { ...rail, e2e: { mark: "第 2 个已定 · 今晚改，明早验证", badge: ["run", "在跑"] }, ci: { mark: "停在：等它修好给证明", badge: ["new", "交付中"] }, cdn: { mark: "权限已加，发版继续", badge: ["run", "在跑"] } } };
+    later(auto ? 3200 : 2600, () => { S = { ...S, gate: true, rail: { ...S.rail, ci: { mark: "修好了，有红绿灯证明 · 等你验收", badge: ["new", "离开后 +1"] } } }; render(); });
+  }
+  if (i === 6) {
+    S = { ...S, view: "end", tips: { rail: "明天从这里接着干" },
+      rail: {
+        e2e: { mark: "第 2 个改完待明早验证 · 还差第 3、5 个", badge: ["run", "在跑"] },
+        ci: { mark: "已验收通过，收掉", badge: ["idle", "已完成"] },
+        cdn: { mark: "12/30 发版后核对 3 个 manifest", badge: ["run", "在跑"] },
+        brain: { mark: "授权改成它自己开浏览器，不用你动手", badge: ["idle", "安静"] },
+      } };
+  }
+  render();
+  if (auto) runAuto();
+}
+function chatAfterS1() {
+  return [{ who: "l", at: "19:20", text: "周四夜巡检出了 5 个问题，我按「改用例 / 修基础 / 提缺陷」先给了建议，证据都挂在每一行后面。你看哪几个要改。" },
+    ...STEER.flatMap((s, k) => [{ who: "me", at: "19:2" + (k + 1), text: s.me }, { who: "l", at: "19:2" + (k + 1), text: s.reply }])];
+}
+
+/* ───────── Actions ───────── */
+function say(list, item) {
+  const idx = list.indexOf(item);
+  S = { ...S, chips: [], chat: [...S.chat, { who: "me", at: scene === 4 ? "20:04" : "19:2" + (idx + 1), text: item.me }] };
+  if (item.row !== undefined) {
+    const dec = item.later ? "later" : item.dec;
+    S = { ...S, issues: S.issues.map((x, j) => (j === item.row ? { ...x, dec, flash: true } : { ...x, flash: false })) };
+    if (!item.later) toast(`第 ${item.row + 1} 个已定：${item.dec} · 记进进展图`);
+  }
+  if (item.pick !== undefined) pickOpt(item.pick, true);
+  render();
+  later(900, () => {
+    const next = list[idx + 1];
+    S = { ...S, chat: [...S.chat, { who: "l", at: scene === 4 ? "20:04" : "19:2" + (idx + 1), text: item.reply }], chips: next ? [next] : [] };
+    render();
+  });
+}
+function pickOpt(k, silent) {
+  S = { ...S, picked: k, issues: S.issues.map((x, j) => (j === 1 ? { ...x, dec: "修基础（治本）", flash: true } : { ...x, flash: false })) };
+  toast("第 2 个已定：修基础 · 记进进展图 · 还剩 2 个");
+  if (!silent) { S = { ...S, chips: [] }; render(); }
+}
+function switchToCdn() {
+  if (scene !== 2 || S.view === "cdn") return;
+  S = { ...S, view: "cdn", cdn: "open", fly: true,
+    rail: { ...S.rail, e2e: { mark: "停在：第 2 个 Windows 内置技能读取 · 已定 2/5", badge: null, fresh: true } } };
+  render();
+  later(3600, () => { S = { ...S, fly: null }; render(); });
+}
+function cdnPick() {
+  S = { ...S, cdn: "done", rail: { ...S.rail, cdn: { mark: "权限已加，发版继续", badge: ["run", "在跑"] } } };
+  toast("CDN 1 分钟处理完");
+  render();
+}
+function runAuto() {
+  const next = (ms) => later(ms, () => { if (scene < SCENES.length - 1) setup(scene + 1); else setAuto(false); });
+  if (scene === 1) {
+    let t = 1600;
+    STEER.forEach((s) => { later(t, () => say(STEER, s)); t += 3000; });
+    next(t + 1800);
+  } else if (scene === 2) {
+    later(1800, switchToCdn); later(5200, cdnPick); next(7600);
+  } else if (scene === 4) {
+    later(1800, () => say(WHY, WHY[0])); later(5600, () => say(WHY, WHY[1])); next(9000);
+  } else if (scene === 5) next(7600);
+  else next(scene === 3 ? 7000 : 5200);
+}
+function setAuto(on) { auto = on; $("play").classList.toggle("on", on); $("play").textContent = on ? "❚❚ 暂停" : "▶ 自动播放"; }
+
+/* ───────── Render ───────── */
+const tip = (key) => (S.tips[key] ? ` hl" data-tip="${esc(S.tips[key])}` : "");
+function render() {
+  $("story").innerHTML = SCENES.map((s, i) => `<button class="scene ${i === scene ? "on" : i < scene ? "past" : ""}" data-scene="${i}"><small>${esc(s.t)}</small><b>${esc(s.n)}</b></button>`).join("");
+  $("capT").textContent = SCENES[scene].title;
+  $("capP").innerHTML = SCENES[scene].text;
+  const after = `<div class="win">${railView()}${mainView()}${S.fly ? flyView() : ""}</div>`;
+  $("stage").innerHTML = S.split
+    ? `<section class="pane before"><div class="plabel"><span class="t">以前</span>${beforeLabel()}</div><div class="win">${beforeView()}</div></section>
+       <section class="pane after"><div class="plabel"><span class="t">现在</span>同一时刻，在工作台里</div>${after}</section>`
+    : `<section class="pane full">${after}</section>`;
+  document.querySelectorAll(".chat").forEach((c) => { c.scrollTop = c.scrollHeight; });
+}
+function railView() {
+  const active = S.view === "end" ? null : S.view;
+  const items = THREADS.map((t) => {
+    const r = S.rail[t.id];
+    const b = r.badge ? `<span class="badge ${r.badge[0]}">${esc(r.badge[1])}</span>` : "";
+    return `<button class="thread ${t.id === active ? "on" : ""}${t.id === "cdn" ? tip("cdn") : ""}" data-thread="${t.id}">
+      <div class="nm"><span class="tn">${esc(t.name)}</span>${b}</div><div class="mark ${r.fresh ? "fresh" : ""}"><i></i><span>${esc(r.mark)}</span></div></button>`;
+  }).join("");
+  return `<aside class="rail"><div class="rail-h">手上的线 <span>4 条在深度推进</span></div>
+    <div class="threads${tip("rail")}">${items}</div>
+    <div class="quick${tip("quick")}"><b>快决 2 件</b> · 约 2 分钟 · 攒着，16:00 一起过</div></aside>`;
+}
+function head(t) {
+  const th = THREADS.find((x) => x.id === t);
+  const steps = { e2e: [3, 6], ci: [2, 3], cdn: [6, 7] }[t] || [1, 1];
+  const bars = Array.from({ length: steps[1] }, (_, j) => `<i class="${j < steps[0] - 1 ? "d" : j === steps[0] - 1 ? "c" : ""}"></i>`).join("");
+  return `<div class="wb-h"><h3>${esc(th.name)}</h3><span class="sub">${esc(th.sub)}</span><span class="prog">${bars}<span style="margin-left:6px">进展图</span></span></div>`;
+}
+function mainView() {
+  if (S.view === "cdn") return cdnView();
+  if (S.view === "ci") return ciView();
+  if (S.view === "end") return endView();
+  const solo = S.split;
+  const left = (scene === 3 ? sinceView() : "") + decideView();
+  return `<div class="wb">${head("e2e")}<div class="wb-b ${solo ? "solo" : ""}"><div class="wb-l">${left}</div>${solo ? "" : chatView()}</div></div>`;
+}
+function chatView() {
+  const chips = S.chips.map((c) => `<button class="chip" data-chip="${esc(c.label)}"><small>你可能想说（点一下发送）</small>${esc(c.label)}</button>`).join("");
+  return `<div class="wb-r${tip("chat")}"><div class="chat">${S.chat.map((m) => `<div class="bub ${m.who === "me" ? "me" : ""}"><small>${m.who === "me" ? "你" : "Leader"} · ${esc(m.at)}</small>${esc(m.text)}</div>`).join("")}</div>
+    <div class="chips">${chips}</div><div class="composer">只发给这条线的 Leader…</div></div>`;
+}
+function decideView() {
+  const done = S.issues.filter((x) => x.dec && x.dec !== "later").length;
+  const rows = S.issues.map((x, j) => {
+    const st = x.dec === "later" ? (scene >= 3 ? `<span class="st here">◆ 你停在这</span>` : `<span class="st here">等会儿看</span>`)
+      : x.dec ? `<span class="st done">✓ ${esc(x.dec)}</span>` : `<span class="st">待定</span>`;
+    const row = `<div class="r ${x.flash ? "flash" : ""} ${S.expanded === j ? "cur" : ""}"><span class="no">${j + 1}</span><span>${esc(x.n)}</span><span style="color:var(--ink2)">建议：${esc(x.s)}</span><span class="ev">${esc(x.ev)}</span>${st}</div>`;
+    return row + (S.expanded === j ? detailView() : "");
+  }).join("");
+  return `<div class="panel${tip("decide")}"><h4>这次要你定：巡检报告里 5 个问题，各自怎么处理？</h4>
+    <div class="ps">依据：周四夜巡检报告（飞书）· Leader 已给建议 · 已定 ${done}/5</div>
+    <div class="rows"><div class="r head"><span></span><span>问题</span><span>Leader 建议</span><span>证据</span><span style="text-align:right">状态</span></div>${rows}</div></div>`;
+}
+function detailView() {
+  const opts = [["修基础：统一读取路径", "所有 Win 用例都受益 · 约半天", true], ["只改这一条用例", "10 分钟 · 换台机器可能又坏"], ["先挂起，观察 2 晚", "不花时间 · 问题还在"]];
+  return `<div class="detail${tip("detail")}"><p>3 台 Win 机器里 2 台读不到内置技能，Mac / Linux 都正常。两台失败的报错一样。</p>
+    <div class="shots"><div class="shot bad"><span>win-01 日志 ✗</span></div><div class="shot bad"><span>win-03 日志 ✗</span></div><div class="shot"><span>win-02 日志 ✓</span></div><div class="shot"><span>mac 对比 ✓</span></div></div>
+    <div class="opts">${opts.map(([o, s, r], k) => `<button class="opt ${r ? "rec" : ""} ${S.picked === k ? "chosen" : ""}" data-opt="${k}"><span class="k">${"ABC"[k]}</span><span>${esc(o)}<small>${esc(s)}</small></span>${r ? '<span class="rt">推荐</span>' : ""}</button>`).join("")}</div></div>`;
+}
+function sinceView() {
+  return `<div class="panel since${tip("since")}"><h4>你离开的 2 天（12/18 19:24 → 现在）</h4><div class="ps">这条线自己往前走了，下面是全部变化</div>
+    <div class="cols">
+      <div><h5>你给了它</h5><ul><li>checkpoint 回退按特例处理<small> · 周五</small></li><li>自动档位按产品预期改用例<small> · 周五</small></li><li>B / Q / T 派给谁、自动提隔离 MR 的规则<small> · 更早</small></li></ul></div>
+      <div><h5>它做了</h5><ul><li>MR !161 已合并：分诊后自动派单 + 自动提隔离 MR</li><li>checkpoint 用例加了等待并标「特例」，周六夜巡检通过</li><li>周五、周六两晚巡检报告已出（飞书）</li></ul></div>
+      <div><h5>现在要你定</h5><ul><li>还剩 3 个问题</li><li>第 2 个的日志对比已备好</li></ul></div>
+    </div>
+    <div class="bmk${tip("bmk")}"><i></i><span>你停在：<b>第 2 个 Windows 内置技能读取</b>（你说「等下再细看」）</span><button class="btn dark" data-scene="4">接着来 →</button></div></div>`;
+}
+function cdnView() {
+  const opts = [["我来加，16:00 前", "进你的快决，带截止时间", true], ["转给雪姐", "秘书去飞书找她"]];
+  return `<div class="wb">${head("cdn")}<div class="wb-b solo"><div class="wb-l">
+    <div class="panel quickcard"><h4>上传账号缺 CDN 写权限，Leader 自己加不了</h4><div class="ps">快决 · 约 1 分钟 · 卡住了发版的自动更新这一步</div>
+      <div class="opts">${opts.map(([o, s, r], k) => `<button class="opt ${r ? "rec" : ""} ${S.cdn === "done" && k === 0 ? "chosen" : ""}" data-cdn="${k}"><span class="k">${k + 1}</span><span>${esc(o)}<small>${esc(s)}</small></span>${r ? '<span class="rt">推荐</span>' : ""}</button>`).join("")}</div>
+      ${S.cdn === "done" ? `<div class="done-line">✓ 搞定。左边「E2E 巡检问题治理」的书签还在，随时回去。</div>` : ""}</div></div></div></div>`;
+}
+function ciView() {
+  const rules = [
+    ["有红绿灯证明：修前红、修后绿", "来自你 12/23 的话", !S.gate],
+    ["先答完你问过的「为什么」", "12/14", false],
+    ["能自动做的不推给你动手", "12/17", false],
+    ["直接说怎么做，不问「行不行」", "12/18", false],
+  ];
+  return `<div class="wb">${head("ci")}<div class="wb-b solo"><div class="wb-l">
+    <div class="panel${tip("gate")}"><h4>交付自检：Leader 说「CI Job #343263 已修复」</h4><div class="ps">这 4 条来自你以前的纠正，对所有 Leader 生效</div>
+      <div style="margin-top:6px">${rules.map(([t, src, bad]) => `<div class="ck ${bad ? "bad" : ""}"><span class="ic">${bad ? "✗" : "✓"}</span><span>${esc(t)}</span><small>${esc(src)}</small></div>`).join("")}</div>
+      ${S.gate
+        ? `<div class="verdict ok">✓ 12 分钟后 Leader 补齐，自检通过，现在才到你面前</div><div class="proof"><div class="red">修前 · Job #343263 <b>✗ 红</b><br/><small>同一用例，修复前失败</small></div><div class="green">修后 · Job #343310 <b>✓ 绿</b><br/><small>同一用例，修复后通过</small></div></div>`
+        : `<div class="verdict bad">✗ 缺修前修后的对比 → 已自动退回 Leader 去补，<b>你不会收到这条半成品</b></div>`}
+    </div></div></div></div>`;
+}
+function endView() {
+  return `<div class="wb"><div class="wb-h"><h3>今天</h3><span class="sub">22:00 · 收工</span></div><div class="wb-b solo"><div class="wb-l">
+    <div class="panel"><h4>每条线都夹好了书签，明天打开就从这里接着干</h4>
+      <div class="stats"><div><b>3</b><span>条线深聊过</span></div><div><b>7</b><span>件事定下来（都在进展图里）</span></div><div><b>5</b><span>次切走</span></div><div><b>0</b><span>次回来问「做到哪了」</span></div></div></div>
+    <div class="panel"><h4>今天被挡在门外的</h4><div class="ps">没过自检、自动退回补齐的交付</div>
+      <div class="ck"><span class="ic">✓</span><span>排查 CI Job #343263：补了红绿灯证明后才交上来</span><small>15:50</small></div>
+      <div class="ck"><span class="ic">✓</span><span>定时任务行为脑图：原本要你授权，改成它自己开浏览器</span><small>17:20</small></div></div>
+  </div></div></div>`;
+}
+function flyView() {
+  return `<div class="bm-fly"><h6><i></i>已自动夹书签 · E2E 巡检问题治理（左上那条）</h6><p>停在：第 2 个 Windows 内置技能读取（你说「等下再细看」）<br/>已定 2 个，还差 3 个 · Leader 会先把日志对比备好</p></div>`;
+}
+
+function beforeLabel() {
+  return { 0: "左边是几十个对话名", 3: "回到这条线，你的第一句", 5: "Leader 说修好了之后" }[scene] || "";
+}
+function beforeView() {
+  const names = ["E2E 巡检问题治理与 infcode 分诊…", "排查 infcode CI Job #343263…", "官网下载与 CDN", "流程文档里那份是：《InfCode…", "Win7 VS Code E2E", "E2E 规范沉淀稿", "Worktree 会话隔离", "E2E 问题单化", "用例生成 Skill", "宿主日志按用例切片", "AI 工作流分享文档", "E2E 消费链路第 3 期", "你评价一下我们的这个项目…", "E2E 变异测试一期", "IDE Mac 打包切专属 Runner"];
+  const on = scene === 5 ? 1 : 0;
+  const list = `<div class="old-list">${names.map((n, i) => `<div class="${i === on ? "on" : ""}">${esc(n)}</div>`).join("")}<div class="more">…还有 23 个</div></div>`;
+  const lines = (n) => Array.from({ length: n }, () => "<i></i>").join("");
+  let chat = "", foot = "";
+  if (scene === 0) {
+    chat = `<div class="blk"><small>Leader · 12/18 19:45</small>${lines(7)}</div>`;
+    foot = `哪条线停在哪、等谁、还差什么，<b>全靠你记</b>。一天 9–38 条线来回切。`;
+  }
+  if (scene === 3) {
+    chat = `<div class="blk"><small>Leader · 12/18 19:45</small>${lines(6)}</div><div class="gap">— 两天没回来 —</div>
+      <div class="bub me"><small>你 · 12/20 20:02<span class="real">真实</span></small>没看懂。我们都做了啥来着。我给了你啥来着，你做了啥。</div>
+      <div class="blk"><small>Leader · 4 分钟后</small>${lines(8)}</div>`;
+    foot = `两周里你隔 3 小时以上回到旧线 <b>109 次</b>，约四分之一第一句是在问状况。`;
+  }
+  if (scene === 5) {
+    chat = `<div class="blk"><small>Leader · 12/23 15:31</small>已修复 CI Job #343263 ✅ 原因是……${lines(6)}</div>
+      <div class="bub me"><small>你 · 12/23 15:38<span class="real">真实</span></small>我为何可以相信你修好了问题。有红绿灯测试说明吗。给我证明下</div>`;
+    foot = `同类的话你说过不止一次：「你没有回答我关于为什么你没发现的疑问」「说好的不让我操作呢」<span class="real">真实</span>`;
+  }
+  return `${list}<div class="old-main"><div class="old-chat">${chat}</div><div class="old-foot">${foot}</div></div>`;
+}
+
+/* ───────── Wiring ───────── */
+document.addEventListener("click", (e) => {
+  const t = e.target.closest("[data-scene],[data-go],[data-thread],[data-chip],[data-opt],[data-cdn],#play");
+  if (!t) return;
+  const d = t.dataset;
+  if (t.id === "play") { setAuto(!auto); if (auto) runAuto(); else clearTimers(); return; }
+  if (d.scene !== undefined) { setAuto(false); setup(Number(d.scene)); }
+  else if (d.go !== undefined) { setAuto(false); setup(Math.min(SCENES.length - 1, Math.max(0, scene + Number(d.go)))); }
+  else if (d.thread) { if (d.thread === "cdn" && scene === 2) switchToCdn(); else toast("演示里这一步只看当前这条线"); }
+  else if (d.chip) { const list = scene === 4 ? WHY : STEER; const item = list.find((x) => x.label === d.chip); if (item) say(list, item); }
+  else if (d.opt !== undefined) { pickOpt(Number(d.opt), false); }
+  else if (d.cdn !== undefined) cdnPick();
+});
+document.addEventListener("keydown", (e) => {
+  if (e.key === "ArrowRight") { setAuto(false); setup(Math.min(SCENES.length - 1, scene + 1)); }
+  else if (e.key === "ArrowLeft") { setAuto(false); setup(Math.max(0, scene - 1)); }
+});
+setup(0);
+</script>
+</body>
+</html>

@@ -96,7 +96,7 @@ test("handoffSecretarySession handles empty conversation without calling summari
   assert.ok(!ops[0].input.config.systemPrompt.includes("[系统交接备忘]"));
 });
 
-test("handoffSecretarySession injects LLM summary into new v6 Secretary before archiving old session", async () => {
+test("handoffSecretarySession injects LLM summary into new Secretary before archiving old session", async () => {
   const { paseo, ops } = makeMockPaseo({
     existingAgentId: "sec-old-llm",
     timelineEntries: sampleEntries,
@@ -117,6 +117,7 @@ test("handoffSecretarySession injects LLM summary into new v6 Secretary before a
     ops.map((o) => `${o.op}:${o.id}`),
     ["create:sec-new-1", "archive:sec-old-llm"],
   );
+  assert.match(ops[0].input.config.systemPrompt, /secretary_followup.*稳定的 key 独立安排.*action=schedule/);
   assert.ok(ops[0].input.config.systemPrompt.includes("[系统交接备忘]"));
   assert.ok(ops[0].input.config.systemPrompt.includes("周四 15:00 跨团队评审"));
 });
@@ -196,4 +197,46 @@ test("handoffSecretarySession prevents concurrent duplicate creation and keeps o
   ]);
   assert.ok(fb.includes("[code]"));
   assert.ok(fb.includes("帮我记下结论"));
+});
+
+const mixedTurns = [
+  { role: "user", text: "先看方案" },
+  { role: "user", text: "[来自任务 Leader · 导航 | workspaceId=w | leaderAgentId=L]\n建议直接上线" },
+  { role: "user", text: "[secretary-followup:12345678-1234-1234-1234-123456789012]\n检查进度" },
+  { role: "user", text: "[office:round-1] 仅本回合为办公室会议。" },
+  { role: "assistant", text: "等你确认" },
+];
+
+function checkSources(summary) {
+  assert.match(summary, /老板[:：] *先看方案/);
+  assert.match(summary, /Leader[:：].*建议直接上线/);
+  assert.match(summary, /系统[:：].*检查进度/);
+  assert.match(summary, /系统[:：].*办公室会议/);
+  assert.match(summary, /秘书[:：] *等你确认/);
+  assert.equal(summary.match(/老板[:：]/g)?.length, 1);
+}
+
+test("handoff fallback distinguishes Leader suggestions and system messages", () => {
+  checkSources(buildFallbackHandoffSummary(mixedTurns));
+});
+
+test("handoff worker receives attributed transcript and authorization guidance", async () => {
+  const { paseo } = makeMockPaseo({
+    timelineEntries: mixedTurns.map(({ role, text }) => ({ item: { type: role, text } })),
+  });
+  const create = paseo.agents.create;
+  let transcript, prompt;
+  paseo.agents.create = async input => {
+    if (input.title !== "✦ 秘书换班摘要") return create(input);
+    prompt = input.config.systemPrompt;
+    return {
+      send: async text => { transcript = text; },
+      waitForFinish: async () => ({ status: "idle" }),
+      timeline: { refetch: async () => ({ entries: [{ item: { type: "assistant", text: "等待确认" } }] }) },
+      archive: async () => {},
+    };
+  };
+  assert.equal((await handoffSecretarySession(paseo)).summaryMode, "llm");
+  checkSources(transcript);
+  assert.match(prompt, /Leader.*系统.*授权/);
 });

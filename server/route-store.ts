@@ -1,5 +1,7 @@
-import { randomUUID } from "node:crypto";
-import { mkdir, readdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
+import { redact } from "./memory-redaction";
+import { createHash, randomUUID } from "node:crypto";
+import { constants } from "node:fs";
+import { open, lstat, mkdir, readdir, readFile, readlink, rename, rmdir, stat, symlink, unlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
@@ -72,7 +74,10 @@ function normalizeCriteria(
     usedIds.add(id);
 
     const prev = existingById.get(id) ?? existingByText.get(item.text.trim());
-    if (prev && prev.text.trim() === item.text.trim()) {
+    if (prev && prev.text.trim() === item.text.trim() && (!item.kind || prev.kind === item.kind) &&
+        (prev.kind !== "manual" || (prev.id === id &&
+          (item.description === undefined || item.description.trim() === prev.description) &&
+          (item.howToVerify === undefined || isDeepStrictEqual(normalizeStringList(item.howToVerify), prev.howToVerify))))) {
       return {
         ...prev,
         id,
@@ -84,7 +89,7 @@ function normalizeCriteria(
     return {
       id,
       text: item.text.trim(),
-      kind: item.kind ?? "auto",
+      kind: item.kind ?? prev?.kind ?? "auto",
       description: item.description?.trim() ?? "",
       howToVerify: normalizeStringList(item.howToVerify),
       passed: false,
@@ -137,6 +142,17 @@ function assertEditable(thing: Thing) {
   if (isThingAccepted(thing)) {
     throw new Error(`事「${thing.title}」已经验收封板，不能修改。请用 task_map_create 创建新的事（可传 parentThingId 关联）。`);
   }
+}
+
+export function approvalBlockers(thing: Thing) {
+  const reasons: string[] = [];
+  if (!thing.goal.trim() || !thing.acceptanceCriteria.length || !thing.report?.summary.trim()) reasons.push("目标、标准或本版报告缺失");
+  for (const step of thing.steps) if (step.status !== "done") reasons.push("步骤未完成：" + step.title);
+  for (const c of [...thing.acceptanceCriteria, ...thing.steps.flatMap(s => s.acceptanceCriteria)]) {
+    if (c.kind === "manual" && (!c.passed || c.verifiedBy !== "user")) reasons.push("人工项未确认：" + c.text);
+    else if (!c.passed || !c.evidence?.trim()) reasons.push("未通过或缺少证据：" + c.text);
+  }
+  return reasons;
 }
 
 function assertCurrentReview(target: Pick<Thing, "reviewStatus" | "reviewId">, reviewId?: string) {
@@ -214,13 +230,90 @@ interface Edit<T> {
   result: T;
 }
 
+// All stores targeting the same file share a queue, but never share mutable books.
+const writeQueues = new Map<string, Promise<void>>();
+
+const hostname = os.hostname();
+const localHost = createHash("sha256").update(hostname).digest("hex");
+const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+
+function lockConflict(lock: string, reason: string) {
+  return Object.assign(new Error(`进展图写锁 ${lock}：${reason}。请稍后重试，确认无写入进程后再人工检查遗留锁。`), { code: "EEXIST" });
+}
+
+async function reclaimLock(lock: string, owner: string): Promise<string> {
+  const target = await readlink(lock).catch(() => "");
+  const prefix = path.basename(lock) + ".";
+  if (!target.startsWith(prefix) || !uuidPattern.test(target.slice(prefix.length))) {
+    throw lockConflict(lock, "旧锁或未知格式，无法确认持有者");
+  }
+  const dir = path.join(path.dirname(lock), target);
+  if (!await lstat(dir).then((info) => info.isDirectory(), () => false)) throw lockConflict(lock, "锁目录无效或已变化");
+  const entries = await readdir(dir, { withFileTypes: true });
+  const [host, pidText, token, ...rest] = (entries[0]?.name ?? "").split(".");
+  const pid = Number(pidText);
+  if (entries.length !== 1 || !entries[0].isDirectory() || rest.length || !uuidPattern.test(token) ||
+      !Number.isInteger(pid) || pid <= 0 || pid > 0x7fffffff || String(pid) !== pidText) {
+    throw lockConflict(lock, "持有者信息无效");
+  }
+  if (!hostname || host !== localHost) throw lockConflict(lock, "无法确认持有者在本机");
+  try {
+    process.kill(pid, 0);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw lockConflict(lock, `无法确认本机 PID ${pid} 是否退出`);
+    // Only one contender can rename this exact dead owner's unique token.
+    // A later lock uses a different directory, even if the PID is reused.
+    await rename(path.join(dir, entries[0].name), path.join(dir, owner)).catch((error) => {
+      if (error.code === "ENOENT") throw lockConflict(lock, "另一进程已接管或释放锁");
+      throw error;
+    });
+    return dir;
+  }
+  throw lockConflict(lock, `本机 PID ${pid} 仍在运行`);
+}
+
+async function acquireLock(lock: string): Promise<() => Promise<void>> {
+  const owner = `${localHost}.${process.pid}.${randomUUID()}`;
+  let dir = `${lock}.${randomUUID()}`;
+  // Publish a fully populated directory in one exclusive operation. A crash
+  // before publication or after unlink leaves only an unreferenced directory.
+  await mkdir(dir, { mode: 0o700 });
+  try {
+    await mkdir(path.join(dir, owner));
+    await symlink(path.basename(dir), lock, "dir");
+  } catch (error) {
+    await rmdir(path.join(dir, owner)).catch(() => {});
+    await rmdir(dir).catch(() => {});
+    if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    dir = await reclaimLock(lock, owner);
+  }
+  return async () => {
+    if (await readlink(lock) !== path.basename(dir)) throw lockConflict(lock, "锁已被替换");
+    await unlink(lock);
+    await rmdir(path.join(dir, owner));
+    await rmdir(dir);
+  };
+}
+
+async function fileVersion(file: string): Promise<string | null> {
+  try {
+    const info = await stat(file, { bigint: true });
+    if (info.isDirectory()) return "directory";
+    return `${info.dev}:${info.ino}:${info.size}:${info.mtimeNs}`;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    return null;
+  }
+}
+
+type ReviewGuard = (current: RouteBook) => Promise<void>;
+
 export class RouteStore {
   private readonly baseDir: string;
   private readonly attachmentDir: string;
-  private readonly cache = new Map<string, RouteBook>();
+  private readonly cache = new Map<string, { version: string | null; book: RouteBook }>();
   private readonly listeners = new Map<string, Set<(book: RouteBook) => void>>();
   private readonly allListeners = new Set<() => void>();
-  private readonly writeLocks = new Map<string, Promise<unknown>>();
 
   constructor(baseDir?: string) {
     const root = baseDir ?? path.join(os.homedir(), ".paseo", "plugin-data", "paseo-task-view");
@@ -233,11 +326,28 @@ export class RouteStore {
     return path.join(this.baseDir, `${sanitizeFileKey(taskRootWorkspaceId)}.json`);
   }
 
-  private enqueue<T>(taskRootWorkspaceId: string, fn: () => Promise<T>): Promise<T> {
-    const prev = this.writeLocks.get(taskRootWorkspaceId) ?? Promise.resolve();
-    const next = prev.then(fn, fn);
-    this.writeLocks.set(taskRootWorkspaceId, next.catch(() => undefined));
-    return next;
+  private async enqueue<T>(id: string, fn: (book: RouteBook) => Promise<T>): Promise<T> {
+    const file = path.resolve(this.filePathFor(id));
+    const previous = writeQueues.get(file) ?? Promise.resolve();
+    const next = previous.then(async () => {
+      await mkdir(this.baseDir, { recursive: true });
+      const release = await acquireLock(`${file}.lock`);
+      try {
+        const book = await this.getBook(id);
+        if (book.taskRootWorkspaceId !== id) throw new Error("进展图工作区与文件不匹配。");
+        return await fn(book);
+      } finally {
+        // A cleanup failure must not turn a committed review into a failed one.
+        await release().catch((error) => console.warn("Failed to release route lock", error));
+      }
+    });
+    const tail = next.then(() => {}, () => {});
+    writeQueues.set(file, tail);
+    try {
+      return await next;
+    } finally {
+      if (writeQueues.get(file) === tail) writeQueues.delete(file);
+    }
   }
 
   subscribe(taskRootWorkspaceId: string, listener: (book: RouteBook) => void): () => void {
@@ -277,20 +387,49 @@ export class RouteStore {
     }
   }
 
-  async getBook(taskRootWorkspaceId: string): Promise<RouteBook> {
-    const cached = this.cache.get(taskRootWorkspaceId);
-    if (cached) return cached;
+  /** Only called with a trusted archive ID. Never follow a substituted route file. */
+  async archivedBook(id: string): Promise<RouteBook | null> {
+    try {
+      if (!(await lstat(this.baseDir)).isDirectory()) return null;
+      const file = await open(this.filePathFor(id), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+      try {
+        if (!(await file.stat()).isFile()) return null;
+        const book = parseBook(await file.readFile("utf8"));
+        return book.taskRootWorkspaceId === id ? book : null;
+      } finally {
+        await file.close();
+      }
+    } catch (error) {
+      if (["ENOENT", "ELOOP"].includes((error as NodeJS.ErrnoException).code ?? "")) return null;
+      throw error;
+    }
+  }
+
+  async getBook(id: string): Promise<RouteBook> {
+    const file = this.filePathFor(id);
+    for (;;) {
+      const version = await fileVersion(file);
+      const cached = this.cache.get(id);
+      // Keep the last readable snapshot if a directory obstructs the destination.
+      // persist checks the original file version before replacing anything.
+      if (cached && (cached.version === version || version === "directory")) return cached.book;
+
+      const book = await this.readBook(id);
+      // A rename (including the first write after ENOENT) invalidates this snapshot.
+      if (await fileVersion(file) !== version || this.cache.get(id) !== cached) continue;
+      this.cache.set(id, { version, book });
+      return book;
+    }
+  }
+
+  private async readBook(taskRootWorkspaceId: string): Promise<RouteBook> {
     try {
       const raw = await readFile(this.filePathFor(taskRootWorkspaceId), "utf-8");
-      const parsed = parseBook(raw);
-      this.cache.set(taskRootWorkspaceId, parsed);
-      return parsed;
+      return parseBook(raw);
     } catch (error) {
       // Never overwrite an unreadable history with a new book.
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-      const empty = emptyBook(taskRootWorkspaceId);
-      this.cache.set(taskRootWorkspaceId, empty);
-      return empty;
+      return emptyBook(taskRootWorkspaceId);
     }
   }
 
@@ -300,12 +439,13 @@ export class RouteStore {
   }
 
   async listPlanSummaries(): Promise<TaskPlanSummary[]> {
+    const books = new Map<string, RouteBook>();
     try {
       for (const file of await readdir(this.baseDir)) {
         if (!file.endsWith(".json")) continue;
         try {
           const parsed = parseBook(await readFile(path.join(this.baseDir, file), "utf-8"));
-          if (!this.cache.has(parsed.taskRootWorkspaceId)) this.cache.set(parsed.taskRootWorkspaceId, parsed);
+          books.set(parsed.taskRootWorkspaceId, parsed);
         } catch {
           // Ignore malformed or unrelated files
         }
@@ -313,7 +453,12 @@ export class RouteStore {
     } catch {
       // Directory may not exist yet
     }
-    return [...this.cache.values()]
+    // Keep cached summaries available during a failed scan or a concurrent commit.
+    for (const [id, { book }] of this.cache) {
+      const scanned = books.get(id);
+      if (!scanned || book.revision > scanned.revision) books.set(id, book);
+    }
+    return [...books.values()]
       .filter((book) => book.things.some((thing) => thing.steps.length > 0))
       .map(summarizeRouteBook);
   }
@@ -326,17 +471,23 @@ export class RouteStore {
       updatedAt: new Date().toISOString(),
       focusThingId,
     };
-    await mkdir(this.baseDir, { recursive: true });
     const destination = this.filePathFor(next.taskRootWorkspaceId);
     const temporary = `${destination}.${randomUUID()}.tmp`;
+    let version: string | null;
     try {
       await writeFile(temporary, `${JSON.stringify(next, null, 2)}\n`, { mode: 0o600, flag: "wx" });
+      version = await fileVersion(temporary);
+      const current = await fileVersion(destination);
+      const base = this.cache.get(book.taskRootWorkspaceId);
+      if (base?.book !== book || base.version !== current) {
+        throw new Error("进展图已发生变化，请刷新后重试。");
+      }
       await rename(temporary, destination);
     } catch (error) {
       await unlink(temporary).catch(() => {});
       throw error;
     }
-    this.cache.set(next.taskRootWorkspaceId, next);
+    this.cache.set(next.taskRootWorkspaceId, { version, book: next });
     this.emit(next);
     return next;
   }
@@ -360,8 +511,7 @@ export class RouteStore {
     taskRootWorkspaceId: string,
     fn: (book: RouteBook) => Promise<Edit<T>> | Edit<T>,
   ): Promise<{ book: RouteBook; result: T }> {
-    return this.enqueue(taskRootWorkspaceId, async () => {
-      const book = await this.getBook(taskRootWorkspaceId);
+    return this.enqueue(taskRootWorkspaceId, async (book) => {
       return this.commit(book, await fn(book));
     });
   }
@@ -439,6 +589,9 @@ export class RouteStore {
           else if (!known.has(target)) warnings.push(`未找到要收起的事（thingId）：${target}`);
         }
         const targets = new Set(wanted.filter((target) => target !== id && known.has(target)));
+        if (current.things.some(entry => targets.has(entry.id) && entry.reviewStatus === "pending")) {
+          throw new Error("待验收事项只能在办公室确认替代。");
+        }
         things = things.map((entry) =>
           targets.has(entry.id) && !isThingClosed(entry)
             ? { ...entry, closedAt: now, closeReason: "superseded" as const, supersededBy: id, updatedAt: now }
@@ -454,6 +607,7 @@ export class RouteStore {
     taskRootWorkspaceId: string,
     rawInput: PlanThingInput,
     warnings: string[] = [],
+    leaderId?: string,
   ): Promise<{ book: RouteBook; thing: Thing }> {
     const input = planThingInputSchema.parse(rawInput);
     const { book, result } = await this.edit(taskRootWorkspaceId, async (current) => {
@@ -498,9 +652,12 @@ export class RouteStore {
           const note = [
             `换做法：${replanned.map((step) => step.title).join(" → ")}`,
             abandoned ? `原路线已完成的 ${abandoned} 步不再计入` : "",
-          ].filter(Boolean).join("；") + (input.reason?.trim() ? `（原因：${input.reason.trim()}）` : "");
+          ].filter(Boolean).join("；") + (input.reason?.trim() ? `（原因：${redact(input.reason.trim())}）` : "");
           steps = [...kept, ...replanned];
-          decisions = [...decisions, { at: now, text: note, stepId: kept.at(-1)?.id ?? null }];
+          decisions = [...decisions, { at: now, text: note, stepId: kept.at(-1)?.id ?? null,
+            ...(input.reason?.trim() ? { reason: redact(input.reason.trim()) } : {}),
+            ...(leaderId ? { leaderId } : {}),
+          }];
         } else {
           const used = new Set([...thing.steps.map((step) => step.id), ...incomingIds]);
           const byId = new Map(thing.steps.map((step) => [step.id, step]));
@@ -590,6 +747,11 @@ export class RouteStore {
         const criteria = target.acceptanceCriteria.map((criterion) => {
           const res = results.get(criterion.id);
           if (!res) return criterion;
+          if (criterion.kind === "manual") {
+            // Agent evidence is useful, but never constitutes a human verdict.
+            return { ...criterion, passed: false, evidence: res.evidence?.trim() || null,
+              verifiedBy: null, verifiedAt: null };
+          }
           return {
             ...criterion,
             passed: res.passed,
@@ -605,7 +767,7 @@ export class RouteStore {
         const leftovers = input.leftovers !== undefined
           ? normalizeStringList(input.leftovers)
           : target.verification?.leftovers;
-        const failedCriteria = criteria.filter((c) => results.get(c.id)?.passed === false);
+        const failedCriteria = criteria.filter((c) => c.kind === "auto" && results.get(c.id)?.passed === false);
         missingCriteria = criteria.filter((c) => !c.passed || !c.evidence?.trim());
         const verification = {
           summary,
@@ -656,15 +818,29 @@ export class RouteStore {
     };
   }
 
-  async decide(taskRootWorkspaceId: string, rawInput: DecideInput): Promise<{ book: RouteBook; thing: Thing }> {
+  async decide(taskRootWorkspaceId: string, rawInput: DecideInput, leaderId?: string): Promise<{ book: RouteBook; thing: Thing }> {
     const input = decideInputSchema.parse(rawInput);
+    if (input.reason) input.reason = redact(input.reason);
     const { book, result } = await this.edit(taskRootWorkspaceId, (current) => {
       const thing = requireThing(current, input.thingId);
       if (input.stepId) requireStep(thing, input.stepId);
-      const now = new Date().toISOString();
+      if (input.supersedesAt !== undefined && !thing.decisions.some(d => d.at === input.supersedesAt)) {
+        throw new Error("被取代的决定必须属于当前事项。");
+      }
+      const last = thing.decisions.at(-1);
+      const text = redact(stripDecisionPrefix(input.text));
+      if (last?.text === text && last.stepId === (input.stepId ?? null) &&
+          last.reason === input.reason && last.supersedesAt === input.supersedesAt) {
+        return { things: current.things, result: thing.id };
+      }
+      const now = new Date(Math.max(Date.now(), (Date.parse(last?.at ?? "") || 0) + 1)).toISOString();
       const updated: Thing = {
         ...thing,
-        decisions: [...thing.decisions, { at: now, text: stripDecisionPrefix(input.text), stepId: input.stepId ?? null }],
+        decisions: [...thing.decisions, { at: now, text, stepId: input.stepId ?? null,
+          ...(input.reason ? { reason: input.reason } : {}),
+          ...(input.supersedesAt ? { supersedesAt: input.supersedesAt } : {}),
+          ...(leaderId ? { leaderId } : {}),
+        }],
         updatedAt: now,
       };
       return { things: RouteStore.replace(current, updated), result: thing.id };
@@ -675,10 +851,15 @@ export class RouteStore {
   async closeThing(
     taskRootWorkspaceId: string,
     input: Pick<CloseThingInput, "thingId" | "reopen" | "reason" | "supersededBy">,
+    office?: { check: ReviewGuard; reason: string },
   ): Promise<{ book: RouteBook; thing: Thing }> {
-    const { book } = await this.edit(taskRootWorkspaceId, (current) => {
+    const { book } = await this.edit(taskRootWorkspaceId, async (current) => {
+      await office?.check(current);
       const thing = requireThing(current, input.thingId);
       const now = new Date().toISOString();
+      if (!office && !input.reopen && input.reason !== "paused" && thing.reviewStatus === "pending") {
+        throw new Error("待验收事项请在办公室处理。");
+      }
       if (input.reopen) {
         if (!isThingClosed(thing)) return { things: current.things, result: null };
         const reopened: Thing = { ...thing, closedAt: null, closeReason: null, supersededBy: null, updatedAt: now };
@@ -694,6 +875,10 @@ export class RouteStore {
       if (input.supersededBy) requireThing(current, input.supersededBy);
       const closed: Thing = {
         ...thing,
+        ...(office ? {
+          reviewStatus: "none" as const, reviewId: null,
+          decisions: [...thing.decisions, { at: now, text: `由 ${input.supersededBy} 替代，未签收`, reason: redact(office.reason) }],
+        } : {}),
         closedAt: thing.closedAt ?? now,
         closeReason: input.reason as ThingCloseReason,
         supersededBy: input.reason === "superseded" ? (input.supersededBy ?? thing.supersededBy ?? null) : null,
@@ -795,8 +980,10 @@ export class RouteStore {
       passed: boolean;
       evidence?: string | null;
     },
+    check?: ReviewGuard,
   ): Promise<RouteBook> {
-    const { book } = await this.edit(taskRootWorkspaceId, (current) => {
+    const { book } = await this.edit(taskRootWorkspaceId, async (current) => {
+      await check?.(current);
       const thing = requireThing(current, input.deliveryId);
       assertEditable(thing);
       const now = new Date().toISOString();
@@ -808,7 +995,9 @@ export class RouteStore {
       if (isGoal && criterion.kind === "auto") {
         throw new Error("目标的自动验收项必须由 task_map_submit_review 提交验证结果及证据。");
       }
-      if (input.reviewId || (isGoal && thing.reviewStatus === "pending")) assertCurrentReview(thing, input.reviewId);
+      if (thing.closedAt) throw new Error("已收起，不能修改验收项。");
+      const rejectedStep = !isGoal && thing.reviewStatus === "rejected" && thing.reviewId === input.reviewId;
+      if (thing.reviewStatus === "pending" || (input.reviewId && !rejectedStep)) assertCurrentReview(thing, input.reviewId);
 
       const nextCriteria = criteria.map((c) => {
         if (c.id !== input.criterionId) return c;
@@ -824,8 +1013,12 @@ export class RouteStore {
       if (isGoal) {
         return { things: RouteStore.replace(current, { ...thing, acceptanceCriteria: nextCriteria, updatedAt: now }), result: null };
       }
-      const allPassed = nextCriteria.length > 0 && nextCriteria.every((c) => c.passed && c.evidence?.trim());
-      const status = allPassed ? "done" as const : step!.status === "done" ? "doing" as const : step!.status;
+      const allPassed = nextCriteria.length > 0 && nextCriteria.every(c =>
+        c.passed && c.evidence?.trim() && (c.kind !== "manual" || c.verifiedBy === "user"));
+      // During review a checkbox changes the verdict only. Reopening a done
+      // step here would discard the pending report before the next check.
+      const status = thing.reviewStatus === "pending" ? step!.status :
+        allPassed ? "done" as const : step!.status === "done" ? "doing" as const : step!.status;
       const nextStep: Step = {
         ...step!,
         acceptanceCriteria: nextCriteria,
@@ -853,14 +1046,16 @@ export class RouteStore {
       comment?: string | null;
       images?: ReviewImage[];
     },
+    check?: ReviewGuard,
   ): Promise<RouteBook> {
-    return this.enqueue(taskRootWorkspaceId, async () => {
-      const current = await this.getBook(taskRootWorkspaceId);
+    return this.enqueue(taskRootWorkspaceId, async (current) => {
+      await check?.(current);
       const thing = requireThing(current, input.thingId);
       if (thing.reviewStatus !== "pending") {
         throw new Error("只能验收当前待验收的事（pending）；已验收的不能退回。");
       }
       assertCurrentReview(thing, input.reviewId);
+      if (thing.closedAt) throw new Error("已收起，不能签收。");
       const now = new Date().toISOString();
       const comment = input.comment?.trim() || null;
       const save = (next: Thing) =>
@@ -872,12 +1067,12 @@ export class RouteStore {
         if (invalidAuto.length) {
           throw new Error(`自动验收项未通过或缺少证据（evidence）：${invalidAuto.map((c) => c.text).join("；")}`);
         }
+        const blockers = approvalBlockers(thing);
+        if (blockers.length) throw new Error(blockers.join("；"));
         return save({
           ...thing,
           reviewStatus: "accepted",
           acceptedAt: now,
-          acceptanceCriteria: thing.acceptanceCriteria.map((c) =>
-            c.kind !== "manual" ? c : { ...c, passed: true, verifiedBy: "user" as const, verifiedAt: now }),
           verificationSummary: comment || thing.verificationSummary || "用户最终验收通过",
           failureReason: null,
           updatedAt: now,

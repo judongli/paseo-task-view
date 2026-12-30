@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>我的办公室 · 林间工作室</title>
+<link rel="stylesheet" href="../office-suite/room.css">
+<link rel="stylesheet" href="stage.css">
+<link rel="stylesheet" href="board.css">
+<main id="viewport">
+<section id="home" aria-label="我的办公室">
+  <div class="decor" aria-hidden="true">
+    <canvas id="library" width="92" height="121"></canvas>
+    <canvas id="fern" width="61" height="90"></canvas>
+    <canvas id="lounge" width="160" height="100"></canvas>
+    <canvas id="cat" width="62" height="32"></canvas>
+  </div>
+  <div id="scene">
+    <canvas id="carpet" width="240" height="106"></canvas>
+    <canvas id="desk" width="300" height="175"></canvas>
+    <span id="me">我</span>
+    <button id="folder" aria-label="文件夹 · 打开工作台"><canvas width="42" height="31"></canvas><b>工作台</b></button>
+    <button class="person" id="secretary"><canvas width="64" height="84"></canvas><b>秘书 · 聊天</b></button>
+    <div class="person" id="guest" hidden><canvas width="64" height="84"></canvas><b></b></div>
+  </div>
+  <div class="gate" aria-hidden="true"><i></i><i></i></div>
+  <article id="board" hidden></article>
+  <article id="chat" hidden>
+    <header><canvas id="sprout" width="26" height="28"></canvas>
+      <div><h1>办公室聊天</h1><small><i></i>秘书在线 · 本地模拟</small></div>
+      <button id="closeChat" aria-label="收起聊天">×</button>
+    </header>
+    <div id="visit"><strong>团队 Leader</strong><button id="invite">＋ 邀请 Leader</button><button id="dismiss" hidden>送回工位</button>
+      <div id="people" hidden></div>
+    </div>
+    <div id="log" role="log" aria-label="聊天记录"></div>
+    <form id="composer">
+      <textarea rows="2" placeholder="输入消息，或 @ 邀请 Leader…" aria-label="消息"></textarea>
+      <footer><button id="mention" type="button" aria-label="邀请成员">@</button><span>Shift + Enter 换行</span><button id="send">发送 ↑</button></footer>
+    </form>
+  </article>
+</section>
+<section id="team" aria-label="团队工位"></section>
+</main>
+<nav><div id="tools"><button id="boardBtn">工作台</button><button id="chatBtn">秘书聊天</button></div>
+<button id="panorama">团队全景 <b>→</b></button><button id="workbench" hidden><b>←</b> 我的办公室</button></nav>
+<div id="notice" role="status" hidden></div>
+<script src="../office-suite/art.js"></script>
+<script src="pixels.js"></script>
+<script src="board.js"></script>
+<script src="stage.js"></script>
+<script src="../office-suite/team.js"></script>
+</html>
