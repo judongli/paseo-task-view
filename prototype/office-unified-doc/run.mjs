@@ -89,7 +89,45 @@ const PAGE = `# 登录页 Demo 与录屏
 ![录屏](${clip})
 
 结尾文字。`;
+const DIFFDOC = `# 修复登录校验
+
+\`\`\`diff id=fix
+diff --git a/src/login.ts b/src/login.ts
+--- a/src/login.ts
++++ b/src/login.ts
+@@ -38,8 +38,10 @@ export function login(input: Input) {
+   const email = input.email.trim();
+-  if (!email) return null;
++  if (!email || !email.includes("@")) {
++    return { error: "邮箱格式不对" };
++  }
+   const user = await findUser(email);
++  if (!user) return { error: "用户不存在" };
+   return issueToken(user);
+ }
+\`\`\`
+
+流程如下：
+
+\`\`\`mermaid id=pipeline
+graph TD
+  A[输入邮箱] --> B(校验格式)
+  B -->|通过| C{用户存在?}
+  C --> D[签发 token]
+  B --> E[返回错误]
+\`\`\`
+
+结尾文字。`;
 const cases = [
+  ["diff-point", { kind: "show", title: "修复", markdown: DIFFDOC, anchor: "fix:L42", label: "新增了格式校验的出口", mark: "underline" }, async (page) => {
+    await page.getByTestId("office-diff-focus").waitFor();
+  }],
+  ["diff-old", { kind: "show", title: "修复", markdown: DIFFDOC, anchor: "fix:-L39", label: "旧逻辑只判空" }, async (page) => {
+    await page.getByTestId("office-diff-focus").waitFor();
+  }],
+  ["flow-point", { kind: "show", title: "修复", markdown: DIFFDOC, anchor: "用户存在?", label: "这里查库" }, async (page) => {
+    await page.getByTestId("office-node-2").waitFor();
+  }],
   ["html-point", { kind: "show", title: "演示", markdown: PAGE, anchor: "login#.cta", label: "主按钮用主色", mark: "circle" }, async (page) => {
     await page.getByTestId("office-html-spot").waitFor();
   }],
