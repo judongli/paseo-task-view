@@ -183,6 +183,14 @@ export function diagram(uri: string, blocks: BoardBlock[]) {
     .map((label) => ({ label, index: -1 }));
 }
 
+// Image-relative point for the spotlight; inside a compare strip it lands in the named shot's tile.
+export function spotAt(block: BoardBlock, action: OfficeAction) {
+  if (action.x == null || action.y == null) return;
+  const n = block.shots?.length ?? 1;
+  const k = Math.max(0, block.shots?.findIndex((s) => s.alt === action.anchor?.trim()) ?? 0);
+  return { x: (k + unit(action.x)) / n, y: unit(action.y) };
+}
+
 export const unit = (v: number) => (Number.isFinite(v) ? Math.min(1, Math.max(0, v)) : 0.5);
 export type Point = { x: number; y: number };
 

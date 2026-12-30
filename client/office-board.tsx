@@ -29,6 +29,7 @@ import {
   reference,
   safeRaster,
   isMediaUri,
+  spotAt,
   unit,
   type BoardBlock,
   type Point,
@@ -382,7 +383,7 @@ function Figure({
             borderColor: c.border,
           }}
         >
-          <View pointerEvents="none">
+          <View pointerEvents={block.shots ? "box-none" : "none"}>
             {nodes.length ? (
               nodes.map(({ label, index }, i) => {
                 const next = blocks[index + 1];
@@ -881,11 +882,7 @@ export function OfficeBoard({
                     blocks={blocks}
                     c={c}
                     mark={mark}
-                    spot={
-                      focus && shown.x != null && shown.y != null
-                        ? { at: { x: shown.x, y: shown.y }, mark: shown.mark }
-                        : undefined
-                    }
+                    spot={focus && spotAt(b, shown) ? { at: spotAt(b, shown)!, mark: shown.mark } : undefined}
                     report={(box) => {
                       figures.set(i, box);
                       if (focus) follow();

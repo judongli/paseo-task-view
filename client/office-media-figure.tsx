@@ -81,7 +81,7 @@ export function MediaFailed({ c, alt }: { c: Colors; alt: string }) {
       testID="office-media-failed"
       style={{
         width: "100%",
-        aspectRatio: 2.4,
+        aspectRatio: 4.5,
         borderRadius: 9,
         borderWidth: 1,
         borderStyle: "dashed",
@@ -112,7 +112,7 @@ export function Spotlight({ at, mark }: { at: Point; mark?: "point" | "circle" |
   const dim =
     Platform.OS === "web"
       ? ({
-          backgroundImage: `radial-gradient(circle at ${x * 100}% ${y * 100}%, transparent 0, transparent ${hole}%, rgba(8,10,16,.58) ${hole + 11}%)`,
+          backgroundImage: `radial-gradient(circle at ${x * 100}% ${y * 100}%, transparent 0, transparent ${hole}%, rgba(8,10,16,.48) ${hole + 11}%)`,
         } as object)
       : { backgroundColor: "rgba(8,10,16,.22)" };
   return (
@@ -167,7 +167,7 @@ export function CompareToggle({ mode, set, c, locked }: { mode: CompareMode; set
 
 function Tag({ text, c }: { text: string; c: Colors }) {
   return (
-    <View style={{ position: "absolute", left: 8, top: 8, paddingHorizontal: 8, paddingVertical: 2, borderRadius: 999, backgroundColor: c.surface0, borderWidth: 1, borderColor: c.border }}>
+    <View pointerEvents="none" style={{ position: "absolute", left: 8, top: 8, paddingHorizontal: 8, paddingVertical: 2, borderRadius: 999, backgroundColor: c.surface0, borderWidth: 1, borderColor: c.border }}>
       <Text style={{ fontSize: 11, fontWeight: "700", color: c.foreground }}>{text}</Text>
     </View>
   );
@@ -201,11 +201,10 @@ export function CompareView({ shots, mode, c }: { shots: { alt: string; uri: str
       },
     })
   ).current;
-  const [width, setWidth] = useState(0);
   const slide = mode === "slide" && shots.length === 2;
   if (!slide) {
     return (
-      <View testID="office-compare-side" style={{ flexDirection: "row", gap: 6 }}>
+      <View testID="office-compare-side" pointerEvents="none" style={{ flexDirection: "row", gap: 6 }}>
         {shots.map((s, i) => (
           <View key={i} style={{ flex: 1, borderRadius: 8, overflow: "hidden", backgroundColor: c.surface2 }}>
             <Shot shot={s} ratio={ratio} c={c} onRatio={i === 0 ? setRatio : undefined} />
@@ -216,15 +215,15 @@ export function CompareView({ shots, mode, c }: { shots: { alt: string; uri: str
     );
   }
   return (
-    <View ref={frame} testID="office-compare-slide" onLayout={(e) => setWidth(e.nativeEvent.layout.width)} style={{ borderRadius: 8, overflow: "hidden", backgroundColor: c.surface2 }}>
-      <Shot shot={shots[1]} ratio={ratio} c={c} onRatio={setRatio} />
-      <View style={{ position: "absolute", left: 0, top: 0, bottom: 0, width: `${cut * 100}%`, overflow: "hidden" }}>
-        <View style={{ width: width || "100%", position: "absolute", left: 0, top: 0, bottom: 0 }}>
-          <Shot shot={shots[0]} ratio={ratio} c={c} />
-        </View>
+    <View ref={frame} testID="office-compare-slide" pointerEvents="box-none" style={{ borderRadius: 8, overflow: "hidden", backgroundColor: c.surface2 }}>
+      <View pointerEvents="none">
+        <Shot shot={shots[1]} ratio={ratio} c={c} onRatio={setRatio} />
+      </View>
+      <View pointerEvents="none" style={{ position: "absolute", left: 0, top: 0, right: 0, bottom: 0, clipPath: `inset(0 ${(1 - cut) * 100}% 0 0)` } as object}>
+        <Shot shot={shots[0]} ratio={ratio} c={c} />
       </View>
       <Tag text={shots[0].alt} c={c} />
-      <View style={{ position: "absolute", right: 8, top: 8, paddingHorizontal: 8, paddingVertical: 2, borderRadius: 999, backgroundColor: c.surface0, borderWidth: 1, borderColor: c.border }}>
+      <View pointerEvents="none" style={{ position: "absolute", right: 8, top: 8, paddingHorizontal: 8, paddingVertical: 2, borderRadius: 999, backgroundColor: c.surface0, borderWidth: 1, borderColor: c.border }}>
         <Text style={{ fontSize: 11, fontWeight: "700", color: c.foreground }}>{shots[1].alt}</Text>
       </View>
       <View

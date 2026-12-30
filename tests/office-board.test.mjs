@@ -11,7 +11,7 @@ import {
   hasNewExplanation,
   locate,
   reference,
-  safeRaster, isMediaUri, spotlight,
+  safeRaster, isMediaUri, spotlight, spotAt,
   unit,
 } from "../client/office-board-logic.ts";
 
@@ -240,4 +240,11 @@ test("pointing inside a compare block lands in the named shot's tile", () => {
   const t = figureTarget(blocks[0], blocks, { kind: "point", anchor: "后", x: 0.5, y: 0.25 }, frame);
   assert.deepEqual(t, { x: 10 + 200 + 100, y: 20 + 25, width: 0, height: 0 });
   assert.deepEqual(figureTarget(blocks[0], blocks, { kind: "point", anchor: "前" }, frame), { x: 10, y: 20, width: 200, height: 100 });
+});
+
+test("spotlight position maps into the named compare tile and stays absent without coordinates", () => {
+  const blocks = boardBlocks("![前](media:aaaaaaaaaaaaaaaa) ![后](media:bbbbbbbbbbbbbbbb)");
+  assert.deepEqual(spotAt(blocks[0], { kind: "point", anchor: "后", x: 0.5, y: 0.25 }), { x: 0.75, y: 0.25 });
+  assert.deepEqual(spotAt(blocks[0], { kind: "point", anchor: "前", x: 1, y: 0 }), { x: 0.5, y: 0 });
+  assert.equal(spotAt(blocks[0], { kind: "point", anchor: "前" }), undefined);
 });
