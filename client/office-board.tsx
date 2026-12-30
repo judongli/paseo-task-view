@@ -43,6 +43,7 @@ import {
 } from "./office-media-figure";
 import { HtmlBlock } from "./office-html-block";
 import { VideoBlock } from "./office-video-block";
+import { DiffBlock } from "./office-diff-block";
 
 type Props = {
   narration?: { text: string; content: React.ReactNode };
@@ -678,12 +679,12 @@ export function OfficeBoard({
       width: Math.max(1, row.width - 60),
       height: Math.max(1, row.height - (narration ? 16 : 46)),
     };
-    if (b.kind === "image" || b.kind === "video" || b.kind === "html") {
+    if (b.kind === "image" || b.kind === "video" || b.kind === "html" || b.kind === "diff") {
       const fig = figures.get(target);
       const frame =
         bounds(figureRef.current as WebHost | null) ??
         (fig && { ...fig, x: blockBox.x + fig.x, y: blockBox.y + fig.y });
-      if (frame) box = b.kind === "html" ? innerBox(frame, demoRects.get(target)) : figureTarget(b, blocks, shown, frame);
+      if (frame) box = b.kind === "html" || b.kind === "diff" ? innerBox(frame, demoRects.get(target)) : figureTarget(b, blocks, shown, frame);
     } else if (b.rows) {
       const cell = cellBox.current;
       if (inTable && !cell) return;
@@ -872,7 +873,7 @@ export function OfficeBoard({
                   if (i === target) follow();
                 }}
                 onPointerUp={() => {
-                  if (Platform.OS === "web" && b.kind !== "image" && b.kind !== "video" && b.kind !== "html") capture(i);
+                  if (Platform.OS === "web" && b.kind !== "image" && b.kind !== "video" && b.kind !== "html" && b.kind !== "diff") capture(i);
                 }}
                 style={{
                   paddingTop: focus && !narration && !(b.rows && tableTarget(b.rows, anchor)) ? 38 : 8,
@@ -912,6 +913,23 @@ export function OfficeBoard({
                     theme={theme}
                     frameRef={focus ? figureRef : undefined}
                     selector={focus ? blockRef(shown.anchor)?.selector : undefined}
+                    onRect={(rect) => {
+                      if (rect) demoRects.set(i, rect);
+                      else demoRects.delete(i);
+                      if (focus) follow();
+                    }}
+                    report={(box) => {
+                      figures.set(i, box);
+                      if (focus) follow();
+                    }}
+                  />
+                ) : b.kind === "diff" ? (
+                  <DiffBlock
+                    block={b}
+                    c={c}
+                    line={focus ? blockRef(shown.anchor)?.line : undefined}
+                    old={focus ? blockRef(shown.anchor)?.old : undefined}
+                    frameRef={focus ? figureRef : undefined}
                     onRect={(rect) => {
                       if (rect) demoRects.set(i, rect);
                       else demoRects.delete(i);
