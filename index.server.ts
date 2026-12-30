@@ -4,6 +4,8 @@ import { officeVoice } from "./server/office-voice";
 import { officeVoiceRpc } from "./shared/office-voice";
 import { officeVoiceSettings } from "./shared/office-voice-settings";
 import { Office } from "./server/office";
+import { sharedOfficeMedia } from "./server/office-media";
+import { officeMediaRpc } from "./shared/office-media";
 import { createOfficeStreamHandler } from "./server/office-stream";
 import { officeGetRpc, officeSendRpc, officeSendNowRpc, officeStopRpc, officeRecoverRpc, officeDismissFailedRpc } from "./shared/office";
 import { officeStreamSubscription } from "./shared/office-stream";
@@ -258,6 +260,7 @@ export default function contribute(server: PluginServerContext) {
   followupStartup.unref();
   server.handle(secretaryPlansRpc, followups.listPlans);
   server.handle(officeVoiceRpc, officeVoice);
+  server.handle(officeMediaRpc, ({ id }) => sharedOfficeMedia.read(id));
   server.handle(officeTeamsRpc, (_, { paseo }) => officeTeams(paseo));
   server.handle(officeTeamRpc, (input, { paseo }) => officeTeam(paseo, input, id => planStore.getBook(id)));
   const officeWork = <T>(work: () => Promise<T>) =>

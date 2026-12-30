@@ -7,6 +7,7 @@ import path from "node:path";
 import { z } from "zod";
 import { officeEntrySchema, officeSendNowRpc, officeSendRpc, officeStopRpc, type OfficeEntry, type OfficeImageAttachment, type OfficeState } from "../shared/office";
 import { ensureSecretaryAgent, findSecretaryAgent, getSavedSecretaryModeId } from "./secretary-agent";
+import { sharedOfficeMedia } from "./office-media";
 import { readTimelineTimestamp } from "./timeline-utils";
 import {
   isActiveSecretaryWorkspace, listSecretaryAgents, listSecretaryWorkspaces, selectSecretaryLeaders,
@@ -980,6 +981,7 @@ export class Office {
         action.markdown = doc?.markdown;
         action.title ??= doc?.title;
       }
+      if (action?.markdown) action.markdown = await sharedOfficeMedia.rewrite(action.markdown);
       if (action) checkAction(action, doc?.markdown);
       if (action && p.kind !== "leader") delete action.more;
       if (reply.leave && !mayLeave(p)) {
