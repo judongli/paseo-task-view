@@ -18,7 +18,7 @@ export function hasNewExplanation(held: OfficeAction | undefined, latest: Office
 }
 
 export type BoardBlock = {
-  kind: "heading" | "body" | "code" | "image" | "table" | "divider" | "quote";
+  kind: "heading" | "body" | "code" | "image" | "video" | "html" | "table" | "divider" | "quote";
   text: string;
   source: string;
   level?: number;
@@ -26,13 +26,41 @@ export type BoardBlock = {
   uri?: string;
   // Several images on one line: a side-by-side / slider comparison block.
   shots?: { alt: string; uri: string }[];
+  // A ```html fence: inline source, or src=media:<ref> for a registered file.
+  html?: { source: string; src?: string };
 };
+
+const HTML_FENCE = /^\s*(?:`{3,}|~{3,})html\b(.*)$/i;
+
+export function clockText(seconds: number) {
+  const s = Math.max(0, Math.floor(seconds));
+  const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), sec = s % 60;
+  const two = (n: number) => String(n).padStart(2, "0");
+  return h ? `${h}:${two(m)}:${two(sec)}` : `${m}:${two(sec)}`;
+}
+
+export function isVideoUri(uri: string) {
+  return /^media:[a-f0-9]{16}\.(?:mp4|mov|webm)$/.test(uri);
+}
+
+function clock(text: string) {
+  return text.split(":").reduce((sum, part) => sum * 60 + Number(part), 0);
+}
+
+// `name#selector` points inside a demo; `name@0:12` or `name@0:12-0:20` points into a video.
+export function blockRef(anchor?: string): { name: string; selector?: string; from?: number; to?: number } | undefined {
+  const text = anchor?.trim() ?? "";
+  const pick = /^([^#@]+)#(.+)$/.exec(text);
+  if (pick) return { name: pick[1].trim(), selector: pick[2].trim() };
+  const time = /^([^#@]+)@(\d+(?::\d{1,2}){0,2})(?:-(\d+(?::\d{1,2}){0,2}))?$/.exec(text);
+  if (time) return { name: time[1].trim(), from: clock(time[2]), ...(time[3] ? { to: clock(time[3]) } : {}) };
+}
 
 const SHOT = /!\[((?:\\.|[^\]\\])*)\]\(([^)\s]+)\)/g;
 const SHOT_LINE = /^\s*(?:!\[(?:\\.|[^\]\\])*\]\([^)\s]+\)\s*){2,}$/;
 
 export function isMediaUri(uri: string) {
-  return /^media:(?:[a-f0-9]{16}|missing)$/.test(uri);
+  return /^media:(?:[a-f0-9]{16}(?:\.(?:mp4|mov|webm|html))?|missing)$/.test(uri);
 }
 
 // Annotation sits toward the open side of the image so it never leaves the frame.
@@ -68,7 +96,15 @@ export function boardBlocks(markdown: string) {
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
     const source = line.prefix + line.text;
-    if (line.kind === "image") {
+    const fence = line.kind === "code" ? HTML_FENCE.exec(line.prefix) : null;
+    if (fence) {
+      const id = /\bid=([\w-]+)/.exec(fence[1])?.[1];
+      const src = /\bsrc=(\S+)/.exec(fence[1])?.[1];
+      const ordinal = result.filter((b) => b.kind === "html").length + 1;
+      result.push({ kind: "html", text: id ?? `html${ordinal}`, source: "", html: { source: line.text.replace(/\n$/, ""), src } });
+    } else if (line.kind === "image" && isVideoUri(line.src)) {
+      result.push({ kind: "video", text: line.alt || "录屏", source: "", uri: line.src });
+    } else if (line.kind === "image") {
       result.push({
         kind: "image",
         text: line.alt || "插图",
@@ -115,14 +151,21 @@ export function boardBlocks(markdown: string) {
 export function locate(blocks: BoardBlock[], anchor?: string) {
   const needle = anchor?.trim();
   if (!needle) return -1;
+  // `name#selector` / `name@time` name a demo or video; a miss falls through to plain text.
+  const ref = blockRef(needle);
+  if (ref) {
+    const want = ref.selector !== undefined ? "html" : "video";
+    const hit = blocks.findIndex((b) => b.kind === want && b.text === ref.name);
+    if (hit >= 0) return hit;
+  }
   const images = blocks.flatMap((b, i) =>
-    b.kind === "image" && (b.text === needle || b.shots?.some((s) => s.alt === needle)) ? [i] : []
+    (b.kind === "image" || b.kind === "video") && (b.text === needle || b.shots?.some((s) => s.alt === needle)) ? [i] : []
   );
   if (images.length) return images.length === 1 ? images[0] : -1;
   let found = -1;
   for (const [i, b] of blocks.entries()) {
     const source =
-      b.kind === "image"
+      b.kind === "image" || b.kind === "video" || b.kind === "html"
         ? b.uri?.startsWith("office:flow?")
           ? diagram(b.uri, blocks)
               .map((n) => n.label)
@@ -189,6 +232,11 @@ export function spotAt(block: BoardBlock, action: OfficeAction) {
   const n = block.shots?.length ?? 1;
   const k = Math.max(0, block.shots?.findIndex((s) => s.alt === action.anchor?.trim()) ?? 0);
   return { x: (k + unit(action.x)) / n, y: unit(action.y) };
+}
+
+// A rect measured inside a sandboxed demo, shifted into board coordinates.
+export function innerBox(frame: Box, rect?: Box): Box {
+  return rect ? { x: frame.x + rect.x, y: frame.y + rect.y, width: rect.width, height: rect.height } : frame;
 }
 
 export const unit = (v: number) => (Number.isFinite(v) ? Math.min(1, Math.max(0, v)) : 0.5);

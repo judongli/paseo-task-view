@@ -11,7 +11,7 @@ import {
   hasNewExplanation,
   locate,
   reference,
-  safeRaster, isMediaUri, spotlight, spotAt,
+  safeRaster, isMediaUri, spotlight, spotAt, isVideoUri, blockRef, innerBox, clockText,
   unit,
 } from "../client/office-board-logic.ts";
 
@@ -247,4 +247,48 @@ test("spotlight position maps into the named compare tile and stays absent witho
   assert.deepEqual(spotAt(blocks[0], { kind: "point", anchor: "后", x: 0.5, y: 0.25 }), { x: 0.75, y: 0.25 });
   assert.deepEqual(spotAt(blocks[0], { kind: "point", anchor: "前", x: 1, y: 0 }), { x: 0.5, y: 0 });
   assert.equal(spotAt(blocks[0], { kind: "point", anchor: "前" }), undefined);
+});
+
+test("html fences become named demo blocks; videos are their own block kind", () => {
+  const blocks = boardBlocks([
+    "```html id=login", "<button id=go>Go</button>", "```",
+    "```html src=media:0123456789abcdef.html", "```",
+    "```ts", "const x = 1", "```",
+    "![录屏](media:0123456789abcdef.mp4)",
+  ].join("\n"));
+  assert.deepEqual(blocks.map((b) => b.kind), ["html", "html", "code", "video"]);
+  assert.deepEqual([blocks[0].text, blocks[0].html], ["login", { source: "<button id=go>Go</button>", src: undefined }]);
+  assert.deepEqual([blocks[1].text, blocks[1].html.src], ["html2", "media:0123456789abcdef.html"]);
+  assert.equal(blocks[3].text, "录屏");
+  assert.equal(isVideoUri("media:0123456789abcdef.mp4"), true);
+  assert.equal(isVideoUri("media:0123456789abcdef"), false);
+  assert.equal(isMediaUri("media:0123456789abcdef.mp4"), true);
+});
+
+test("block anchors: name#selector reaches a demo, name@time reaches a video, else plain text rules", () => {
+  assert.deepEqual(blockRef("login#.btn > span"), { name: "login", selector: ".btn > span" });
+  assert.deepEqual(blockRef("录屏@0:12"), { name: "录屏", from: 12 });
+  assert.deepEqual(blockRef("录屏@1:02:03-1:02:10"), { name: "录屏", from: 3723, to: 3730 });
+  assert.deepEqual(blockRef("录屏@12-20"), { name: "录屏", from: 12, to: 20 });
+  assert.equal(blockRef("普通短语"), undefined);
+  assert.equal(blockRef("录屏@later"), undefined);
+  const blocks = boardBlocks([
+    "# 页", "```html id=login", "<i id=a>x</i>", "```", "文字里提到 login", "![录屏](media:0123456789abcdef.mp4)", "![图](media:0123456789abcdef)",
+  ].join("\n"));
+  assert.equal(locate(blocks, "login#.btn"), 1);
+  assert.equal(locate(blocks, "html1#.btn"), -1);
+  assert.equal(locate(blocks, "录屏@0:12"), 3);
+  assert.equal(locate(blocks, "录屏"), 3);
+  assert.equal(locate(blocks, "登录#nothing"), -1);
+  assert.equal(locate(boardBlocks("```html\n<b>x</b>\n```\n文"), "html1#b"), 0);
+});
+
+test("a selector rect inside a demo frame becomes a board box", () => {
+  assert.deepEqual(innerBox({ x: 10, y: 20, width: 400, height: 300 }, { x: 5, y: 6, width: 50, height: 20 }), { x: 15, y: 26, width: 50, height: 20 });
+  assert.deepEqual(innerBox({ x: 10, y: 20, width: 400, height: 300 }, undefined), { x: 10, y: 20, width: 400, height: 300 });
+});
+
+test("clock text matches the anchor syntax", () => {
+  assert.equal(clockText(12), "0:12");
+  assert.equal(clockText(3723), "1:02:03");
 });

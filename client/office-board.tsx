@@ -29,6 +29,8 @@ import {
   reference,
   safeRaster,
   isMediaUri,
+  blockRef,
+  innerBox,
   spotAt,
   unit,
   type BoardBlock,
@@ -39,6 +41,8 @@ import { OfficeCallout, OfficeCursor } from "./office-board-cursor";
 import {
   CompareToggle, CompareView, MediaFailed, Shimmer, Spotlight, useRaster, type CompareMode,
 } from "./office-media-figure";
+import { HtmlBlock } from "./office-html-block";
+import { VideoBlock } from "./office-video-block";
 
 type Props = {
   narration?: { text: string; content: React.ReactNode };
@@ -552,6 +556,11 @@ type WebHost = {
   removeEventListener?: (type: string, listener: (e: { key?: string }) => void, capture: boolean) => void;
 };
 
+function videoCue(action: OfficeAction, token: string) {
+  const ref = blockRef(action.anchor);
+  return ref?.from === undefined ? undefined : { from: ref.from, to: ref.to, label: action.label, token };
+}
+
 export function OfficeBoard({
   action,
   onReference,
@@ -586,6 +595,7 @@ export function OfficeBoard({
   const targetRow = useRef<View>(null);
   const positions = useMemo(() => new Map<number, Box>(), [blocks]);
   const figures = useMemo(() => new Map<number, Box>(), [blocks]);
+  const demoRects = useMemo(() => new Map<number, Box>(), [blocks]);
   const lines = useMemo(() => new Map<number, (Box & { text: string })[]>(), [blocks]);
   const viewport = useRef({
     height: 0,
@@ -668,12 +678,12 @@ export function OfficeBoard({
       width: Math.max(1, row.width - 60),
       height: Math.max(1, row.height - (narration ? 16 : 46)),
     };
-    if (b.kind === "image") {
+    if (b.kind === "image" || b.kind === "video" || b.kind === "html") {
       const fig = figures.get(target);
       const frame =
         bounds(figureRef.current as WebHost | null) ??
         (fig && { ...fig, x: blockBox.x + fig.x, y: blockBox.y + fig.y });
-      if (frame) box = figureTarget(b, blocks, shown, frame);
+      if (frame) box = b.kind === "html" ? innerBox(frame, demoRects.get(target)) : figureTarget(b, blocks, shown, frame);
     } else if (b.rows) {
       const cell = cellBox.current;
       if (inTable && !cell) return;
@@ -862,7 +872,7 @@ export function OfficeBoard({
                   if (i === target) follow();
                 }}
                 onPointerUp={() => {
-                  if (Platform.OS === "web" && b.kind !== "image") capture(i);
+                  if (Platform.OS === "web" && b.kind !== "image" && b.kind !== "video" && b.kind !== "html") capture(i);
                 }}
                 style={{
                   paddingTop: focus && !narration && !(b.rows && tableTarget(b.rows, anchor)) ? 38 : 8,
@@ -893,6 +903,34 @@ export function OfficeBoard({
                       setPin({ index: i, point });
                       onReference(reference(blocks, i, title, label, point));
                       if (index >= 0 && point.x < 0.45) jump(index);
+                    }}
+                  />
+                ) : b.kind === "html" ? (
+                  <HtmlBlock
+                    block={b}
+                    c={c}
+                    theme={theme}
+                    frameRef={focus ? figureRef : undefined}
+                    selector={focus ? blockRef(shown.anchor)?.selector : undefined}
+                    onRect={(rect) => {
+                      if (rect) demoRects.set(i, rect);
+                      else demoRects.delete(i);
+                      if (focus) follow();
+                    }}
+                    report={(box) => {
+                      figures.set(i, box);
+                      if (focus) follow();
+                    }}
+                  />
+                ) : b.kind === "video" ? (
+                  <VideoBlock
+                    block={b}
+                    c={c}
+                    frameRef={focus ? figureRef : undefined}
+                    cue={focus ? videoCue(shown, cue) : undefined}
+                    report={(box) => {
+                      figures.set(i, box);
+                      if (focus) follow();
                     }}
                   />
                 ) : b.kind === "divider" ? (
