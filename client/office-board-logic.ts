@@ -18,7 +18,7 @@ export function hasNewExplanation(held: OfficeAction | undefined, latest: Office
 }
 
 export type BoardBlock = {
-  kind: "heading" | "body" | "code" | "image" | "video" | "html" | "table" | "divider" | "quote";
+  kind: "heading" | "body" | "code" | "image" | "video" | "html" | "diff" | "table" | "divider" | "quote";
   text: string;
   source: string;
   level?: number;
@@ -28,7 +28,75 @@ export type BoardBlock = {
   shots?: { alt: string; uri: string }[];
   // A ```html fence: inline source, or src=media:<ref> for a registered file.
   html?: { source: string; src?: string };
+  diff?: DiffRow[];
 };
+
+export type DiffRow = { type: "file" | "hunk" | "add" | "del" | "ctx"; text: string; oldNo?: number; newNo?: number };
+
+// Hunk counts decide where a hunk ends, so "--- x" inside a hunk is a deleted line, not a header.
+export function parseDiff(source: string): DiffRow[] {
+  const rows: DiffRow[] = [];
+  let oldNo = 0, newNo = 0, remOld = 0, remNew = 0;
+  for (const line of source.replace(/\n$/, "").split(/\r?\n/)) {
+    const hunk = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/.exec(line);
+    if (hunk) {
+      [oldNo, newNo] = [Number(hunk[1]), Number(hunk[3])];
+      [remOld, remNew] = [hunk[2] === undefined ? 1 : Number(hunk[2]), hunk[4] === undefined ? 1 : Number(hunk[4])];
+      rows.push({ type: "hunk", text: line });
+    } else if ((remOld > 0 || remNew > 0) && /^[-+ ]/.test(line)) {
+      const sign = line[0], text = line.slice(1);
+      if (sign === "+") { rows.push({ type: "add", text, newNo: newNo++ }); remNew--; }
+      else if (sign === "-") { rows.push({ type: "del", text, oldNo: oldNo++ }); remOld--; }
+      else { rows.push({ type: "ctx", text, oldNo: oldNo++, newNo: newNo++ }); remOld--; remNew--; }
+    } else if ((remOld > 0 || remNew > 0) && line === "") {
+      rows.push({ type: "ctx", text: "", oldNo: oldNo++, newNo: newNo++ }); remOld--; remNew--;
+    } else rows.push({ type: "file", text: line });
+  }
+  return rows;
+}
+
+export function diffRowIndex(rows: DiffRow[], line: number, old: boolean) {
+  return rows.findIndex((r) => (old ? r.oldNo : r.newNo) === line);
+}
+
+const ARROW = /\s*(?:<?-{2,}>|={2,}>|-\.+->|-{3,})\s*(?:\|[^|]*\|\s*)?/;
+const NODE = /^([A-Za-z_][\w-]*)\s*(?:\[\[?"?(.*?)"?\]?\]|\(\(?\[?"?(.*?)"?\]?\)?\)|\{"?(.*?)"?\})?$/;
+
+// Only the plain `A --> B` subset of flowchart. Returns node labels in flow order, or
+// undefined for anything else (subgraphs, styles, other diagram types) so it stays code.
+export function mermaidFlow(source: string): string[] | undefined {
+  const lines = source.split(/\r?\n/).map((l) => l.trim().replace(/;$/, "")).filter((l) => l && !l.startsWith("%%"));
+  if (!/^(?:graph|flowchart)\s+(?:TD|TB|BT|LR|RL)$/i.test(lines.shift() ?? "")) return;
+  const labels = new Map<string, string>();
+  const edges: [string, string][] = [];
+  for (const line of lines) {
+    const ids = line.split(ARROW).map((part) => {
+      const m = NODE.exec(part.trim());
+      if (!m) return undefined;
+      const label = m[2] ?? m[3] ?? m[4];
+      if (label !== undefined || !labels.has(m[1])) labels.set(m[1], label?.trim() || labels.get(m[1]) || m[1]);
+      return m[1];
+    });
+    if (ids.some((id) => id === undefined)) return;
+    ids.forEach((id, i) => i && edges.push([ids[i - 1]!, id!]));
+  }
+  if (!labels.size) return;
+  const incoming = new Map([...labels.keys()].map((id) => [id, 0]));
+  for (const [, to] of edges) incoming.set(to, incoming.get(to)! + 1);
+  const order: string[] = [];
+  const queue = [...labels.keys()].filter((id) => !incoming.get(id));
+  while (queue.length) {
+    const id = queue.shift()!;
+    order.push(id);
+    for (const [from, to] of edges) {
+      if (from !== id) continue;
+      incoming.set(to, incoming.get(to)! - 1);
+      if (!incoming.get(to)) queue.push(to);
+    }
+  }
+  for (const id of labels.keys()) if (!order.includes(id)) order.push(id);
+  return order.map((id) => labels.get(id)!);
+}
 
 const HTML_FENCE = /^\s*(?:`{3,}|~{3,})html\b(.*)$/i;
 
@@ -48,10 +116,12 @@ function clock(text: string) {
 }
 
 // `name#selector` points inside a demo; `name@0:12` or `name@0:12-0:20` points into a video.
-export function blockRef(anchor?: string): { name: string; selector?: string; from?: number; to?: number } | undefined {
+export function blockRef(anchor?: string): { name: string; selector?: string; from?: number; to?: number; line?: number; old?: boolean } | undefined {
   const text = anchor?.trim() ?? "";
   const pick = /^([^#@]+)#(.+)$/.exec(text);
   if (pick) return { name: pick[1].trim(), selector: pick[2].trim() };
+  const line = /^([^#@:]+):(-?)L(\d+)$/.exec(text);
+  if (line) return { name: line[1].trim(), line: Number(line[3]), ...(line[2] ? { old: true } : {}) };
   const time = /^([^#@]+)@(\d+(?::\d{1,2}){0,2})(?:-(\d+(?::\d{1,2}){0,2}))?$/.exec(text);
   if (time) return { name: time[1].trim(), from: clock(time[2]), ...(time[3] ? { to: clock(time[3]) } : {}) };
 }
@@ -97,7 +167,17 @@ export function boardBlocks(markdown: string) {
     const line = lines[i];
     const source = line.prefix + line.text;
     const fence = line.kind === "code" ? HTML_FENCE.exec(line.prefix) : null;
-    if (fence) {
+    const lang = line.kind === "code" ? /^\s*(?:`{3,}|~{3,})(diff|mermaid)\b(.*)$/i.exec(line.prefix) : null;
+    const flow = lang?.[1].toLowerCase() === "mermaid" ? mermaidFlow(line.text) : undefined;
+    if (lang?.[1].toLowerCase() === "diff") {
+      const id = /\bid=([\w-]+)/.exec(lang[2])?.[1];
+      const ordinal = result.filter((b) => b.kind === "diff").length + 1;
+      result.push({ kind: "diff", text: id ?? `diff${ordinal}`, source: "", diff: parseDiff(line.text) });
+    } else if (flow) {
+      const id = /\bid=([\w-]+)/.exec(lang![2])?.[1];
+      const ordinal = result.filter((b) => b.uri?.startsWith("office:flow?")).length + 1;
+      result.push({ kind: "image", text: id ?? `flow${ordinal}`, source: id ?? `flow${ordinal}`, uri: "office:flow?" + flow.slice(0, 32).map(encodeURIComponent).join("|") });
+    } else if (fence) {
       const id = /\bid=([\w-]+)/.exec(fence[1])?.[1];
       const src = /\bsrc=(\S+)/.exec(fence[1])?.[1];
       const ordinal = result.filter((b) => b.kind === "html").length + 1;
@@ -154,7 +234,7 @@ export function locate(blocks: BoardBlock[], anchor?: string) {
   // `name#selector` / `name@time` name a demo or video; a miss falls through to plain text.
   const ref = blockRef(needle);
   if (ref) {
-    const want = ref.selector !== undefined ? "html" : "video";
+    const want = ref.selector !== undefined ? "html" : ref.line !== undefined ? "diff" : "video";
     const hit = blocks.findIndex((b) => b.kind === want && b.text === ref.name);
     if (hit >= 0) return hit;
   }

@@ -11,7 +11,7 @@ import {
   hasNewExplanation,
   locate,
   reference,
-  safeRaster, isMediaUri, spotlight, spotAt, isVideoUri, blockRef, innerBox, clockText,
+  safeRaster, isMediaUri, spotlight, spotAt, isVideoUri, blockRef, innerBox, clockText, parseDiff, diffRowIndex, mermaidFlow,
   unit,
 } from "../client/office-board-logic.ts";
 
@@ -291,4 +291,50 @@ test("a selector rect inside a demo frame becomes a board box", () => {
 test("clock text matches the anchor syntax", () => {
   assert.equal(clockText(12), "0:12");
   assert.equal(clockText(3723), "1:02:03");
+});
+
+const DIFF = [
+  "diff --git a/src/a.ts b/src/a.ts", "index 1..2 100644", "--- a/src/a.ts", "+++ b/src/a.ts",
+  "@@ -10,3 +10,4 @@ fn", " keep", "-old line", "+new line", "+added", " tail",
+  "@@ -40 +41 @@", "--- not a header", "+++ also body",
+].join("\n");
+
+test("unified diff rows carry old/new line numbers and survive header-looking body lines", () => {
+  const rows = parseDiff(DIFF);
+  assert.deepEqual(rows.slice(0, 5).map((r) => r.type), ["file", "file", "file", "file", "hunk"]);
+  const body = rows.slice(5).map((r) => [r.type, r.oldNo, r.newNo]);
+  assert.deepEqual(body, [
+    ["ctx", 10, 10], ["del", 11, undefined], ["add", undefined, 11], ["add", undefined, 12], ["ctx", 12, 13],
+    ["hunk", undefined, undefined], ["del", 40, undefined], ["add", undefined, 41],
+  ]);
+  assert.equal(rows.at(-2).text, "-- not a header");
+  assert.equal(diffRowIndex(rows, 12, false), 8);
+  assert.equal(diffRowIndex(rows, 11, true), 6);
+  assert.equal(diffRowIndex(rows, 999, false), -1);
+});
+
+test("diff fences are named blocks; name:L42 and name:-L10 point at lines", () => {
+  const blocks = boardBlocks(["```diff id=fix", DIFF, "```", "```diff", "+x", "```"].join("\n"));
+  assert.deepEqual(blocks.map((b) => [b.kind, b.text]), [["diff", "fix"], ["diff", "diff2"]]);
+  assert.equal(blocks[0].diff.length, 13);
+  assert.deepEqual(blockRef("fix:L42"), { name: "fix", line: 42 });
+  assert.deepEqual(blockRef("fix:-L10"), { name: "fix", line: 10, old: true });
+  assert.equal(locate(blocks, "fix:L41"), 0);
+  assert.equal(locate(blocks, "diff2:-L1"), 1);
+  assert.equal(locate(blocks, "nope:L1"), -1);
+});
+
+test("simple mermaid flowcharts reuse the office:flow figure; anything fancier stays code", () => {
+  const blocks = boardBlocks([
+    "```mermaid id=pipeline", "graph TD", "  A[提交代码] --> B(构建) -->|通过| C{发布?}", "  B --> D[修复]", "  C --> E[上线]", "```",
+    "```mermaid", "sequenceDiagram", "A->>B: hi", "```",
+    "```mermaid", "graph LR", "subgraph x", "A-->B", "end", "```",
+  ].join("\n"));
+  assert.deepEqual(blocks.map((b) => b.kind), ["image", "code", "code"]);
+  assert.equal(blocks[0].text, "pipeline");
+  assert.deepEqual(diagram(blocks[0].uri, blocks).map((n) => n.label), ["提交代码", "构建", "发布?", "修复", "上线"]);
+  assert.equal(locate(blocks, "构建"), 0);
+  assert.equal(locate(blocks, "pipeline"), 0);
+  assert.deepEqual(mermaidFlow("flowchart LR\nA-->B\nB-->A"), ["A", "B"]);
+  assert.equal(mermaidFlow("pie title x"), undefined);
 });
