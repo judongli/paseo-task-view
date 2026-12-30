@@ -24,7 +24,21 @@ export type BoardBlock = {
   level?: number;
   rows?: string[][];
   uri?: string;
+  // Several images on one line: a side-by-side / slider comparison block.
+  shots?: { alt: string; uri: string }[];
 };
+
+const SHOT = /!\[((?:\\.|[^\]\\])*)\]\(([^)\s]+)\)/g;
+const SHOT_LINE = /^\s*(?:!\[(?:\\.|[^\]\\])*\]\([^)\s]+\)\s*){2,}$/;
+
+export function isMediaUri(uri: string) {
+  return /^media:(?:[a-f0-9]{16}|missing)$/.test(uri);
+}
+
+// Annotation sits toward the open side of the image so it never leaves the frame.
+export function spotlight(p: { x: number; y: number }) {
+  return { ...p, side: p.x > 0.5 ? ("left" as const) : ("right" as const), below: p.y <= 0.5 };
+}
 
 export function inlineText(tokens: InlineToken[]): string {
   return tokens
@@ -61,6 +75,9 @@ export function boardBlocks(markdown: string) {
         source: line.alt,
         uri: line.src,
       });
+    } else if (line.kind === "plain" && SHOT_LINE.test(source)) {
+      const shots = Array.from(source.matchAll(SHOT), (m) => ({ alt: m[1] || "插图", uri: m[2] }));
+      result.push({ kind: "image", text: shots.map((s) => s.alt).join(" | "), source: "", uri: shots[0].uri, shots });
     } else if (line.kind === "code" || line.kind === "literal") {
       result.push({ kind: "code", text: line.text, source: line.text });
     } else if (line.kind === "divider") {
@@ -98,7 +115,9 @@ export function boardBlocks(markdown: string) {
 export function locate(blocks: BoardBlock[], anchor?: string) {
   const needle = anchor?.trim();
   if (!needle) return -1;
-  const images = blocks.flatMap((b, i) => (b.kind === "image" && b.text === needle ? [i] : []));
+  const images = blocks.flatMap((b, i) =>
+    b.kind === "image" && (b.text === needle || b.shots?.some((s) => s.alt === needle)) ? [i] : []
+  );
   if (images.length) return images.length === 1 ? images[0] : -1;
   let found = -1;
   for (const [i, b] of blocks.entries()) {
@@ -216,9 +235,16 @@ export function tableTarget(rows: string[][], anchor?: string) {
   }
 }
 
-export function figureTarget(block: BoardBlock, blocks: BoardBlock[], action: OfficeAction, box: Box): Box {
+export function figureTarget(block: BoardBlock, blocks: BoardBlock[], action: OfficeAction, frame: Box): Box {
+  let box = frame;
   const nodes = diagram(block.uri ?? "", blocks);
   const anchor = action.anchor?.trim();
+  // Compare shots sit side by side; x,y address the named shot, not the whole strip.
+  const shot = block.shots?.findIndex((s) => s.alt === anchor) ?? -1;
+  if (block.shots && shot >= 0) {
+    const w = box.width / block.shots.length;
+    box = { ...box, x: box.x + shot * w, width: w };
+  }
   const index = anchor && anchor !== block.text ? nodes.findIndex((n) => n.label.includes(anchor)) : -1;
   const x = unit(action.x ?? 0.5);
   const y = unit(action.y ?? 0.5);

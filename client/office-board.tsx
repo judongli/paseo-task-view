@@ -28,12 +28,16 @@ import {
   locate,
   reference,
   safeRaster,
+  isMediaUri,
   unit,
   type BoardBlock,
   type Point,
 } from "./office-board-logic";
 
 import { OfficeCallout, OfficeCursor } from "./office-board-cursor";
+import {
+  CompareToggle, CompareView, MediaFailed, Shimmer, Spotlight, useRaster, type CompareMode,
+} from "./office-media-figure";
 
 type Props = {
   narration?: { text: string; content: React.ReactNode };
@@ -47,7 +51,7 @@ type Props = {
   onClose: () => void;
   theme?: PluginTheme;
 };
-type Colors = Pick<
+export type Colors = Pick<
   PluginTheme["colors"],
   | "surface0"
   | "surface1"
@@ -287,12 +291,14 @@ function Figure({
   pick,
   report,
   figureRef,
+  spot,
 }: {
   figureRef?: React.RefObject<View | null>;
   block: BoardBlock;
   blocks: BoardBlock[];
   c: Colors;
   mark?: Point;
+  spot?: { at: Point; mark?: OfficeAction["mark"] };
   report?: (box: Box) => void;
   pick: (p: Point, label: string, index: number) => void;
 }) {
@@ -302,12 +308,15 @@ function Figure({
   const [ratio, setRatio] = useState<number>();
   const [failed, setFailed] = useState(false);
   const [size, setSize] = useState({ width: 0, height: 0 });
-  const valid = nodes.length > 0 || (safeRaster(uri) && !failed);
+  const media = isMediaUri(uri);
+  const raster = useRaster(uri);
+  const [mode, setMode] = useState<CompareMode>("side");
+  const valid = nodes.length > 0 || media || (safeRaster(uri) && !failed);
   useEffect(() => {
-    if (!safeRaster(uri)) return;
+    if (!raster.src || block.shots) return;
     let live = true;
     Image.getSize(
-      uri,
+      raster.src,
       (width, height) => {
         if (!live) return;
         if (width > 0 && height > 0 && width * height <= 24000000 && height <= 12 * width) {
@@ -321,14 +330,17 @@ function Figure({
     return () => {
       live = false;
     };
-  }, [uri]);
+  }, [raster.src]);
   function tap(event: GestureResponderEvent) {
     if (!size.width || !size.height) return;
     const e = event.nativeEvent;
     // RN Web's mouse press may only carry offset coordinates.
     const mouse = e as typeof e & { offsetX?: number; offsetY?: number };
-    const x = unit((e.locationX ?? mouse.offsetX ?? 0) / size.width);
+    let x = unit((e.locationX ?? mouse.offsetX ?? 0) / size.width);
     const y = unit((e.locationY ?? mouse.offsetY ?? 0) / size.height);
+    const shots = block.shots;
+    const shot = shots && shots[Math.min(shots.length - 1, Math.floor(x * shots.length))];
+    if (shots && shot && (mode === "side" || shots.length > 2)) x = unit(x * shots.length - shots.indexOf(shot));
     const i = Math.min(nodes.length - 1, Math.floor(y * nodes.length));
     const node = nodes[i];
     const label = node
@@ -341,14 +353,17 @@ function Figure({
         ]
           .filter(Boolean)
           .join(" · ")
-      : `${y < 0.33 ? "上" : y > 0.66 ? "下" : "中"}部偏${x < 0.33 ? "左" : x > 0.66 ? "右" : "中"}`;
+      : `${shot ? `「${shot.alt}」` : ""}${y < 0.33 ? "上" : y > 0.66 ? "下" : "中"}部偏${x < 0.33 ? "左" : x > 0.66 ? "右" : "中"}`;
     pick({ x, y }, label, node?.index ?? -1);
   }
   return (
     <>
-      <Text style={{ fontSize: 12, color: c.foregroundMuted }}>
-        {block.text} {valid ? "  ·  点图引用" : "  ·  图片不可用"}
-      </Text>
+      <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+        <Text style={{ flex: 1, fontSize: 12, color: c.foregroundMuted }}>
+          {block.text} {valid ? "  ·  点图引用" : "  ·  图片不可用"}
+        </Text>
+        {block.shots && <CompareToggle mode={mode} set={setMode} c={c} locked={!!spot} />}
+      </View>
       {valid && (
         <Pressable
           accessibilityRole="button"
@@ -446,9 +461,15 @@ function Figure({
                   </View>
                 );
               })
+            ) : block.shots ? (
+              <CompareView shots={block.shots} mode={spot ? "side" : mode} c={c} />
+            ) : media && (raster.state === "failed" || failed) ? (
+              <MediaFailed c={c} alt={block.text} />
+            ) : !raster.src ? (
+              <Shimmer c={c} ratio={ratio} />
             ) : (
               <Image
-                source={{ uri }}
+                source={{ uri: raster.src }}
                 resizeMode="contain"
                 style={{
                   width: "100%",
@@ -459,6 +480,7 @@ function Figure({
               />
             )}
           </View>
+          {spot && <Spotlight at={spot.at} mark={spot.mark} />}
           {mark && (
             <View
               pointerEvents="none"
@@ -859,6 +881,11 @@ export function OfficeBoard({
                     blocks={blocks}
                     c={c}
                     mark={mark}
+                    spot={
+                      focus && shown.x != null && shown.y != null
+                        ? { at: { x: shown.x, y: shown.y }, mark: shown.mark }
+                        : undefined
+                    }
                     report={(box) => {
                       figures.set(i, box);
                       if (focus) follow();
