@@ -11,7 +11,7 @@ import {
   hasNewExplanation,
   locate,
   reference,
-  safeRaster,
+  safeRaster, isMediaUri, spotlight,
   unit,
 } from "../client/office-board-logic.ts";
 
@@ -208,4 +208,36 @@ test("scrolling during a same-location reply cancels resume even if board scroll
   mode = "auto"; // A follow-up starts the reply clock, with no new board cue.
   assert.equal(interruptBoard(stopped, pause), false);
   assert.equal(mode, "held");
+});
+
+test("one line of several images is one compare block; anchors can name either shot", () => {
+  const blocks = boardBlocks(["# 对比", "![前](media:aaaaaaaaaaaaaaaa) ![后](media:bbbbbbbbbbbbbbbb)", "说明文字"].join("\n"));
+  assert.deepEqual(blocks.map((b) => b.kind), ["heading", "image", "body"]);
+  assert.deepEqual(blocks[1].shots, [
+    { alt: "前", uri: "media:aaaaaaaaaaaaaaaa" },
+    { alt: "后", uri: "media:bbbbbbbbbbbbbbbb" },
+  ]);
+  assert.equal(locate(blocks, "前"), 1);
+  assert.equal(locate(blocks, "后"), 1);
+  assert.equal(boardBlocks("![单](media:aaaaaaaaaaaaaaaa)")[0].shots, undefined);
+});
+
+test("media uris bypass the inline data-url limit but only for well-formed ids", () => {
+  assert.equal(isMediaUri("media:0123456789abcdef"), true);
+  assert.equal(isMediaUri("media:missing"), true);
+  assert.equal(isMediaUri("media:../x"), false);
+  assert.equal(isMediaUri("https://x/y.png"), false);
+});
+
+test("spotlight placement clamps the annotation inside the image", () => {
+  assert.deepEqual(spotlight({ x: 0.1, y: 0.1 }), { x: 0.1, y: 0.1, side: "right", below: true });
+  assert.deepEqual(spotlight({ x: 0.9, y: 0.9 }), { x: 0.9, y: 0.9, side: "left", below: false });
+});
+
+test("pointing inside a compare block lands in the named shot's tile", () => {
+  const blocks = boardBlocks("![前](media:aaaaaaaaaaaaaaaa) ![后](media:bbbbbbbbbbbbbbbb)");
+  const frame = { x: 10, y: 20, width: 400, height: 100 };
+  const t = figureTarget(blocks[0], blocks, { kind: "point", anchor: "后", x: 0.5, y: 0.25 }, frame);
+  assert.deepEqual(t, { x: 10 + 200 + 100, y: 20 + 25, width: 0, height: 0 });
+  assert.deepEqual(figureTarget(blocks[0], blocks, { kind: "point", anchor: "前" }, frame), { x: 10, y: 20, width: 200, height: 100 });
 });
